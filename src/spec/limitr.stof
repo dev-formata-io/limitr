@@ -23,7 +23,7 @@
  */
 Limitr: {
     /// Limitr version.
-    ver version: 0.8.9;
+    ver version: 0.8.10;
 
     /// Exchange rates.
     Exchange exchange: {};

@@ -165,6 +165,42 @@ With Cloud you get:
 
 Cloud has a free plan: [start free](https://cloud.limitr.dev/?signup), or see [pricing](https://limitr.dev/pricing).
 
+## Using the engine from Stof
+
+Limitr policies are [Stof](https://stof.dev) documents, and the engine is Stof too, so a Stof project can depend on it
+directly. Each [GitHub release](https://github.com/dev-formata-io/limitr/releases) has the engine as `limitr.pkg`:
+
+```bash
+stof add https://github.com/dev-formata-io/limitr/releases/download/v0.8.10/limitr.pkg limitr
+```
+
+That adds a pinned `#[load]` line (the file's sha256) to your `pkg.stof` and writes the engine to `stof/`, so a
+document can import it and declare a policy:
+
+```stof
+import '@limitr';
+
+Limitr policy: {
+    credits: { req: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: { api: { limit: { credit: 'req', mode: 'hard', value: 100 } } }
+        }
+    }
+}
+
+#[main]
+fn main() {
+    self.policy.create_customer('ada', 'free');
+    pln(self.policy.allow('ada', 'api', 1));   // true
+}
+```
+
+`stof add --embed` puts the `#[load]` line in the document itself instead, so the engine comes with it wherever it's
+loaded. Each release also has `limitr.bstf`, the engine and the Network module parsed into one document, for a host
+that loads Stof itself (Ex. Rust). [Dependencies](https://stof.dev/learn/dependencies) covers `#[load]` and packages.
+
 ## Made for coding agents
 
 Limitr ships skills: instructions your coding agent loads so it gets Limitr right.

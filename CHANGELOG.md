@@ -4,6 +4,26 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.8.10
+
+### Changed
+
+- **Stof 0.12:** the TypeScript SDK depends on `@formata/stof` `^0.12.0` and the Python SDK on `stof>=0.12.0,<0.13`,
+  and the engine is compiled with the stof CLI 0.15.0. Policy logic gets Stof's expression bodies
+  (`fn margin(x: float) -> float x * 0.8`), `"""` strings with `${..}`, and the full semver `ver` library
+  (`matches('^1.2')`, `compatible`, `is_prerelease`, `bump_major`/`minor`/`patch`). One behavior change in Stof: `ver`
+  values now compare by semver precedence, so a pre-release is lower than its release (`1.0.0-rc.1 < 1.0.0`) and build
+  metadata no longer counts for `<` and `>`. The engine doesn't compare pre-releases or builds, so this only changes a
+  policy that does. No change to policies or the SDK APIs otherwise.
+
+### Added
+
+- **The engine as Stof package files on each GitHub release:** `limitr.pkg` (its files, for `stof add` and
+  `import '@..'`) and `limitr.bstf` (the engine and the Network module parsed into one document, for hosts and
+  embedding), both made by `stof pkg` from `pkg.stof`, which now lists what goes in (`include`: the engine and
+  `pkg.stof`, not the SDKs). The release workflow checks that both load, never replaces one already on the release
+  (they're pinned by sha256), and prints each file's sha256 in the run's summary.
+
 ## 0.8.9
 
 ### Fixed
