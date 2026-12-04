@@ -53,15 +53,20 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 6. **Number methods return a new value.** `x.round(2)` doesn't change `x`; write `x = x.round(2)`.
 7. **Constructors run only with `new`.** An object declared in the document with a type (`Rect unit: {...}`)
    gets the type's fields and functions, but its `#[constructor]` doesn't run.
-8. **Lists, maps, sets, and objects are shared on assignment.** `let a = l;` aliases `l`; use `copy(l)` for
-   an independent copy.
+8. **Declaring and passing share a collection; assigning copies it.** `let a = l;`, `const a = l;`, and passing `l`
+   as an argument share `l`, so `a.push_back(1)` changes `l` (and `p += 'text'` in a function adds to the caller's
+   prompt). Assigning gives a new value: `a = l;`, `self.f = l;` (a field that's there or a new one), `l2[0] = l;`,
+   and `m['k'] = l;` take a copy, and whatever held the old value keeps it. Methods (`push_back`, `insert`,
+   `replace`) store the collection itself. `copy(l)` is always an independent copy. Objects are never copied by any
+   of these (an object value is a reference to the object).
 9. **`async { expr }` with a single expression is an async set literal.** Use a statement:
    `async { return 1 + 1; }`.
 10. **Template strings are always `str`.** `` `${a}${b}` `` concatenates text even for numbers; null prints
     `null`. `\$` escapes a dollar sign.
 11. **Catch values are error codes.** `catch (e: str)` receives `'AssignConst'`, `FuncDne("Num.split")`, or the
-    value passed to `throw(...)`. Match on the code; for the human-readable message (to log or show), name a
-    second variable: `catch (e, message) { err(message); }`.
+    value passed to `throw(...)` (through `await` too: a value an async function throws reaches the awaiting
+    catch). Match on the code; for the human-readable message (to log or show), name a second variable:
+    `catch (e, message) { err(message); }`.
 12. **Arguments are cast to the parameter type.** `fn f(v: int)` called with `'5'` receives `5`; an impossible
     cast throws (`CastVal(...)`).
 13. **`int / int` is integer division.** `7 / 2 == 3`. Use a float operand (`7 / 2.0`, `(n as float) / 2`) for
@@ -93,10 +98,21 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 - Destructuring: `const { name, age: years, role = 'member', address: { city } } = user;` takes fields of an object
   (or string keys of a map); `const [first, _, third] = list;` and `const (key, value) = pair;` take items of a list
   or tuple by position (`_` skips one). A missing field or item is null, or its default; destructuring anything else
-  (null included) throws. `let` declares them mutable.
+  (null included) throws. `let` declares them mutable. Assigning destructures too, by position:
+  `[a, b] = [b, a];` swaps, and `(key, value) = pair;` or `[self.first, _] = list;` assign what exists.
 - `new { ... }` inside a function creates a child of `self` that lives until dropped: declare temporaries with
   `using` (see 15), or `drop(o)` them.
 - `obj.fields()` is a list of `(name, value)` tuples (no functions).
+- Indexing is by key: `x[k]` is `x.get(k)` and `x[k] = v` is `x.set(k, v)`. A map by key (`m['a']`), an object by
+  name (`obj['name']`), and a list, tuple, string, blob, prompt, or set by position (`l[1]`). For an entry by
+  position, use `at`: `m.at(0)` is the first `(key, value)`, `obj.at(0)` the first `(name, value)`. A `for` loop
+  uses `len` and `at`, so an object can define its own indexing (`fn get(k)`, `fn set(k, v)`) and looping
+  (`fn len()`, `fn at(i)`) separately. Compound assignment works on an item or a computed field
+  (`l[i] += 1`, `m['k'] *= 2`, `self.find(id).count += 1`). `x++`/`x--` give the value before and `++x`/`--x` the
+  value after, on a number in any of those places (`l[i++]`, `self.hits++`, `for (let i = 0; i < n; i++)`). `x ??= v` assigns `v` only when `x` is null
+  and gives the value after (`(groups[k] ??= []).push_back(x)`, `self.cache ??= self.load()`). Write `++`/`--`
+  next to the name: a hyphen followed by a letter or digit is part of a name (`api-key`), so `a-b` is one name; write `a - b`. You can't index a literal directly (`'abc'[1]` is a parse error; use a
+  variable).
 - A function value keeps its own `self`: `handler(x)` runs with `self` = the object the handler is defined on.
 - `pln(a, b)` prints its arguments concatenated with no separator.
 
@@ -189,6 +205,21 @@ ever has one). `(-3).abs()` calls the library as a method through the value's ty
 when the library or function doesn't exist (Ex. an optional host library). Standard library functions (`pln`,
 `assert_eq`, `parse`, `copy`, `seal`, ...) are called bare.
 
+**Intents and functions without bodies:** `intent fn` declares a function by what it should do; its body (any
+expression, worked out on each call with `self` and the parameters) is the intent's text, and the function gives it
+to the document's intent executor: the intent's `#[ai(obj)]`, or the one object declared `#[intents]`, which is any
+object with `fn intent(func: fn, text: str, args: list)` (Ex. the AI package's `Ai`). No executor: null. `intent fn f(x:
+int) -> T { .. }` is `#[intent] fn f(x: int) -> T { await intent(this, <the body>, [x]) }`. `fn noop();` declares a
+function without a body, which gives null.
+
+```stof
+#[intents]
+echo: { fn intent(func: fn, text: str, args: list) -> str { `${func.name()}: ${text}` } }
+
+#[each]
+intent fn reply(ticket: str, tone: str) -> str { `Reply in a ${tone} tone: ${ticket}` }
+```
+
 **Null-safe access:** `self.a?.b`, `self.obj?.func()`, `?self.maybe_missing()` return null instead of throwing.
 `a ?? b` gives `b` only when `a` is null (`false ?? 'x'` is `false`).
 
@@ -212,7 +243,11 @@ try nanoid(0); catch (e, message) { err(message); } // e: 'FuncArgs', message: '
 try { throw(new { code: 42 }); } catch (e: obj) { pln(e.code); }
 ```
 
-**References:** `let first = &l[0]; first = 0;` writes into the list; `swap(&a, &b)` swaps variables.
+**References:** `&` gives the variable, field, or item itself, both ways: after `let r = &n;`, `let f = &self.count;`,
+or `let first = &l[0];`, assigning `r` assigns `n` (and assigning `n` changes what `r` reads). A reference to an
+item is its place (`&m['a']`, `&t[1]` too): assigning `l[0] = 5` shows in `first`, and once the place is gone
+(the list got shorter) it reads null. `swap(&a, &b)` and `swap(&l[0], &l[1])` swap values. A reference to a sealed
+field is a copy.
 
 ## Objects, types, and prototypes
 
@@ -226,9 +261,7 @@ Shape: {
     fn created() { self.made = true; }       // runs on `new`
 }
 
-#[type]
-#[extends('Shape')]
-Rect: {
+#[type] Shape Rect: {                // a type that builds on Shape (or `#[extends('Shape')]` on its own line)
     str name: 'rect'
     float w: 1
     float h: 1
@@ -496,9 +529,13 @@ await doc.load();                                // #[load] functions (dependenc
 doc.stringify('json'); doc.blobify('bstf'); doc.record();   // export (record = plain JS object)
 await doc.callSource('fn check(x: int) -> bool { x < self.rate }', [1]);   // run once, nothing kept
 doc.remove('rate');                              // remove by path, like drop()
+doc.dispose();                                   // free it now (or `using doc = await StofDoc.new(..)`)
 
 const quick = await stofAsync`fn hi() -> str { 'hi' }`;
 ```
+
+A document is freed when it's garbage collected, but the garbage collector doesn't see WebAssembly memory, so dispose
+short-lived documents (Ex. one per request or in a loop); using one after `dispose()` throws.
 
 **Python** (`pip install stof`):
 
@@ -548,6 +585,15 @@ Calling it again adds hosts; `graph.disallow_http_hosts([...])` (Rust), `doc.dis
 `doc.disallowHttp([...])` (JS) removes them (removing every listed host leaves none, not any host).
 `Http::fetch(url, ..., timeout = 5s, max = 10MB)`: a response larger than `max` (by default the call's memory limit)
 isn't read; the response map has `error` instead of a status.
+`await Http::stream(url, ..., idle = 30s)` returns at the status and headers (no `bytes`); read the body with
+`await Http::next(resp)` (a blob) or `await Http::next(resp, 'sse')` (a map: `event`, `data`, `id`), null at the end;
+`Http::close(resp)` stops it. A stream closes once the call that opened it is over. Read maps with `resp['ok']`, not
+`resp.ok`. `await` binds to the value after it, like `typeof`: `await Http::next(resp) == null` compares the result.
+Keys a document uses but can't read: the host gives `secret(name, key, hosts)` (`graph.http_secret`, `doc.secret`),
+and code puts `Http::secret(name)` in a header or `bearer`; the key goes only to its hosts (anything else fails).
+Stopping a call from the host: `const p = doc.procCall(path, [args])` then `doc.exit(p.id)`, `await p.result` (JS), `doc.call(.., id='run-1')` then
+`doc.exit('run-1')` from another thread (Python), `Runtime::call_stoppable(.., Some(token))` + `token.stop()` (Rust).
+A long call's own time limit in place of the document's: `doc.procCall(path, [args], { timeout: ms | null })` (JS), `doc.call(.., timeout=secs)` (Python, `math.inf` for none), `CallToken::with_limit(..)` (Rust).
 With no list, any public host: this machine and private networks (localhost, 10.x, 192.168.x, 169.254.x metadata,
 `*.internal`, ...) fail unless listed or allowed with `allow_private_network()` (Rust, Python) / `doc.allowPrivateNetwork()` (JS).
 A call fails with an execution timeout after 2 minutes by default: `graph.max_execution_time = Some(duration)` (Rust),
@@ -708,13 +754,69 @@ await doc.call('plugins.weather.forecast');                       // sees itself
 doc.remove('plugins.weather');                                    // when it's turned off
 ```
 
+## AI: `@formata/ai`
+
+The built-in AI package calls models, runs `#[tool]` functions, and runs agents, with hooks around every step. Read
+`references/ai.md` for every field, event, hook, error, and adapter.
+
+```stof
+import '@formata/ai';   // built in: the CLI, Rust (`ai` feature), Python; TypeScript: `await doc.ai()` first
+
+Ai ai: {}
+
+desk: {
+    #[tool({'description': 'Look up an order', 'params': {'id': 'the order number'}})]
+    fn order(id: int) -> map { {'id': id, 'status': 'shipped'} }
+
+    #[ai-before]                                  // every model call: change ctx.request, or return a refusal
+    fn cap(ctx: obj) -> unknown { if (ctx.request.max_tokens == null) ctx.request.max_tokens = 1000; null }
+}
+
+#[main]
+fn main() {
+    self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'});   // key: a name the host gave
+    self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'Hi!'}]});    // no network
+    using request = new {
+        model: 'anthropic/claude-sonnet-5-5',      // 'provider/model'
+        messages: [new { role: 'user', content: 'Where is order 1042?' }],
+    };
+    const run = await self.ai.agent(request, self.desk);   // run.text, run.stop, run.usage, run.messages
+}
+```
+
+- Adapters: `openai_chat` (default; Chat Completions and compatible servers), `openai` (Responses API), `anthropic`,
+  `host` (the host makes the call: `doc.aiProvider` / `doc.ai_provider`), `mock` (a `script` of replies).
+- `chat(request, handlers)` gives a response (`text`, `message`, `tool_calls`, `stop`, `usage`); `stream` + `next`
+  read events; `agent` loops over tool calls until `stop` is `'end'` or a limit (`limits: {turns, tool_calls, time}`).
+- Hooks on handler objects: `#[ai-before]`, `#[ai-after]`, `#[ai-error]` (before is always paired with after or
+  error), `#[ai-event]` (makes calls stream), `#[ai-approve]` (return non-null to refuse a tool call), `#[ai-result]`.
+  A request's `meta` (never sent) carries who the call is for.
+- `usage`: `input` (not cached), `output`, `cache_read`, `cache_write`, `reasoning`. Errors are thrown maps: `kind`
+  (`auth`, `rate_limit`, `quota`, `overloaded`, `server`, `network`, `bad_request`, `too_long`, `denied`, `cancelled`,
+  `hook`), `message`, `retry`, `status`. Requests can have `retries` and `fallback` models.
+- `McpServer docs: { url: '...', key: 'docs', prefix: 'docs_' }`; `tools: await self.docs.tools()` in a request.
+- Skills: `skills: [<Ai>.skill(skill_md_text, {'path': text})]`; the model reads them with a `read_skill` tool.
+- `anthropic` and `openai` set themselves up: a model named `'anthropic/..'` needs only a key named `anthropic`
+  (`Http::secret('anthropic', key, ['api.anthropic.com'])` in the document, or the host's `secret(..)`).
+- Intents (`intent fn`, below) run with an Ai as the executor (`#[intents] Ai writer: { intent_model: '..' }`): its
+  model writes the function in Stof on the first call, in a sandbox: it reads only `#[reads(obj)]`, calls only
+  `#[calls(fn or obj)]` (an object grants every function in it, its children's included), uses the pure libraries plus `#[libs([..])]` (`'all'` for
+  any, in development), reaches only `#[hosts]`, for `#[time]` per call. It must pass its
+  `#[examples([([args], result)])]` and `#[checks(fn)]`; later calls run it with no model. `#[each]` has the model
+  answer on every call instead. `writer.build_intents()` (from a `#[load]` function) writes them ahead;
+  `write: false` only runs what was written; `writer.intent_source(self.f)` is the code.
+- A type's `#[tool]` and `#[ai-*]` functions work for its instances (self is the instance); `Fn::call_on(func, obj, ..)`
+  calls a function an object has (its own or its type's) with that object as `self`.
+- Hosts give keys with `secret(name, key, hosts)` and allow hosts with `allowHttp`; the document sees only a
+  placeholder. From a host, `doc.call('ai.chat', {..})` takes and gives plain maps (`toPlain` in JS).
+
 ## Standard library reference
 
 Read `references/libs/<file>` for full signatures and examples.
 
 | Library | File | For |
 |---|---|---|
-| Std | `Std.md` | Called bare: `pln`, `assert*`, `throw`, `parse`, `stringify`, `blobify`, `copy`, `drop`, `swap`, `funcs`, `sleep`, `env`, `format`, `nanoid`, `min`/`max`, `seal`/`digest`/`sealed` |
+| Std | `Std.md` | Called bare: `pln`, `assert*`, `throw`, `parse`, `stringify`, `blobify`, `copy`, `drop`, `swap`, `funcs`, `sleep`, `env`, `format`, `nanoid`, `random`, `min`/`max`, `seal`/`digest`/`sealed` |
 | Obj | `Obj.md` | Objects: `fields`, `insert`, `get`, `set`/`unset` (by name, not path), `contains`, `parent`, `children`, `schemafy`, `instance_of`, `run`, `to_map`, `move`, `attributes`/`set_attribute`/`remove_attribute` |
 | Str | `Str.md` | Strings: `len`, `split`, `lower`, `upper`, `trim`, `replace`, `contains`, `starts_with`, `substring`; by character (not byte): `char_len`, `chars`, `char_at`, `char_index_of`, `char_substring` |
 | Num | `Num.md` | Numbers and units: `abs`, `round`, `floor`, `sqrt`, `pow`, `min`, `max`, `to_units`, `has_units` |
@@ -726,7 +828,7 @@ Read `references/libs/<file>` for full signatures and examples.
 | Data | `Data.md` | Opaque data components (PDFs, images, custom host data) |
 | Prompt | `Prompt.md` | Prompt trees for AI workflows |
 | Md | `Md.md` | Markdown to HTML |
-| Http | `Http.md` | HTTP fetch (`http` feature) |
+| Http | `Http.md` | HTTP fetch, streams (SSE), keys (`http` feature) |
 | fs | `fs.md` | File system (`system` feature; hosts can remove it) |
 | Key | `Key.md` | Keys and signatures: `generate`, `public`, `sign`, `verify` (see Trust) |
 | Age | `Age.md` | Encryption to a recipient or passphrase (`age_encrypt` feature; in the JS build) |

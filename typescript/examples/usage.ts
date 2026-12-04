@@ -59,7 +59,7 @@ assert(await policy.allow('free_user', 'usage', '20.5MB'));
 assert(await policy.allow('free_user', 'usage', 500));
 
 assertEquals(await policy.value('free_user', 'usage'), 520.5);
-assertEquals(Math.round(await policy.remaining('free_user', 'usage') as number), 479);
+assertEquals(await policy.remaining('free_user', 'usage'), 479.5);
 assertEquals(Math.round(await policy.limit('free_user', 'usage') as number), 1000);
 
 // hard limit of 1GB, so this fails and meter-limit emitted

@@ -27,7 +27,7 @@ export * from './network.js';
  * This SDK's version. It's sent to Limitr Cloud when connecting, so Cloud can send an engine this SDK can read
  * (or refuse clearly). Matches the package version.
  */
-export const LIMITR_SDK_VERSION = '0.8.10';
+export const LIMITR_SDK_VERSION = '0.9.0';
 
 
 /**
@@ -198,7 +198,7 @@ export class Limitr {
             console.warn('Warning: Limitr created before Stof initialization. Call await initStof() or use Limitr.new() instead.');
         }
         this.doc = new StofDoc();
-        this.doc.parse(limitrEngine, 'bstf'); // the compiled engine (src/spec)
+        this.doc.parse(limitrEngine(), 'bstf'); // the compiled engine (src/spec)
         Limitr.sealEngine(this.doc);
         this.doc.parse(policy, format);
         this.doc.sync_call('<Limitr>.load'); // root.policy becomes a Limitr (JSON, YAML, and TOML policies have no type)
@@ -273,7 +273,7 @@ export class Limitr {
         }
         const network = new LimitrNetwork(this, secretKey, init.channels ?? {});
         const cloud = init.cloud !== false ? await this.cloudOperator() : undefined;
-        await this.module('LimitrNetwork', limitrNetwork, (doc) => {
+        await this.module('LimitrNetwork', limitrNetwork(), (doc) => {
             network.setup(doc);
             doc.sync_call('LimitrNetwork.identity', network.publicKey, init.name ?? null);
             if (cloud) {

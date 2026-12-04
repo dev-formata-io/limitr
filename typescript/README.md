@@ -171,7 +171,7 @@ Limitr policies are [Stof](https://stof.dev) documents, and the engine is Stof t
 directly. Each [GitHub release](https://github.com/dev-formata-io/limitr/releases) has the engine as `limitr.pkg`:
 
 ```bash
-stof add https://github.com/dev-formata-io/limitr/releases/download/v0.8.10/limitr.pkg limitr
+stof add https://github.com/dev-formata-io/limitr/releases/download/v0.9.0/limitr.pkg limitr
 ```
 
 That adds a pinned `#[load]` line (the file's sha256) to your `pkg.stof` and writes the engine to `stof/`, so a

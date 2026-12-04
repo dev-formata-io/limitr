@@ -19,13 +19,41 @@ import 'src/network/mod' as self.Network;
 
 
 #[typescript]
-/// The engine (src/spec) and each module (src/network), compiled to bstf: an SDK loads the engine, and a module only
-/// when a policy uses it (Ex. limitr.network()).
+/// The engine (src/spec) and each module (src/network), compiled to bstf and written as base64 text: importing the SDK
+/// reads two strings (a number array this size took over 100 ms to parse), and each is decoded the first time it's
+/// needed, the engine when a Limitr is made and a module only when a policy uses it (Ex. limitr.network()).
 async fn create_typescript() {
-    const engine: list = blobify('bstf', self.Imported);
-    const network: list = blobify('bstf', self.Network);
-    const out = `export const limitrEngine = new Uint8Array(${str(engine)});\nexport const limitrNetwork = new Uint8Array(${str(network)});\n`;
-    fs::write('typescript/limitr.ts', out);
+    const engine = blobify('bstf', self.Imported).base64();
+    const network = blobify('bstf', self.Network).base64();
+    const lines = [
+        '// The compiled engine (src/spec) and Network module (src/network), as bstf in base64. Made by `stof run project.stof`.',
+        '',
+        `const ENGINE = '${engine}';`,
+        `const NETWORK = '${network}';`,
+        '',
+        'let engine: Uint8Array | null = null;',
+        'let network: Uint8Array | null = null;',
+        '',
+        '/** The compiled engine, decoded the first time it\'s needed (the bytes never change). */',
+        'export function limitrEngine(): Uint8Array {',
+        '    return engine ??= decode(ENGINE);',
+        '}',
+        '',
+        '/** The compiled Network module, decoded the first time a policy uses it. */',
+        'export function limitrNetwork(): Uint8Array {',
+        '    return network ??= decode(NETWORK);',
+        '}',
+        '',
+        '/** Base64 to bytes, in any JavaScript runtime (a plain loop: Uint8Array.from with a mapper is about 15x slower). */',
+        'function decode(text: string): Uint8Array {',
+        '    const chars = atob(text);',
+        '    const bytes = new Uint8Array(chars.length);',
+        '    for (let i = 0; i < chars.length; i++) bytes[i] = chars.charCodeAt(i);',
+        '    return bytes;',
+        '}',
+        '',
+    ];
+    fs::write('typescript/limitr.ts', lines.join('\n'));
 }
 
 

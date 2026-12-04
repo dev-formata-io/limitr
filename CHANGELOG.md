@@ -4,6 +4,31 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.9.0
+
+### Changed
+
+- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.1` and the Python SDK on `stof>=0.14.1,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.1. The engine and the SDK APIs are unchanged, and every test
+  passes as before (395 in `src`, 67 in Python, and the recipes and examples). What the SDKs get from Stof:
+  - **Faster decisions:** Stof 0.13's runtime is 2 to 3 times faster on most benchmarks, with collections in about half
+    the memory; 2,000 Limitr decisions went from 2.5 s to 1.3 s.
+  - **Freed documents (0.14.1):** a policy or customer document you stop using is freed in JavaScript and Python, even
+    when its library functions refer back to it, and JavaScript's `dispose()` is safe to call twice.
+- **Two Stof changes can affect a policy's own Stof code** (its functions, not its fields), as of Stof 0.13; the
+  engine itself needed no change:
+  - **Indexing is by key:** `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`, so `m[0]` on a map or an object is
+    the key `0`, not its first entry. Use `m.at(0)` for an entry by position (a list's `l[0]` is still by position).
+  - **Assignment gives a variable a new value:** after `let a = [1]; const b = a; a = [9];`, `b` stays `[1]` (it was
+    `[9]`), and assigning a list parameter no longer changes the caller's list. Changes in place (`push_back`, `+=`)
+    still show wherever the list is held.
+- **The TypeScript SDK imports in about 16 ms instead of about 120 ms:** the compiled engine and Network module are
+  in the package as base64 text instead of a number array (2.1 MB instead of 5.5 MB), and each is decoded the first
+  time it's needed: the engine when a `Limitr` is made (about 5 ms), and the Network module only when a policy calls
+  `limitr.network()`, so an app that doesn't use it never decodes it. The Python SDK already loads them from `.bstf`
+  files, unchanged.
+- **The Python skill says Python 3.9+,** as the package requires (it said 3.8+).
+
 ## 0.8.10
 
 ### Changed

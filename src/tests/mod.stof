@@ -303,7 +303,7 @@ fn credit_grant_overage() {
     assert(self.policy.apply_customer_topup(user, 'overage_tokens')); // add a grant of 300 customer facing overage tokens
     assert(self.policy.allow(user, ent, 200));
     assert_eq(customer.metadata.overage, 5);
-    assert_eq(customer.grants[0][1].value, 200); // 200 remaining on the grant
+    assert_eq(customer.grants.at(0)[1].value, 200); // 200 remaining on the grant
 
     assert(self.policy.allow(user, ent, 500));
     assert_eq(customer.metadata.overage, 105); // all time overage of 105
