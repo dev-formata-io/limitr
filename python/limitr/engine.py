@@ -37,6 +37,7 @@ from .types import Cap, Customer, Decision, EntitlementSource, Estimate, Record
 if TYPE_CHECKING:
     from .cloud import CloudConnection
     from .network import Channel, LimitrNetwork
+    from .router import LimitrRouter
 
 log = logging.getLogger('limitr')
 
@@ -47,6 +48,7 @@ Time = Union[int, float, datetime, None]
 
 _engine_bytes: Optional[bytes] = None
 _network_bytes: Optional[bytes] = None
+_router_bytes: Optional[bytes] = None
 
 # The name Limitr Cloud's operator goes by in a policy (policy.network.operators.limitr).
 CLOUD_OPERATOR = 'limitr'
@@ -70,6 +72,14 @@ def _network() -> bytes:
     if _network_bytes is None:
         _network_bytes = resources.files('limitr').joinpath('network.bstf').read_bytes()
     return _network_bytes
+
+
+def _router() -> bytes:
+    """The compiled Router module (src/router), read once, the first time a policy routes a call."""
+    global _router_bytes
+    if _router_bytes is None:
+        _router_bytes = resources.files('limitr').joinpath('router.bstf').read_bytes()
+    return _router_bytes
 
 
 def _ms(value: Time) -> Optional[float]:
@@ -273,6 +283,28 @@ class Limitr:
         self.module('LimitrNetwork', _network(), setup)
         self._network = network
         return network
+
+    def router(self, keys: Optional[Dict[str, str]] = None, hosts: Optional[Dict[str, List[str]]] = None,
+               providers: Optional[Dict[str, Dict[str, Any]]] = None, customer: Optional[str] = None,
+               feature: Optional[str] = None, request_keys: bool = True, timeout: Optional[float] = 600) -> 'LimitrRouter':
+        """
+        Limitr Router: the model calls your app makes, under this policy's router (policy.router: its hooks reserve,
+        meter, and price each call; see src/router). `chat` and `stream` call a provider with nothing else installed;
+        `http_client()` goes in a provider's SDK (Ex. `anthropic.Anthropic(http_client=router.http_client())`). Loads
+        the AI package and the Router module the first time.
+
+        `keys` are provider keys by provider (Ex. {'anthropic': os.environ['ANTHROPIC_API_KEY']}): used, never read,
+        and sent only to the provider's hosts (`hosts`, or the known ones). `providers` are provider settings by name
+        (Ex. {'local': {'url': 'http://localhost:11434/v1'}}). `customer` and `feature` say who calls are for when a
+        call doesn't. With `request_keys` (the default), a provider SDK's own key, carried by its request, is used when
+        `keys` has none for that provider. `timeout` is the longest one router call may run, in seconds (None for no
+        limit). Each router has its own defaults; they share the policy.
+        """
+        from .router import LimitrRouter
+        router = LimitrRouter(self, keys=keys, hosts=hosts, providers=providers, customer=customer, feature=feature,
+                              request_keys=request_keys, timeout=timeout)
+        router.ready()
+        return router
 
     def allow_network_host(self, url: str, doc: Optional[Doc] = None) -> None:
         """

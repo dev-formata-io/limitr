@@ -34,4 +34,4 @@ Issues = "https://github.com/dev-formata-io/limitr/issues"
 packages = ["limitr"]
 
 [tool.setuptools.package-data]
-limitr = ["engine.bstf", "network.bstf", "py.typed"]
+limitr = ["engine.bstf", "network.bstf", "router.bstf", "py.typed"]

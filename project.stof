@@ -16,23 +16,28 @@
 
 import 'src/mod' as self.Imported;
 import 'src/network/mod' as self.Network;
+import 'src/router/mod' as self.Router;
 
 
 #[typescript]
-/// The engine (src/spec) and each module (src/network), compiled to bstf and written as base64 text: importing the SDK
+/// The engine (src/spec) and each module (src/network, src/router), compiled to bstz (bstf, compressed: about a tenth
+/// the size) and written as base64 text: importing the SDK
 /// reads two strings (a number array this size took over 100 ms to parse), and each is decoded the first time it's
 /// needed, the engine when a Limitr is made and a module only when a policy uses it (Ex. limitr.network()).
 async fn create_typescript() {
-    const engine = blobify('bstf', self.Imported).base64();
-    const network = blobify('bstf', self.Network).base64();
+    const engine = blobify('bstz', self.Imported).base64();
+    const network = blobify('bstz', self.Network).base64();
+    const router = blobify('bstz', self.Router).base64();
     const lines = [
-        '// The compiled engine (src/spec) and Network module (src/network), as bstf in base64. Made by `stof run project.stof`.',
+        '// The compiled engine (src/spec), Network module (src/network), and Router module (src/router), in base64. Made by `stof run project.stof`.',
         '',
         `const ENGINE = '${engine}';`,
         `const NETWORK = '${network}';`,
+        `const ROUTER = '${router}';`,
         '',
         'let engine: Uint8Array | null = null;',
         'let network: Uint8Array | null = null;',
+        'let router: Uint8Array | null = null;',
         '',
         '/** The compiled engine, decoded the first time it\'s needed (the bytes never change). */',
         'export function limitrEngine(): Uint8Array {',
@@ -42,6 +47,11 @@ async fn create_typescript() {
         '/** The compiled Network module, decoded the first time a policy uses it. */',
         'export function limitrNetwork(): Uint8Array {',
         '    return network ??= decode(NETWORK);',
+        '}',
+        '',
+        '/** The compiled Router module (bstz), decoded the first time a policy routes a call. */',
+        'export function limitrRouter(): Uint8Array {',
+        '    return router ??= decode(ROUTER);',
         '}',
         '',
         '/** Base64 to bytes, in any JavaScript runtime (a plain loop: Uint8Array.from with a mapper is about 15x slower). */',
@@ -58,11 +68,13 @@ async fn create_typescript() {
 
 
 #[python]
-/// The engine (src/spec) and the Network module (src/network), compiled to bstf for the Python SDK
-/// (python/limitr/engine.bstf and network.bstf): the module loads only when a policy uses it (limitr.network()).
+/// The engine (src/spec) and the Network and Router modules (src/network, src/router), compiled for the Python SDK
+/// (python/limitr/engine.bstf, network.bstf, and router.bstf: each is bstz inside, which Stof reads as bstf): each
+/// module loads only when a policy uses it (limitr.network(), limitr.router()).
 async fn create_python() {
-    fs::write('python/limitr/engine.bstf', blobify('bstf', self.Imported));
-    fs::write('python/limitr/network.bstf', blobify('bstf', self.Network));
+    fs::write('python/limitr/engine.bstf', blobify('bstz', self.Imported));
+    fs::write('python/limitr/network.bstf', blobify('bstz', self.Network));
+    fs::write('python/limitr/router.bstf', blobify('bstz', self.Router));
 }
 
 

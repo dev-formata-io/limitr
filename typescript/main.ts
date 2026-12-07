@@ -18,9 +18,11 @@ import { StofDoc, initStof, isStofInitialized } from "@formata/stof";
 import { limitrEngine, limitrNetwork } from "./limitr.js";
 import { LimitrGate, waitOnOpen } from "./gate.js";
 import { LimitrNetwork, LimitrNetworkChannel, LimitrNetworkInit } from "./network.js";
+import { LimitrRouter, LimitrRouterInit } from "./router.js";
 import { LimitrCustomer, LimitrCap, LimitrCapOptions, LimitrDecision, LimitrEntitlementSource, LimitrEstimate, LimitrEstimateOptions, LimitrObserveOptions, LimitrReserveOptions } from "./types.js";
 export * from './types.js';
 export * from './network.js';
+export * from './router.js';
 
 
 /**
@@ -287,6 +289,19 @@ export class Limitr {
         });
         this._network = network;
         return network;
+    }
+
+
+    /**
+     * Limitr Router: the model calls your app makes, under this policy's router (policy.router: its hooks reserve,
+     * meter, and price each call; see src/router). `chat` and `stream` call a provider with nothing else installed;
+     * `fetch` goes in a provider's SDK (Ex. `new Anthropic({ fetch: router.fetch })`). Loads the AI package and the
+     * Router module the first time. Each router has its own defaults (customer, feature, keys); they share the policy.
+     */
+    async router(init: LimitrRouterInit = {}): Promise<LimitrRouter> {
+        const router = new LimitrRouter(this, init);
+        await router.ready();
+        return router;
     }
 
 

@@ -7,10 +7,11 @@ description: >
   Limitr policies are Stof documents run by the embedded Limitr engine, so use this together with the stof skill.
   Use for any `Limitr policy: {...}` document, pricing or usage-limit design, allow()/check()/reserve()/settle()
   semantics, predicting a call's usage before it runs (Ex. output tokens from input tokens), feature flags and
-  rollouts, giving or taking a customer's entitlements, meter or cap behavior,
-  Limitr events, margin questions, or tests in the Limitr repo (src/spec, src/tests). For calling Limitr from an
-  application, also load the SDK skill for that language (Ex. limitr-ts for TypeScript; the Python `limitr` package
-  has the same API in snake_case).
+  rollouts, giving or taking a customer's entitlements, meter or cap behavior, a policy's `router` section (Limitr
+  Router: hooks that allow, reserve, cap, and settle model calls, and the model catalog), Limitr events, margin
+  questions, or tests in the Limitr repo (src/spec, src/tests, src/router). For calling Limitr from an application,
+  also load the SDK skill for that language (Ex. limitr-ts for TypeScript; the Python `limitr` package has the same
+  API in snake_case).
 ---
 
 # Limitr
@@ -30,6 +31,8 @@ This file is the working guide. Details are in `references/`:
 - `references/api.md`: every engine function (signatures and behavior).
 - `references/events.md`: event names, payloads, and notifications.
 - `references/patterns.md`: common policy designs (feature flags, seats, AI tokens, org budgets, stacking).
+- `references/router.md`: Limitr Router's `policy.router` section, its hooks, the call they get, the model catalog,
+  and the `router-call` event.
 
 ## Layers
 
@@ -429,6 +432,15 @@ Every meter change fires an event: `meter-changed`, `meter-overage` (soft overag
 - **The host app**, through the SDK's event handler (JSON).
 
 Payloads and every event name are in `references/events.md`.
+
+## Model calls: Limitr Router
+
+A policy's `router` section puts the model calls an app makes through Limitr Router (`limitr.router()` in the SDKs)
+under the policy. Its `before(call)` hook allows, reserves, caps, or refuses a call before it's sent (return a reason
+to refuse), `after(call)` settles it with its `usage` and `cost` in USD from the model catalog, and `error(call)`
+releases what `before` held. The hooks call the engine like any policy code (`call.policy.reserve(call.customer,
+...)`), so every design here applies. Each call ends with a `router-call` event, with counts and money but no prompt
+or answer text unless the policy sets `content: true`. Everything is in `references/router.md`.
 
 ## Memory: never grow the document per call
 

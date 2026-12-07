@@ -1,0 +1,73 @@
+# Limitr
+
+Limitr is an embedded policy engine for usage, seats, and credits: an engine written in Stof (`src/spec`), with
+optional modules (`src/network`, `src/router`), SDKs that embed it (`typescript/`: `@formata/limitr` on npm;
+`python/`: `limitr` on PyPI; more languages to come), and skills for agents. Limitr Cloud (a separate service) pushes policy changes to
+running SDKs. Most drift happens across these pieces, so this file lists what moves together.
+
+## Ground rules
+
+- **Don't commit or push.** CJ reviews and commits.
+- **Stof code follows the Stof skill** (the `stof` skill, from `@formata/stof`), Ex. library calls are always
+  `Lib::func(..)`. Policy semantics follow the `limitr` skill (`skill/limitr`).
+- **Every test is meaningful**: it fails when the behavior it names breaks. If something isn't right, leave it out.
+- **Plain, specific writing** in docs, skills, comments, and the changelog.
+- Files keep their line endings (most are LF; check a neighbor before writing a new one).
+
+## Generated, never edited by hand
+
+| File | From | How |
+| --- | --- | --- |
+| `typescript/limitr.ts` | the engine and each module, as `bstz` in base64 | `stof run project.stof` |
+| `python/limitr/engine.bstf`, `network.bstf`, `router.bstf` | the same (`bstz` inside; Stof reads it as `bstf`) | `stof run project.stof` |
+| `plugin/skills/*`, `typescript/skill/limitr*` | `skill/limitr`, `skill/limitr-network`, `typescript/skill/limitr-ts`, `python/skill/limitr-py`, and the Stof skill from `@formata/stof` | `npm run skills` and `npm run plugin` in `typescript` |
+| `typescript/README.md` | the root README | `npm run readme` in `typescript` |
+
+Regenerate after any change to `src/` (the SDKs carry the compiled engine), and after any skill change.
+
+## The version, everywhere
+
+The engine's `ver version` in `src/spec/limitr.stof` is the version. A release sets the same one in: `pkg.stof`,
+`typescript/package.json` (and its lock file), `typescript/main.ts` (`LIMITR_SDK_VERSION`), `python/pyproject.toml`,
+`python/limitr/__init__.py` (`__version__`), `python/limitr/engine.py` (`SDK_VERSION`),
+`plugin/.claude-plugin/plugin.json`, the `stof add` line in `README.md`, and a `## <version>` section in
+`CHANGELOG.md`. `release.yml` checks all of them. The engine version also shows in the skills' `policy.md` and the
+Cloud test (`python/tests/test_cloud.py`).
+
+## Stof, the dependency
+
+Limitr runs on Stof, so a Stof release usually means a Limitr pass:
+
+- `@formata/stof` in `typescript/package.json` (then `npm install`), and `stof` in `python/pyproject.toml`.
+- `STOF_CLI` (the stof-cli installer URL) in `.github/workflows/ci.yml` and `release.yml`: the same version in both,
+  matching the CLI built on that Stof.
+- The Stof skill bundled in the plugin comes from `@formata/stof`: `npm run plugin` after updating it.
+- Then `stof run project.stof` and every test below.
+
+## Tests
+
+- `stof test` and `stof test --leaks` at the root: the engine, the Network module, and the Router module.
+- TypeScript: `npm run build` in `typescript`, then each recipe's tests (`npm ci && npm test` in
+  `typescript/recipes/*`; CI runs every recipe folder). A new recipe needs its `package-lock.json` committed.
+- Python: build the wheel, then `python -m pytest -q` in `python/tests`.
+
+## Every change
+
+- **CHANGELOG.md**: an entry for the next version, written for someone using Limitr.
+- **Skills**: a change to what a policy can do goes in `skill/limitr` (and `skill/limitr-network` for the Network);
+  a change to an SDK's API goes in `typescript/skill/limitr-ts` and `python/skill/limitr-py`. Then regenerate.
+- **Docs**: limitr-site documents Limitr (its tutorial is synced from `typescript/tutorial` and `python/tutorial`;
+  see its AGENTS.md). A change people use usually needs a page there too.
+- **Both SDKs**: a feature in one SDK is planned for the other, with the same names (camelCase in TypeScript,
+  snake_case in Python).
+- **Cloud**: Limitr Cloud loads policies and modules into SDKs and injects Stof functions. A change to a policy's
+  shape (Ex. a new section like `policy.router`) needs to load, validate, and take updates
+  (`#[limitr_valid]`, `#[limitr_policy_updated]`), the way `src/network` does.
+
+## Layout
+
+- `src/spec/`: the engine (policy, plans, credits, entitlements, meters, events). `src/tests/`: its tests.
+- `src/network/`: Limitr Network (vouchers between services). `src/router/`: Limitr Router (model calls under a
+  policy's `router` section, with the model catalog in `src/router/catalog`).
+- `typescript/`, `python/`: the SDKs, their tutorials, recipes, and skills. `skill/`: the policy and Network skills.
+- `project.stof`: compiles the engine and modules for the SDKs. `pkg.stof`: the Stof package (`stof add`).

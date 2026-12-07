@@ -4,8 +4,9 @@ description: >
   Use Limitr from Python with the limitr package (pip install limitr): create the engine, load policies and
   customers, gate calls with allow/check, feature flags and rollouts, give or take a customer's features, reserve
   and settle LLM calls, predict output tokens before a call, handle events, persist customer state, connect to
-  Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), and govern calls
-  made with the Anthropic Python SDK. Use for code that imports limitr or calls Limitr(...) / Limitr.cloud, and for
+  Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), route model calls
+  through the policy with Limitr Router (limitr.router(): router.http_client() for a provider's SDK, or router.chat
+  and router.stream), and govern calls made with the Anthropic Python SDK. Use for code that imports limitr or calls Limitr(...) / Limitr.cloud, and for
   integrating usage limits, credits, or pricing into a Python app (FastAPI, Flask, Django, workers, agents). Load the
   limitr skill for policy semantics and the stof skill for Stof syntax.
 ---
@@ -285,6 +286,40 @@ limitr = Limitr.cloud(os.environ['LIMITR_TOKEN'])   # None if Cloud refuses the 
   way (Ex. with `urllib.request` or `httpx`).
 - A Cloud engine's handlers get `internal-customer-updated` (the customer, as JSON) each time Cloud sends a customer
   it holds (loaded, or changed in Cloud), after it has the new copy: a desktop app redraws from there.
+
+## Limitr Router
+
+`limitr.router(...)` puts the model calls your app makes under the policy's `router` section (its hooks allow,
+reserve, cap, and settle each call; see `references/router.md` in the limitr skill). It loads the AI package and the
+Router module the first time, and each router has its own defaults over the same policy.
+
+```python
+import anthropic
+
+router = limitr.router(customer='acme', feature='chat')
+client = anthropic.Anthropic(http_client=router.http_client())   # every call now goes through the policy
+
+client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=messages,
+                       extra_headers={'x-limitr-customer': user.id, 'x-limitr-feature': 'summarize'})
+```
+
+- **`router.http_client()`** / **`router.async_http_client()`** go in a provider SDK's `http_client`. Model API
+  requests go through the policy and come back in the provider's format; anything else goes out unchanged. A refusal
+  is the provider's 403 (`anthropic.PermissionDeniedError`, with the policy's reason). The client is made with the
+  SDK's HTTP library: `library='auto'` (the default) uses `httpx2` when it's installed (Anthropic's SDK 2.x), else
+  `httpx` (Ex. OpenAI's SDK); pass `library='httpx'` to choose. Other keyword arguments go to the client.
+- **`router.chat(request, customer=None, feature=None, meta=None)`** and **`router.stream(...)`** call the provider
+  with no SDK installed, in Stof's common format (`{'model': 'anthropic/claude-sonnet-5-5', 'messages': [...]}`).
+  `chat` returns `{text, message, tool_calls, stop, usage}`; `stream` is a generator of events, and leaving it early
+  closes the call (the hold is released). Errors raise `ValueError` with the AI package's error (a refusal is the
+  kind `denied`).
+- **Who a call is for, keys, and hosts** work as in TypeScript: `keys={'anthropic': ...}` or the SDK's own key
+  (`request_keys=False` turns that off), `hosts`, `providers`, and `timeout` (seconds, 600 by default).
+- **One call at a time per engine:** Stof's Python host holds the document for a whole call, including while it waits
+  on the network, so calls on one `Limitr` (and its other methods) wait for each other. Use one `Limitr` per worker
+  thread or process. The async client runs engine calls on a worker thread, so the event loop keeps going.
+- Handle the `router-call` event (`add_handler`) for each call's tokens, cost in USD, latency, and outcome. It carries
+  no prompt or answer text unless the policy sets `router.content: true`.
 
 ## Limitr Network
 

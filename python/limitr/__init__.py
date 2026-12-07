@@ -19,7 +19,8 @@
 from .cloud import CloudError
 from .engine import Limitr
 from .network import LimitrNetwork, NetworkCall, Request, Response
+from .router import LimitrRouter
 from .types import Cap, Customer, Decision, DecisionReason, EntitlementSource, Estimate
 
 __version__ = '0.9.0'
-__all__ = ['Limitr', 'CloudError', 'LimitrNetwork', 'NetworkCall', 'Request', 'Response', 'Decision', 'DecisionReason', 'EntitlementSource', 'Estimate', 'Customer', 'Cap', '__version__']
+__all__ = ['Limitr', 'CloudError', 'LimitrNetwork', 'LimitrRouter', 'NetworkCall', 'Request', 'Response', 'Decision', 'DecisionReason', 'EntitlementSource', 'Estimate', 'Customer', 'Cap', '__version__']

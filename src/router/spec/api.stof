@@ -1,0 +1,78 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * The router's API for hosts (the SDKs): `LimitrRouter.<fn>`. Every call runs through the policy's router (its hooks,
+ * pricing, and events). Requests, responses, and events cross as plain maps.
+ */
+
+/// Type and check the policy's router, and make its Ai (throws with the reason when it isn't valid).
+fn load() {
+    if (!<Router>.load(root.policy)) throw(<LimitrValidation>.error_message);
+}
+
+#[limitr_valid]
+fn valid(policy: obj) -> bool { <Router>.check(policy) }
+
+#[limitr_policy_updated]
+fn policy_updated(policy: obj, updated: obj) {
+    if (typeof updated.router != 'obj') return;
+    if (!<Router>.take_update(policy, updated.router)) throw(<LimitrValidation>.error_message);
+}
+
+/// The policy's router.
+fn router() -> Router {
+    if (root.policy.router?.ai == null) self.load();
+    root.policy.router
+}
+
+/// Configure a provider on the router's Ai (Ex. one for a key a request carried: `catalog` names the catalog's
+/// provider it is, Ex. 'anthropic'). Replaces one with the same name.
+fn provider(name: str!, config: map!) { self.router().ai.provider(name, config); }
+
+/// Whether the router's Ai has a provider by this name.
+fn has_provider(name: str!) -> bool { self.router().ai.providers?.get(name) != null }
+
+/// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): the response.
+async fn chat(request: map!, meta: map = null) -> map { await self.router().chat(request, meta) }
+
+/// Open a streamed call in the common format: read it with `next`, stop it with `close`.
+async fn stream(request: map!, meta: map = null) -> obj { await self.router().stream(request, meta) }
+
+/// The next event of a streamed call, or null once it's over.
+async fn next(call: unknown) -> map { await self.router().next(call) }
+
+/// Stop a streamed call early.
+async fn close(call: unknown) -> bool { await self.router().close(call) }
+
+/// A request in a provider's own format (`format`: 'anthropic', 'openai', 'openai_chat', or 'gemini'), answered in
+/// that format: `status`, `headers`, and `body`, or `stream` to read with `forward_next`.
+async fn forward(format: str!, body: unknown, meta: map = null, provider: str = null) -> map {
+    const router = self.router();
+    await router.ai.forward(format, body, router, provider, meta)
+}
+
+/// The next server-sent event text of a forwarded stream, or null once it's over.
+async fn forward_next(call: unknown) -> unknown { await self.router().ai.forward_next(call) }
+
+/// Stop a forwarded stream early.
+async fn forward_close(call: unknown) -> bool { await self.router().ai.forward_close(call) }
+
+/// A token counting request in a provider's own format, answered here.
+async fn forward_count(format: str!, body: unknown, meta: map = null, provider: str = null) -> map {
+    const router = self.router();
+    await router.ai.forward_count(format, body, null, provider, meta)
+}

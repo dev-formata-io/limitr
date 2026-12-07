@@ -205,7 +205,7 @@ that loads Stof itself (Ex. Rust). [Dependencies](https://stof.dev/learn/depende
 
 Limitr ships skills: instructions your coding agent loads so it gets Limitr right.
 
-- `limitr`: writing and reviewing policies, every engine function, and every event
+- `limitr`: writing and reviewing policies (including the router's hooks), every engine function, and every event
 - `limitr-ts` and `limitr-py`: the TypeScript and Python SDKs
 - `limitr-network`: Limitr Network
 - `stof`: the language policies are written in
@@ -221,6 +221,28 @@ Add `-y` to install all of them for every agent without asking. They're also in 
 [latest release](https://github.com/dev-formata-io/limitr/releases/latest) for Claude Desktop, claude.ai, and other
 apps that take uploads (one per skill), and in the npm package (`node_modules/@formata/limitr/skill`, and `stof` in
 `@formata/stof`).
+
+## Limitr Router
+
+Limitr Router puts every model call your app makes under the policy, in one line. Hand the router to the provider's
+SDK you already use, and each call is identified (customer and feature), priced from an open model catalog, and run
+through the policy's `router` hooks, which allow, reserve, cap, or refuse it before it's sent and settle what it cost
+after. It runs in your app with your own provider keys, and keeps no prompt or answer unless the policy asks.
+
+```ts
+const router = await limitr.router({ customer: 'acme', feature: 'chat' });
+const anthropic = new Anthropic({ fetch: router.fetch });   // every call now goes through the policy
+```
+
+```python
+router = limitr.router(customer='acme', feature='chat')
+client = anthropic.Anthropic(http_client=router.http_client())
+```
+
+Without a provider SDK, `router.chat(request)` and `router.stream(request)` call the provider directly, with Limitr
+as the only dependency. The hooks and the catalog are in the
+[router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md). The catalog
+has Anthropic's models today, with more providers coming.
 
 ## Limitr Network
 

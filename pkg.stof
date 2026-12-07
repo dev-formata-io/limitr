@@ -23,7 +23,7 @@ package: {
     repository: 'https://github.com/dev-formata-io/limitr'
     homepage: 'https://docs.stof.dev'
 }
-import: ['src/mod.stof', 'src/network/mod.stof']
+import: ['src/mod.stof', 'src/network/mod.stof', 'src/router/mod.stof']
 
 // What `stof pkg` puts in limitr.pkg (paths are regexes): the engine and this file, not the SDKs.
 include: ['^pkg\\.stof$', '^src([/\\\\]|$)', '^LICENSE$']

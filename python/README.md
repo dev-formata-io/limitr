@@ -123,6 +123,22 @@ a provider's own tools, operators and budgets, and identity and discovery, and
 [`demos/network`](https://github.com/dev-formata-io/limitr/tree/main/python/demos/network) runs a provider and an agent
 in two processes. It's the same protocol as the TypeScript SDK's, so either side can be either language.
 
+## Limitr Router
+
+Every model call your app makes, under the policy's `router` hooks (allow, reserve, cap, or refuse before the call;
+settle what it cost after), in one line on the provider's SDK you already use:
+
+```python
+router = limitr.router(customer='acme', feature='chat')
+client = anthropic.Anthropic(http_client=router.http_client())   # async: router.async_http_client()
+```
+
+Or with no provider SDK: `router.chat(request)` and `router.stream(request)` call the provider directly. Each call ends
+with a `router-call` event (tokens, cost in USD, outcome), and nothing from a prompt or answer is kept unless the
+policy asks. The hooks and the model catalog are in the
+[router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md). One
+`Limitr` runs one model call at a time (the lock below holds through the call), so use one per worker.
+
 ## Notes
 
 - Every method is one engine call, run one at a time (a lock guards the document), so a single `allow` is safe across

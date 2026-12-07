@@ -1,0 +1,321 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+#[type]
+/**
+ * The policy's `router` section: how model calls through Limitr Router are identified, priced, and controlled.
+ *
+ * Every call runs the section's own hooks, when it has them (functions in the section, given the call: a
+ * RouterCall):
+ *
+ *     router: {
+ *         vendor_plan: 'vendor'            // a vendor customer per provider ('vendor:anthropic'), on this plan
+ *         fn before(call: obj) -> unknown { ... }   // reserve, allow, cap the call; return a reason to refuse
+ *         fn after(call: obj) { ... }               // settle with call.usage and call.cost
+ *         fn error(call: obj) { ... }               // release what before held
+ *     }
+ *
+ * A provider configured for one key (Ex. the key an SDK's request carried) names the catalog's provider it is
+ * (`catalog`), so it's priced, and its vendor counted, as that provider.
+ *
+ * The router finds who a call is for (the call's meta `customer`, which the SDK takes from a header or its options,
+ * then the request's own metadata, then `customer` here), prices it from the catalog (`catalog` here over the bundled
+ * one), counts its input, and sends a `router-call` event when it's over, with counts and money only: the request and
+ * answer text go on it only with `content: true`. With no hooks, every call is allowed. `before` and `after` or
+ * `error` come in pairs, so a hold made in `before` can always be settled or released.
+ */
+Router: {
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.VERSION. The module's version.
+    ver VERSION: 0.1.0;
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.EVENT. The event every call sends when it's over.
+    str EVENT: 'router-call';
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.UNKNOWN. What to do with a model the catalog doesn't have.
+    list UNKNOWN: ['refuse', 'price'];
+
+    /// Who a call is for when nothing names anyone.
+    str customer: null
+    /// The feature a call is for when nothing names one.
+    str feature: null
+    /// A model the catalog doesn't have: 'refuse' it (the default), or 'price' it at `unknown_prices`.
+    str! unknown: 'refuse'
+    /// USD per million tokens for unknown models (`input`, `output`, and optionally the cache prices).
+    obj unknown_prices: null
+    /// When set, each provider gets a vendor customer on this plan ('vendor:<provider>', made on its first call),
+    /// for limits and analytics across every customer: hooks control it with `call.vendor`.
+    str vendor_plan: null
+    /// Put the request and answer text on `router-call` events. Off by default: the router keeps nothing.
+    bool! content: false
+    /// Catalog entries over the bundled catalog, in its shape (`providers.<name>.models.<id>`).
+    obj catalog: null
+
+    #[no-export]
+    /// The AI package's Ai this policy's calls run on (made when the router loads).
+    obj ai: null
+
+
+    #[static]
+    /// Type and check the policy's router (made when it has none), and make its Ai. False, with
+    /// <LimitrValidation>.error_message, when something is off.
+    fn load(policy: obj!) -> bool {
+        if (policy.router == null) policy.router = new Router {} on policy;
+        if (!<Router>.check(policy)) return false;
+        const router: Router = policy.router;
+        if (router.ai == null) router.ai = new Ai {} on router;
+        true
+    }
+
+
+    #[static]
+    /// Check the policy's router: its shape (schema) and its settings.
+    fn check(policy: obj!) -> bool {
+        <LimitrValidation>.error('');
+        if (policy.router == null) return true;
+        if (typeof policy.router != 'obj') return <LimitrValidation>.error("The policy's router must be an object");
+        const router: Router = policy.router;
+        if (!<Router>.schemafy(router)) {
+            return <LimitrValidation>.error_message != '' ? false : <LimitrValidation>.error("The policy's router is not valid");
+        }
+        if (!<Router>.UNKNOWN.contains(router.unknown)) {
+            return <LimitrValidation>.error(`The router's unknown must be one of ${<Router>.UNKNOWN}`);
+        }
+        if (router.unknown == 'price' && router.unknown_prices?.output == null) {
+            return <LimitrValidation>.error("The router prices unknown models, so it needs unknown_prices (input, output)");
+        }
+        const catalog = router.catalog;
+        if (catalog?.version != null && !<Router>.reads(catalog.version)) {
+            const reads = <Router>.bundled().version.major();
+            return <LimitrValidation>.error(`The router's catalog is version ${catalog.version}; this router reads ${reads}.x`);
+        }
+        true
+    }
+
+
+    #[static]
+    /// Whether this router reads a catalog of `version` (the same major version as its own).
+    fn reads(version: ver) -> bool { version.major() == <Router>.bundled().version.major() }
+
+
+    #[static]
+    /// The catalog this router was built with (the module's own).
+    fn bundled() -> obj { <Router>.child(root.LimitrRouter, 'catalog') }
+
+
+    #[static]
+    /**
+     * `parent`'s child object named `name`, or null. The catalog's parts are imported files, and in the sealed module
+     * a lookup by name (`parent.name`) can't be used for them (Stof adds a field for an imported child on its first
+     * lookup, and a seal refuses it), so they're found among the children.
+     */
+    fn child(parent: obj, name: str!) -> obj {
+        if (parent == null) return null;
+        for (const found in parent.children()) {
+            if (found.name() == name) return found;
+        }
+        null
+    }
+
+
+    #[static]
+    /// Take a new version of the policy's router (Ex. from a published policy): its settings and hooks come from
+    /// `updated`, and the Ai this policy runs calls on stays. Then types and checks it.
+    fn take_update(policy: obj!, updated: obj!) -> bool {
+        const ai = policy.router?.ai;
+        if (ai != null) ai.move(updated);
+        updated.ai = ai;
+        const old = policy.router;
+        policy.router = updated;
+        updated.move(policy);
+        if (old != null) drop(old);
+        <Router>.load(policy)
+    }
+
+
+    /// The policy this router belongs to.
+    fn policy() -> obj { <LimitrValidation>.get_policy(self) }
+
+
+    /// The catalog's model for `name` on `provider` (the policy's catalog first, then the bundled one), or null.
+    fn model(provider: str!, name: str!) -> obj {
+        for (const catalog in [self.catalog, <Router>.bundled()]) {
+            const models = <Router>.child(<Router>.child(catalog, 'providers'), provider)?.models;
+            if (models == null) continue;
+            const found = models.get(name);
+            if (found != null) return found;
+        }
+        null
+    }
+
+
+    /// Who a call is for: the call's meta `customer`, then the request's own metadata (Anthropic's
+    /// `metadata.user_id`, OpenAI's `user`), then this router's `customer`.
+    fn identify(request: obj!) -> str {
+        const meta = request.meta;
+        const named = typeof meta == 'map' ? meta.get('customer') : null;
+        if (named != null) return named as str;
+        const options = request.options;
+        if (typeof options == 'map') {
+            const metadata = options.get('metadata');
+            const user = typeof metadata == 'map' ? metadata.get('user_id') : null;
+            if (user != null) return user as str;
+            if (options.get('user') != null) return options.get('user') as str;
+        }
+        self.customer ?? ''
+    }
+
+
+    /// The vendor customer for `provider` (made on this plan the first time), or null without a `vendor_plan`.
+    fn vendor(provider: str!) -> str {
+        if (self.vendor_plan == null) return null;
+        const id = `vendor:${provider}`;
+        const policy = self.policy();
+        if (policy.customer(id) == null) {
+            policy.create_customer(id, self.vendor_plan, 'vendor', `Vendor ${provider}`);
+        }
+        id
+    }
+
+
+    /*****************************************************************************
+     * The AI package's hooks: every call through this router's Ai runs them.
+     *****************************************************************************/
+
+    #[ai-before]
+    /// Find who and what the call is for, price and count it, then run the policy's `before` (a reason refuses it).
+    async fn router_before(ctx: obj) -> unknown {
+        const call = new RouterCall { started: Time::now() } on ctx;
+        ctx.data.insert('router', call);
+        call.request = ctx.request;
+        call.policy = self.policy();
+        call.provider = ctx.provider.get('catalog') ?? ctx.provider.name; // a provider for one key names its catalog's
+        call.model = ctx.model;
+        call.customer = self.identify(ctx.request);
+        const meta = ctx.request.meta;
+        call.feature = (typeof meta == 'map' ? meta.get('feature') : null) ?? self.feature;
+
+        call.entry = self.model(call.provider, call.model);
+        if (call.entry == null) {
+            if (self.unknown != 'price') {
+                call.outcome = 'refused';
+                return `the model '${call.model}' on '${call.provider}' isn't in the catalog`;
+            }
+            call.entry = new { unknown: true, prices: self.unknown_prices } on call;
+        }
+        call.vendor = self.vendor(call.provider);
+
+        const counted = await self.ai.count(ctx.request, null, true);
+        call.input = counted.get('tokens');
+        call.exact = counted.get('exact');
+
+        const hook = self.before;
+        if (hook != null) {
+            const refusal = await hook(call);
+            if (refusal != null) {
+                call.outcome = 'refused';
+                return refusal;
+            }
+        }
+        null
+    }
+
+    #[ai-after]
+    /// Price what the call used, run the policy's `after`, and send the call's event.
+    async fn router_after(ctx: obj) {
+        const call: RouterCall = ctx.data.get('router');
+        if (call == null) return;
+        call.usage = <Ai>.plain(ctx.response.usage);
+        call.cost = call.price(call.usage);
+        call.outcome = 'ok';
+        const hook = self.after;
+        if (hook != null) await hook(call);
+        const event = call.event(self.content);
+        if (self.content) event.insert('text', ctx.response.text);
+        await <Event>.send(<Router>.EVENT, event);
+    }
+
+    #[ai-error]
+    /// Run the policy's `error` (so what `before` held is released), and send the call's event.
+    async fn router_error(ctx: obj) {
+        const call: RouterCall = ctx.data.get('router');
+        if (call == null) return;
+        call.error = <Ai>.plain(ctx.error);
+        if (call.outcome != 'refused') {
+            call.outcome = ctx.error?.get('kind') == 'cancelled' ? 'cancelled' : 'error';
+        }
+        const hook = self.error;
+        if (hook != null) await hook(call);
+        await <Event>.send(<Router>.EVENT, call.event(self.content));
+    }
+
+
+    /*****************************************************************************
+     * Calls.
+     *****************************************************************************/
+
+    /// A request in the common format (a map), with `meta` (Ex. `customer`, `feature`) over its own: the response,
+    /// as a map. Errors are thrown as the AI package's error maps (a refusal is the kind 'denied').
+    async fn chat(request: map!, meta: map = null) -> map {
+        await self.ai.chat(<Router>.with_meta(request, meta), self)
+    }
+
+    /// Open a streamed call (common format): read it with `next`, stop it early with `close`.
+    async fn stream(request: map!, meta: map = null) -> obj {
+        const owned = <Ai>.owned(<Router>.with_meta(request, meta));
+        try {
+            const call = await self.ai.stream(owned, self);
+            call.router_request = owned;
+            return call;
+        } catch (error) {
+            drop(owned);
+            throw(error);
+        }
+    }
+
+    /// The next event of a streamed call (a map), or null once it's over (the call is dropped then).
+    async fn next(call: unknown) -> map {
+        if (typeof call != 'obj' || call.router_request == null) return null;
+        try {
+            const event = await self.ai.next(call);
+            if (event == null) drop(call.router_request);
+            return <Ai>.plain(event);
+        } catch (error) {
+            drop(call.router_request);
+            throw(error);
+        }
+    }
+
+    /// Stop a streamed call before it's over (what its `before` held is released). Whether it was still going.
+    async fn close(call: unknown) -> bool {
+        if (typeof call != 'obj' || call.router_request == null) return false;
+        const open = await self.ai.close(call);
+        drop(call.router_request);
+        open
+    }
+
+    #[static]
+    /// A request map with `meta` over its own meta.
+    fn with_meta(request: map!, meta: map = null) -> map {
+        if (meta == null) return request;
+        const merged = map();
+        for (const (key, value) in request.get('meta') ?? map()) merged.insert(key, value);
+        for (const (key, value) in meta) merged.insert(key, value);
+        const out = copy(request);
+        out.insert('meta', merged);
+        out
+    }
+}

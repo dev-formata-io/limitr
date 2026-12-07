@@ -6,11 +6,54 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
 
 ## 0.9.0
 
+### Added
+
+- **Limitr Router:** the model calls your app makes, under your policy. Each call is identified (who it's for and
+  which feature), priced from a model catalog, counted, and run through the policy's own hooks, which can allow,
+  reserve, cap, or refuse it before it's sent and settle it after. It runs in your app with your provider keys, and
+  Limitr is the only dependency. Two ways in, in both SDKs:
+  - **Under a provider's SDK, in one line:** `new Anthropic({ fetch: router.fetch })` in TypeScript, or
+    `anthropic.Anthropic(http_client=router.http_client())` in Python (`async_http_client()` for the async client;
+    the client is made with the HTTP library the SDK uses, `httpx2` or `httpx`). The SDK keeps its key and its types,
+    and a refusal reaches it as the provider's own error (a 403). Requests to anything but a model endpoint pass
+    through unchanged. `x-limitr-customer` and `x-limitr-feature` headers say who a request is for.
+  - **Standalone:** `router.chat(request)` and `router.stream(request)` take Stof's common request format (`model` is
+    `'anthropic/claude-sonnet-5-5'`) and call the provider directly. Breaking out of a stream closes the call, so what
+    the policy held is released.
+
+  `limitr.router({ keys, customer, feature, providers, hosts, requestKeys, timeout })` (snake_case in Python) loads
+  the AI package and the Router module the first time. Keys stay Stof secrets: the policy uses them but never reads
+  them, and each goes only to its provider's hosts. A key given here wins over the one an SDK's request carries.
+- **`policy.router`:** the router's section of a policy. Settings: a default `customer` and `feature`, what to do with
+  a model the catalog doesn't have (`unknown: 'refuse'`, the default, or `'price'` at `unknown_prices`), a
+  `vendor_plan` that gives each provider a vendor customer (`vendor:anthropic`) for limits and analytics across every
+  customer, `catalog` entries over the bundled ones (Ex. a negotiated rate), and `content` (off by default). Hooks:
+  `before(call)` returns a reason to refuse, `after(call)` settles, and `error(call)` releases what `before` held;
+  `before` is always followed by one of the other two. Each hook gets the call: `customer`, `vendor`, `feature`,
+  `provider`, `model`, its counted `input`, the catalog `entry`, and after it, `usage` and `cost` in USD, with helpers
+  to cap its output (`cap`, `tokens_for`, `max_tokens`) and price it (`price`, `worst_case`). A policy with no hooks
+  allows every call. Limitr Cloud loads, checks, and updates the section like any other part of the policy, and keeps
+  each policy's providers across an update.
+- **The `router-call` event:** one per call when it's over, with who, what, tokens, cost in USD, time, and how it
+  ended (`ok`, `refused`, `error`, `cancelled`). It carries no prompt or answer text unless the policy sets
+  `router.content: true`.
+- **The model catalog (`src/router/catalog`):** Anthropic's current models (Claude Fable 5.2, Opus 5.5, Sonnet 5.5,
+  and Haiku 5.5, with its long-prompt tier) with prices in USD per million tokens, including cache reads and 5-minute
+  and 1-hour cache writes, each with its source and the date it was checked. The catalog has a version, and a policy
+  whose catalog is another major version than the router reads is refused. More providers come next.
+- **Tests:** the router in `src/router/tests` (on the AI package's mock adapter), a TypeScript recipe
+  (`typescript/recipes/router`), and Python tests (`python/tests/test_router.py`), the last two end to end against a
+  stand-in Anthropic API, standalone and through the Anthropic SDK.
+
+One Python router runs one model call at a time per engine: Stof's Python host holds the document for a whole call,
+including while it waits on the network. Use one `Limitr` per worker (thread or process) until Stof lets go while a
+call waits, as its JavaScript host does.
+
 ### Changed
 
-- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.1` and the Python SDK on `stof>=0.14.1,<0.15`,
-  and the engine is compiled with the stof CLI 0.17.1. The engine and the SDK APIs are unchanged, and every test
-  passes as before (395 in `src`, 67 in Python, and the recipes and examples). What the SDKs get from Stof:
+- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.2` and the Python SDK on `stof>=0.14.2,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.2. The engine and the SDK APIs are unchanged, and every existing
+  test passes as before. What the SDKs get from Stof:
   - **Faster decisions:** Stof 0.13's runtime is 2 to 3 times faster on most benchmarks, with collections in about half
     the memory; 2,000 Limitr decisions went from 2.5 s to 1.3 s.
   - **Freed documents (0.14.1):** a policy or customer document you stop using is freed in JavaScript and Python, even
@@ -22,11 +65,15 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   - **Assignment gives a variable a new value:** after `let a = [1]; const b = a; a = [9];`, `b` stays `[1]` (it was
     `[9]`), and assigning a list parameter no longer changes the caller's list. Changes in place (`push_back`, `+=`)
     still show wherever the list is held.
-- **The TypeScript SDK imports in about 16 ms instead of about 120 ms:** the compiled engine and Network module are
-  in the package as base64 text instead of a number array (2.1 MB instead of 5.5 MB), and each is decoded the first
-  time it's needed: the engine when a `Limitr` is made (about 5 ms), and the Network module only when a policy calls
-  `limitr.network()`, so an app that doesn't use it never decodes it. The Python SDK already loads them from `.bstf`
-  files, unchanged.
+- **The TypeScript SDK imports in about 16 ms instead of about 120 ms:** the compiled engine and modules are in the
+  package as base64 text instead of a number array, and each is decoded the first time it's needed: the engine when a
+  `Limitr` is made, and a module only when a policy uses it (`limitr.network()`, `limitr.router()`), so an app that
+  doesn't use one never decodes it.
+- **The compiled engine and modules are about a tenth the size:** they're compressed (Stof's `bstz`), so
+  `typescript/limitr.ts` is 260 KB instead of 2.1 MB, and the Python SDK's engine is 98 KB instead of 900 KB and its
+  Network module 84 KB instead of 684 KB. The Python files keep their names (`engine.bstf`, `network.bstf`, and the
+  new `router.bstf`); Stof reads the compressed format under the `bstf` name.
+- **The Stof package (`limitr.pkg`, `stof add`) includes the Router module.**
 - **The Python skill says Python 3.9+,** as the package requires (it said 3.8+).
 
 ## 0.8.10

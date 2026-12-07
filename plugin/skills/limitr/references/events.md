@@ -106,6 +106,12 @@ come from the Cloud sync helpers. `internal-customer-updated` carries the custom
 the engine holds (loaded, or changed in Cloud), after the engine has the new copy: an app re-renders a customer's plan
 or usage from it.
 
+## Router events
+
+| Event | Payload | From |
+|---|---|---|
+| `router-call` | `customer`, `vendor`, `feature`, `provider`, `model`, `input` (counted), `exact`, `usage` (tokens by kind), `cost` (USD), `outcome` (`ok`, `refused`, `error`, `cancelled`), `ms`, and `error` (`kind`, `message`) when it failed. Prompt and answer text (`messages`, `system`, `text`) only with `router.content: true`. | Limitr Router, once per model call when it's over (`references/router.md`). |
+
 ## Which event to use
 
 - **Bill usage:** `meter-overage` (`overage_price` is what to charge in runes, after grants), or read meters at
@@ -119,3 +125,4 @@ or usage from it.
   with the meter events for what they did next.
 - **Audit custom deals:** `customer-entitlement-given`, `-taken`, and `-restored`.
 - **Cost and margin per call:** `meter.overhead_diff` and `meter.price_diff` on every meter event.
+- **Model calls (cost, tokens, latency, outcome):** `router-call`.

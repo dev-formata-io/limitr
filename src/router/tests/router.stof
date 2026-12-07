@@ -1,0 +1,359 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * Limitr Router: calls through a policy's router, on the mock adapter standing in for Anthropic (so the bundled
+ * catalog prices them). Each test works on its own copy of a policy below, and its own customer.
+ */
+
+/// Every router-call event, from every test (each test reads its own customer's).
+seen: []
+
+#[router-call]
+fn record(event: map) { self.seen.push_back(event); }
+
+
+#[type_ignore]
+/// No router hooks: every call is allowed, priced, and reported.
+Limitr Open: {
+    plans: { free: { default: true, entitlements: {} } }
+    router: {}
+}
+
+#[type_ignore]
+/// Control separate from billing: requests decide before the call, the provider's tokens bill after it.
+Limitr Billed: {
+    credits: {
+        request: { label: 'Request' }
+        sonnet_input: { label: 'Sonnet input', price: { amount: 0.000002 } }
+        sonnet_output: { label: 'Sonnet output', price: { amount: 0.00001 } }
+    }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                chat: { limit: { credit: 'request', value: 2 } }
+                sonnet_input: { limit: { credit: 'sonnet_input', mode: 'soft' } }
+                sonnet_output: { limit: { credit: 'sonnet_output', mode: 'soft' } }
+            }
+        }
+    }
+    router: {
+        fn before(call: obj) -> unknown {
+            if (!call.policy.allow(call.customer, 'chat', 1)) return 'out of requests';
+            null
+        }
+        fn after(call: obj) {
+            call.policy.allow(call.customer, 'sonnet_input', call.usage.get('input'), force = true);
+            call.policy.allow(call.customer, 'sonnet_output', call.usage.get('output'), force = true);
+        }
+    }
+}
+
+#[type_ignore]
+/// A dollar budget: cap each call at what's left (allowance), hold its worst case, settle what it cost.
+Limitr Budget: {
+    credits: { dollar: { label: 'Dollar' } }
+    plans: {
+        free: { default: true, entitlements: { spend: { limit: { credit: 'dollar', value: 0.01 } } } }
+    }
+    router: {
+        fn before(call: obj) -> unknown {
+            call.cap(call.tokens_for(call.policy.allowance(call.customer, 'spend')));
+            const hold = call.policy.reserve(call.customer, 'spend', call.worst_case());
+            if (hold == null) return 'over budget';
+            call.data.insert('hold', hold);
+            null
+        }
+        fn after(call: obj) { call.policy.settle(call.customer, 'spend', call.data.get('hold'), call.cost); }
+        fn error(call: obj) {
+            const hold = call.data.get('hold');
+            if (hold != null) call.policy.release(call.customer, 'spend', hold);
+        }
+    }
+}
+
+#[type_ignore]
+/// Vendor customers: every provider's calls count on its vendor (here, at most 1,000 calls across customers).
+Limitr Vendored: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: {} }
+        vendor: { entitlements: { calls: { limit: { credit: 'request', value: 1000 } } } }
+    }
+    router: {
+        vendor_plan: 'vendor'
+        fn before(call: obj) -> unknown {
+            if (!call.policy.allow(call.vendor, 'calls', 1)) return 'the vendor is at its limit';
+            null
+        }
+    }
+}
+
+#[type]
+/**
+ * Test helpers.
+ */
+TestRouting: {
+    #[static]
+    /// A copy of `policy` with its router loaded, `customers` made, and Anthropic answering from `script`. Drop it.
+    fn policy(source: obj!, customers: list!, script: list = []) -> obj {
+        const policy = copy(source);
+        assert(<Router>.load(policy), <LimitrValidation>.error_message);
+        for (const id in customers) policy.create_customer(id);
+        policy.router.ai.provider('anthropic', {'adapter': 'mock', 'script': script});
+        policy
+    }
+
+    #[static]
+    /// A request to Claude Sonnet 5.5 for `customer`.
+    fn request(customer: str!, text: str = 'Hello') -> map {
+        {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': text}], 'meta': {'customer': customer}}
+    }
+
+    #[static]
+    /// The router-call events for `customer` so far.
+    fn events(context: obj!, customer: str!) -> list {
+        context.seen.filter((event: map): bool => event.get('customer') == customer)
+    }
+
+    #[static]
+    /// The requests Anthropic (the mock) was sent.
+    fn sent(policy: obj!) -> list { policy.router.ai.providers.get('anthropic').get('requests') ?? [] }
+}
+
+
+#[test]
+/// With no hooks, a call goes through, priced from the catalog, and its event carries counts and money.
+async fn open_router_allows_and_reports() {
+    using policy = <TestRouting>.policy(self.Open, ['open_1'], [{'text': 'Hi!', 'usage': {'input': 1000, 'output': 500}}]);
+    const response = await policy.router.chat(<TestRouting>.request('open_1'));
+    assert_eq(response.get('text'), 'Hi!');
+    const events = <TestRouting>.events(self, 'open_1');
+    assert_eq(events.len(), 1);
+    const event = events[0];
+    assert_eq(event.get('outcome'), 'ok');
+    assert_eq(event.get('provider'), 'anthropic');
+    assert_eq(event.get('model'), 'claude-sonnet-5-5');
+    assert_eq(Num::round(event.get('cost'), 9), 0.007, '1,000 input at $2 and 500 output at $10 per million');
+    assert(event.get('input') > 0, 'the input was counted before the call');
+    assert_null(event.get('messages'), 'no content by default');
+}
+
+#[test]
+/// Control before, billing after: two requests allowed, the third refused before it's sent, and the provider's tokens billed.
+async fn control_before_billing_after() {
+    const reply = {'text': 'ok', 'usage': {'input': 1000, 'output': 200}};
+    using policy = <TestRouting>.policy(self.Billed, ['billed_1'], [reply, reply, reply]);
+    await policy.router.chat(<TestRouting>.request('billed_1'));
+    await policy.router.chat(<TestRouting>.request('billed_1'));
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('billed_1')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('kind'), 'denied');
+    assert_eq(refused?.get('message'), 'out of requests');
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'the refused call was never sent');
+    assert_eq(policy.value('billed_1', 'sonnet_input'), 2000);
+    assert_eq(policy.value('billed_1', 'sonnet_output'), 400);
+    const outcomes = <TestRouting>.events(self, 'billed_1').map((event: map): str => event.get('outcome'));
+    assert_eq(outcomes, ['ok', 'ok', 'refused']);
+}
+
+#[test]
+/// A budget caps each call's output at what's left, holds the worst case, and settles the real cost.
+async fn budget_caps_holds_and_settles() {
+    using policy = <TestRouting>.policy(self.Budget, ['budget_1'], [
+        {'text': 'first', 'usage': {'input': 1000, 'output': 500}},
+        {'text': 'second', 'usage': {'input': 1000, 'output': 100}},
+    ]);
+    await policy.router.chat(<TestRouting>.request('budget_1'));
+    assert_eq(Num::round(policy.value('budget_1', 'spend'), 9), 0.007);
+
+    await policy.router.chat(<TestRouting>.request('budget_1'));
+    const second = <TestRouting>.sent(policy)[1];
+    // $0.003 left: what the counted input costs at $2 per million comes off it first, the rest buys output at $10
+    const counted = <TestRouting>.events(self, 'budget_1')[1].get('input');
+    const affordable = Num::floor((0.003 - counted * 2 / 1_000_000) / 10 * 1_000_000);
+    assert(Num::abs(second.get('max_tokens') - affordable) <= 1, `capped at ${second.get('max_tokens')}, expected about ${affordable}`);
+    assert(second.get('max_tokens') < 300 && second.get('max_tokens') > 250);
+    assert_eq(Num::round(policy.value('budget_1', 'spend'), 9), 0.01);
+
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('budget_1')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'over budget');
+    assert_eq(<TestRouting>.sent(policy).len(), 2);
+}
+
+#[test]
+/// A call that fails releases what its before hook held, and reports the error.
+async fn an_error_releases_the_hold() {
+    using policy = <TestRouting>.policy(self.Budget, ['budget_2'], [{'error': {'kind': 'bad_request', 'message': 'no'}}]);
+    let failed = null;
+    try { await policy.router.chat(<TestRouting>.request('budget_2')); }
+    catch (error: map) { failed = error; }
+    assert_eq(failed?.get('kind'), 'bad_request');
+    assert_eq(policy.value('budget_2', 'spend'), 0, 'nothing was spent');
+    assert_eq(policy.allowance('budget_2', 'spend'), 0.01, 'and nothing is still held');
+    const events = <TestRouting>.events(self, 'budget_2');
+    assert_eq(events[0].get('outcome'), 'error');
+    assert_eq(events[0].get('error').get('kind'), 'bad_request');
+}
+
+#[test]
+/// A model the catalog doesn't have is refused, or priced at the policy's unknown-model prices.
+async fn unknown_models() {
+    using policy = <TestRouting>.policy(self.Open, ['open_2'], [{'text': 'ok', 'usage': {'input': 1000, 'output': 1000}}]);
+    const request = <TestRouting>.request('open_2');
+    request.insert('model', 'anthropic/claude-unreleased');
+    let refused = null;
+    try { await policy.router.chat(request); }
+    catch (error: map) { refused = error; }
+    assert(refused?.get('message').contains("isn't in the catalog"), refused);
+
+    policy.router.unknown = 'price';
+    policy.router.unknown_prices = new { input: 1, output: 2 } on policy.router;
+    assert(<Router>.check(policy), <LimitrValidation>.error_message);
+    await policy.router.chat(request);
+    const events = <TestRouting>.events(self, 'open_2');
+    const priced = events[events.len() - 1];
+    assert_eq(Num::round(priced.get('cost'), 9), 0.003, 'at $1 and $2 per million');
+}
+
+#[test]
+/// With a vendor plan, each provider gets a vendor customer, and hooks control it next to the user.
+async fn vendor_customers_stack_with_users() {
+    using policy = <TestRouting>.policy(self.Vendored, ['vendored_1'], [{'text': 'ok', 'usage': {'input': 10, 'output': 10}}]);
+    await policy.router.chat(<TestRouting>.request('vendored_1'));
+    assert_eq(policy.value('vendor:anthropic', 'calls'), 1, 'the vendor customer was made and metered');
+    assert_eq(<TestRouting>.events(self, 'vendored_1')[0].get('vendor'), 'vendor:anthropic');
+}
+
+#[test]
+/// Who a call is for: its meta, then the request's own metadata, then the router's default.
+async fn who_a_call_is_for() {
+    using policy = <TestRouting>.policy(self.Open, [], [
+        {'text': 'a', 'usage': {'input': 1, 'output': 1}},
+        {'text': 'b', 'usage': {'input': 1, 'output': 1}},
+        {'text': 'c', 'usage': {'input': 1, 'output': 1}},
+    ]);
+    policy.router.customer = 'who_default';
+    const request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}],
+        'options': {'metadata': {'user_id': 'who_metadata'}}};
+    await policy.router.chat(request, {'customer': 'who_meta'});
+    await policy.router.chat(request);
+    request.remove('options');
+    await policy.router.chat(request);
+    assert_eq(<TestRouting>.events(self, 'who_meta').len(), 1);
+    assert_eq(<TestRouting>.events(self, 'who_metadata').len(), 1);
+    assert_eq(<TestRouting>.events(self, 'who_default').len(), 1);
+}
+
+#[test]
+/// The router keeps nothing from a call: content goes on events only when the policy opts in.
+async fn content_only_when_the_policy_opts_in() {
+    using policy = <TestRouting>.policy(self.Open, ['open_3'], [{'text': 'the answer', 'usage': {'input': 1, 'output': 1}}]);
+    policy.router.content = true;
+    await policy.router.chat(<TestRouting>.request('open_3', 'the question'));
+    const event = <TestRouting>.events(self, 'open_3')[0];
+    assert_eq(event.get('text'), 'the answer');
+    const message = event.get('messages')[0];
+    assert_eq(message.get('role'), 'user');
+    assert(`${message.get('content')}`.contains('the question'), message);
+}
+
+#[test]
+/// An SDK's own request goes through the same hooks and comes back in its format; a refusal is the API's 403.
+async fn forwarded_requests_use_the_policy() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Billed, ['billed_2'], [reply, reply]);
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const meta = {'customer': 'billed_2'};
+    for (const expected in [200, 200, 403]) {
+        const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, meta);
+        assert_eq(answer.get('status'), expected);
+    }
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, meta);
+    assert(answer.get('body').contains('out of requests'), answer.get('body'));
+    assert_eq(policy.value('billed_2', 'sonnet_input'), 20);
+}
+
+#[test]
+/// A policy update brings new router settings and hooks, and keeps the Ai (its providers and their state).
+async fn an_update_takes_the_new_router() {
+    using policy = <TestRouting>.policy(self.Open, ['open_4'], [{'text': 'ok', 'usage': {'input': 1, 'output': 1}}]);
+    const ai = policy.router.ai;
+    const updated = new {};
+    parse("unknown: 'refuse'\nfn before(call: obj) -> unknown { 'closed for maintenance' }", updated);
+    assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
+    assert_eq(policy.router.ai, ai, 'the same Ai');
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('open_4')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'closed for maintenance');
+}
+
+#[test]
+/// A catalog of another major version is refused.
+fn catalog_versions() {
+    using policy = <TestRouting>.policy(self.Open, []);
+    policy.router.catalog = new { version: 2.0.0 } on policy.router;
+    assert_not(<Router>.check(policy));
+    assert(<LimitrValidation>.error_message.contains('version 2.0.0'), <LimitrValidation>.error_message);
+}
+
+#[test]
+/// A stream settles when it ends; closing one early releases its hold and reports it cancelled.
+async fn streams_settle_or_release() {
+    using policy = <TestRouting>.policy(self.Budget, ['budget_4'], [
+        {'text': 'one two three', 'usage': {'input': 10, 'output': 3}},
+        {'text': 'never read', 'usage': {'input': 10, 'output': 3}},
+    ]);
+    const call = await policy.router.stream(<TestRouting>.request('budget_4'));
+    let text = '';
+    let event = await policy.router.next(call);
+    while (event != null) {
+        if (event.get('type') == 'text') text += event.get('text');
+        event = await policy.router.next(call);
+    }
+    assert_eq(text, 'one two three');
+    const spent = policy.value('budget_4', 'spend');
+    assert_eq(Num::round(spent, 9), Num::round((10 * 2 + 3 * 10) / 1_000_000.0, 9));
+
+    const second = await policy.router.stream(<TestRouting>.request('budget_4'));
+    await policy.router.next(second);
+    assert(await policy.router.close(second));
+    assert_not(await policy.router.close(second), 'closing again does nothing');
+    assert_null(await policy.router.next(second), 'and a closed stream gives nothing');
+    assert_eq(policy.value('budget_4', 'spend'), spent, 'the closed call spent nothing');
+    assert_eq(Num::round(policy.allowance('budget_4', 'spend'), 9), Num::round(0.01 - spent, 9), 'and holds nothing');
+    const outcomes = <TestRouting>.events(self, 'budget_4').map((event: map): str => event.get('outcome'));
+    assert_eq(outcomes, ['ok', 'cancelled']);
+}
+
+#[test]
+/// A provider for one key (Ex. the key an SDK's request carried) is priced and reported as its catalog's provider.
+async fn a_key_provider_is_its_catalog_provider() {
+    using policy = <TestRouting>.policy(self.Open, ['open_5']);
+    policy.router.ai.provider('anthropic-key-k1', {'adapter': 'mock', 'catalog': 'anthropic',
+        'script': [{'text': 'ok', 'usage': {'input': 1000, 'output': 0}}]});
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, 'anthropic-key-k1', {'customer': 'open_5'});
+    assert_eq(answer.get('status'), 200);
+    const event = <TestRouting>.events(self, 'open_5')[0];
+    assert_eq(event.get('provider'), 'anthropic');
+    assert_eq(Num::round(event.get('cost'), 9), 0.002, '1,000 input at $2 per million');
+}

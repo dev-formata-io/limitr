@@ -1,0 +1,56 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * Anthropic's models: prices in USD per million tokens, from the pricing page (`source`), and limits from the models
+ * page, both checked on `checked`. `cache_write` is a 5-minute cache write and `cache_write_1h` a 1-hour one;
+ * `cache_read` is a cache hit. A model with `tiers` has higher prices for a prompt over `above` tokens (cache reads and
+ * writes count toward it), each request priced on its own.
+ */
+
+adapter: 'anthropic'
+key: 'anthropic'
+source: 'https://platform.claude.com/docs/en/about-claude/pricing'
+limits_source: 'https://platform.claude.com/docs/en/about-claude/models/overview'
+checked: '2026-12-07'
+
+models: {
+    'claude-fable-5-2': {
+        label: 'Claude Fable 5.2'
+        context: 1000000
+        max_output: 128000
+        prices: { input: 8, output: 40, cache_read: 0.2, cache_write: 10, cache_write_1h: 16 }
+    }
+    'claude-opus-5-5': {
+        label: 'Claude Opus 5.5'
+        context: 1000000
+        max_output: 128000
+        prices: { input: 4, output: 20, cache_read: 0.2, cache_write: 5, cache_write_1h: 8 }
+    }
+    'claude-sonnet-5-5': {
+        label: 'Claude Sonnet 5.5'
+        context: 1000000
+        max_output: 128000
+        prices: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, cache_write_1h: 4 }
+    }
+    'claude-haiku-5-5': {
+        label: 'Claude Haiku 5.5'
+        context: 1000000
+        max_output: 128000
+        prices: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, cache_write_1h: 0.2 }
+        tiers: [{ above: 100000, prices: { input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625, cache_write_1h: 1 } }]
+    }
+}

@@ -1,0 +1,168 @@
+# Limitr Router: `policy.router`
+
+Limitr Router puts the model calls an app makes under its policy. The SDK's router (`limitr.router()`, see the SDK
+skill) sends every call through the Router module, which finds who the call is for, prices it from the model catalog,
+counts its input, and runs the hooks in the policy's `router` section. The module is in `src/router`.
+
+## The section
+
+```stof
+Limitr policy: {
+    credits: { dollar: { label: 'Dollar' } }
+    plans: { starter: { default: true, entitlements: { spend: { limit: { credit: 'dollar', value: 5 } } } } }
+
+    router: {
+        customer: null          // who a call is for when nothing names anyone
+        feature: null           // the feature, likewise
+        unknown: 'refuse'       // a model the catalog doesn't have: 'refuse' it, or 'price' it at unknown_prices
+        unknown_prices: null    // USD per million tokens: { input, output, cache_read?, cache_write? }
+        vendor_plan: null       // a plan for vendor customers ('vendor:<provider>'), made on a provider's first call
+        content: false          // put the request and answer text on router-call events
+        catalog: null           // catalog entries over the bundled ones (same shape, below)
+
+        fn before(call: obj) -> unknown { ... }   // a reason (str) refuses the call; null lets it go
+        fn after(call: obj) { ... }               // after a call that worked
+        fn error(call: obj) { ... }               // after a call that failed, was refused, or was stopped
+    }
+}
+```
+
+Every field is optional, and so is the section: with no hooks, every call (of a model the catalog has) is allowed,
+priced, and reported. `before` is always followed by `after` or `error`, so a hold made in `before` can always be
+settled or released. A refusal from `before` reaches the caller as the AI package's `denied` error (through a
+provider's SDK, the provider's 403).
+
+**Who a call is for:** the call's meta `customer` (from the SDK: a call's own options or the `x-limitr-customer`
+header), then the request's own metadata (Anthropic's `metadata.user_id`, OpenAI's `user`), then `router.customer`.
+The feature is the meta `feature` (the `x-limitr-feature` header), then `router.feature`. Customers must exist, as
+for any engine call; hooks that call the engine on an unknown customer get its usual denial.
+
+The engine loads and checks the section with the module (`#[limitr_valid]`, `#[limitr_policy_updated]`), so a policy
+published by Limitr Cloud with a changed `router` takes effect on the next call, and keeps the providers the SDK set.
+
+## The call (RouterCall)
+
+Each hook gets the call:
+
+| Field | Set | What |
+| --- | --- | --- |
+| `customer`, `feature` | before | Who and what it's for (above). |
+| `vendor` | before | The provider's vendor customer (`vendor:anthropic`) with a `vendor_plan`, else null. |
+| `provider`, `model` | before | The catalog's provider and the model ID (Ex. `'anthropic'`, `'claude-sonnet-5-5'`). |
+| `entry` | before | The catalog's model (`prices`, `context`, `max_output`, `tiers`), or a stand-in for an unknown model. |
+| `input`, `exact` | before | The counted input tokens, and whether the count is exact (Claude's is an estimate). |
+| `request` | before | The request in the common format (`messages`, `system`, `max_tokens`, `meta`, ...). |
+| `policy` | before | The policy, for engine calls: `call.policy.allow(call.customer, 'chat', 1)`. |
+| `data` | before | A map for the hooks' own values (Ex. a hold from `reserve`). |
+| `usage`, `cost` | after | Tokens by kind (`input`, `output`, `cache_read`, `cache_write`, ...) and their price in USD. |
+| `error` | error | The AI package's error (`kind`, `message`, ...). |
+| `outcome` | after/error | `ok`, `refused`, `error`, or `cancelled` (a stream stopped early). |
+
+Functions:
+
+- `max_tokens()`: the output the call may make, the request's `max_tokens` or the model's largest.
+- `cap(tokens)`: lower the call's `max_tokens` (never raises it, never below 1).
+- `tokens_for(usd)`: how many output tokens `usd` pays for after the call's input, at the model's prices.
+- `worst_case()`: the most the call can cost, its input and all of `max_tokens()`, in USD.
+- `price(usage)`: what `usage` costs in USD at the model's prices (its tier when the prompt is long).
+
+Prices are the provider's, in USD. What the customer pays is the policy's: convert with credits and the exchange as
+for anything else (Ex. a `dollar` credit, or a credit per model with its own price).
+
+## Patterns
+
+Control separate from billing: a request credit decides before the call, the provider's tokens bill after it (soft
+limits, so a call is never refused after it ran).
+
+```stof
+router: {
+    fn before(call: obj) -> unknown {
+        if (!call.policy.allow(call.customer, 'chat', 1)) return 'out of requests';
+        null
+    }
+    fn after(call: obj) {
+        call.policy.allow(call.customer, 'sonnet_input', call.usage.get('input'), force = true);
+        call.policy.allow(call.customer, 'sonnet_output', call.usage.get('output'), force = true);
+    }
+}
+```
+
+A dollar budget: cap the call at what's left (`allowance`), hold its worst case, settle what it cost, release on an
+error.
+
+```stof
+router: {
+    fn before(call: obj) -> unknown {
+        call.cap(call.tokens_for(call.policy.allowance(call.customer, 'spend')));
+        const hold = call.policy.reserve(call.customer, 'spend', call.worst_case());
+        if (hold == null) return 'over budget';
+        call.data.insert('hold', hold);
+        null
+    }
+    fn after(call: obj) { call.policy.settle(call.customer, 'spend', call.data.get('hold'), call.cost); }
+    fn error(call: obj) {
+        const hold = call.data.get('hold');
+        if (hold != null) call.policy.release(call.customer, 'spend', hold);
+    }
+}
+```
+
+Vendor limits across every customer: a vendor customer per provider, on its own plan. Controls stack: check the
+vendor and the user in `before` (gates, then holds), and release every hold made so far when one refuses.
+
+```stof
+plans: {
+    starter: { default: true, entitlements: { ... } }
+    vendor: { entitlements: { calls: { limit: { credit: 'request', value: 1000 } } } }
+}
+router: {
+    vendor_plan: 'vendor'
+    fn before(call: obj) -> unknown {
+        if (!call.policy.allow(call.vendor, 'calls', 1)) return 'the vendor is at its limit';
+        null
+    }
+}
+```
+
+More designs (stacking, a credit per model) are in `patterns.md`; in a router they go in these hooks.
+
+## The catalog
+
+The bundled catalog (`src/router/catalog`) lists each provider (`adapter`, `key`, `source`, `checked`) and its
+`models`, each with `prices` in USD per million tokens (`input`, `output`, `cache_read`, `cache_write`,
+`cache_write_1h`), `context`, `max_output`, and optional `tiers` (`{ above, prices }`: higher prices for a prompt
+over `above` tokens). It has Anthropic's models today. A policy's `router.catalog` has the same shape and comes first:
+
+```stof
+router: {
+    catalog: {
+        providers: {
+            anthropic: { models: { 'claude-sonnet-5-5': { prices: { input: 1.5, output: 8 } } } }
+        }
+    }
+}
+```
+
+A `version` in `router.catalog` must have the router's catalog major version (1), or the policy is refused.
+
+## The router-call event
+
+Sent when each call is over (after `after` or `error`), as `router-call`:
+
+```json
+{ "customer": "acme", "vendor": null, "feature": "chat", "provider": "anthropic", "model": "claude-sonnet-5-5",
+  "input": 12, "exact": false, "usage": { "input": 12, "output": 40 }, "cost": 0.000424, "outcome": "ok", "ms": 812 }
+```
+
+A failed or refused call adds `error` (`kind`, `message`). With `router.content: true`, it also carries `messages`,
+`system`, and the answer's `text`; it never does otherwise. Handle it like any event (`#[router-call]` in the policy,
+or the SDK's handler). The hooks' own engine calls send their usual meter events.
+
+## Mistakes
+
+1. **Refusing in `after`.** The call already ran and the provider billed it: meter with `force = true` (or soft
+   limits) after a call, and decide in `before`.
+2. **A hold without an `error` hook.** A failed or stopped call leaves the hold open until it expires.
+3. **Pricing the customer in provider USD.** `cost` is what the provider charges; what the customer pays comes from
+   the policy's credits.
+4. **Growing the document per call.** Keep values in `call.data` (dropped with the call), not on the policy.

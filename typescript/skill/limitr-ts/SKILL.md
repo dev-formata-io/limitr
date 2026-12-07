@@ -4,7 +4,9 @@ description: >
   Use Limitr from TypeScript or JavaScript with the @formata/limitr package: create the engine, load policies and
   customers, gate calls with allow/check, feature flags and rollouts, give or take a customer's features, reserve
   and settle LLM calls, predict output tokens before a call, handle events, persist customer state, and connect to
-  Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), and govern agents
+  Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), route model calls
+  through the policy with Limitr Router (limitr.router(): router.fetch for a provider's SDK, or router.chat and
+  router.stream), and govern agents
   built on the Claude Agent SDK (references/claude-agent-sdk.md) or calls made with the Claude Messages API
   (references/claude-messages.md). Use for code that imports @formata/limitr or calls
   Limitr.new / Limitr.cloud, and for integrating usage limits, credits, or pricing into a Node, Deno, Bun, or browser
@@ -356,6 +358,42 @@ const limitr = await Limitr.cloud({ token: process.env.LIMITR_TOKEN! });
   stays current as Cloud changes the customer. To re-render when it does, handle `internal-customer-updated`: the
   engine sends it (the customer, as JSON) each time Cloud sends a customer, after it has the new copy. Read what the
   page shows from a `setTimeout` (after the engine's call) and re-render when it changed.
+
+## Limitr Router
+
+`await limitr.router(init)` puts the model calls your app makes under the policy's `router` section (its hooks
+allow, reserve, cap, and settle each call; see `references/router.md` in the limitr skill). It loads the AI package
+and the Router module the first time, and each router has its own defaults over the same policy.
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+
+const router = await limitr.router({ customer: 'acme', feature: 'chat' });
+const anthropic = new Anthropic({ fetch: router.fetch });   // every call now goes through the policy
+
+await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, messages },
+    { headers: { 'x-limitr-customer': user.id, 'x-limitr-feature': 'summarize' } });
+```
+
+- **`router.fetch`** goes in a provider SDK's `fetch` option. Model API requests (Anthropic Messages, OpenAI
+  Responses and Chat Completions, Gemini, and their token counting) go through the policy and come back in the
+  provider's format; anything else goes out unchanged. A refusal is the provider's 403, so the SDK throws its usual
+  `PermissionDeniedError` with the policy's reason.
+- **`router.chat(request, { customer, feature, meta })`** and **`router.stream(...)`** call the provider with no SDK
+  installed, in Stof's common format: `{ model: 'anthropic/claude-sonnet-5-5', messages, system?, max_tokens? }`.
+  `chat` resolves to `{ text, message, tool_calls, stop, usage }`; `stream` is an async generator of events (`type`:
+  `text`, `thinking`, `tool_call`, `usage`, `stop`, ...), and breaking out of it closes the call (the hold is
+  released). Errors are the AI package's (`kind`, `message`, `status`; a refusal is `kind: 'denied'`).
+- **Who a call is for:** the call's options or the `x-limitr-customer` / `x-limitr-feature` headers, then the
+  request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`. Hooks call the
+  engine for that customer, so create it first (an unknown customer is denied, as for `allow`).
+- **Keys:** `keys: { anthropic: process.env.ANTHROPIC_API_KEY }`, or by default the key the SDK's request carries
+  (`requestKeys: false` turns that off). Keys are Stof secrets: the policy's hooks use them but can't read them, and
+  each goes only to its provider's hosts (`hosts` adds hosts; `providers` sets a provider's `url`, Ex. a proxy).
+- **`timeout`**: the longest one call may run (10 minutes by default; `null` for none). Router calls run beside the
+  policy's other calls, so a long answer never holds up `allow`.
+- Handle the `router-call` event (with `addHandler`) for each call's tokens, cost in USD, latency, and outcome. It
+  carries no prompt or answer text unless the policy sets `router.content: true`.
 
 ## Limitr Network
 

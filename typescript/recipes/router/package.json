@@ -1,0 +1,13 @@
+{
+    "name": "limitr-recipe-router",
+    "private": true,
+    "type": "module",
+    "description": "Limitr Router: model calls under a policy's router, standalone (router.chat, router.stream) and through the Anthropic SDK (router.fetch), against a stand-in Anthropic API.",
+    "scripts": {
+        "test": "node --no-warnings test.mjs"
+    },
+    "dependencies": {
+        "@anthropic-ai/sdk": "^1.8.0",
+        "@formata/limitr": "file:../.."
+    }
+}
