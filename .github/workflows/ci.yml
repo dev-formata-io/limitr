@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 env:
-  STOF_CLI: https://github.com/dev-formata-io/stof-cli/releases/download/v0.17.2/stof-cli-installer.sh
+  STOF_CLI: https://github.com/dev-formata-io/stof-cli/releases/download/v0.17.3/stof-cli-installer.sh
 
 jobs:
   engine:
@@ -67,10 +67,10 @@ jobs:
       - name: Build the package
         run: pip install build pytest && python -m build python
       - name: Tests
-        # the router's SDK tests use the Anthropic SDK, which needs Python 3.10 or later (they're skipped on 3.9)
+        # the router's SDK tests use the Anthropic and OpenAI SDKs, which need Python 3.10 or later (they're skipped on 3.9)
         run: |
           pip install python/dist/*.whl
-          if [ "${{ matrix.python }}" != '3.9' ]; then pip install anthropic; fi
+          if [ "${{ matrix.python }}" != '3.9' ]; then pip install anthropic openai; fi
           cd python/tests && python -m pytest -q
       - name: Recipe tests
         # the Claude Agent SDK and the Anthropic SDK need Python 3.10 or later

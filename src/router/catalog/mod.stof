@@ -15,11 +15,53 @@
 //
 
 /*!
- * The router's bundled catalog: what each provider charges, by model. A policy's `router.catalog` has the same shape
- * and goes over it (Ex. negotiated rates, private models). Every price has a source and the date it was checked.
- * `version` is the catalog's format: a router reads catalogs of its own major version.
+ * The router's bundled catalog: each provider the router knows, how to reach it, and what its models cost. A policy's
+ * `router.catalog` has the same shape and goes over it (Ex. negotiated rates, private models).
+ *
+ * One file per provider, imported below. A provider's file is the only place its details live:
+ *
+ *     adapter: 'openai_chat'                   // the AI package adapter that speaks its API
+ *     url: 'https://api.example.com/v1'        // where it is
+ *     hosts: ['api.example.com']               // where its key may go, and which requests are priced as it
+ *     key: 'example'                           // the key's name (the app gives it: keys: { example: '...' })
+ *     free: true                               // (optional) every model costs nothing (Ex. a local server)
+ *     source: 'https://example.com/pricing'    // where the prices come from
+ *     checked: '2026-12-07'                    // when they were last checked there
+ *     models: {
+ *         'example-1': {
+ *             label: 'Example 1'
+ *             context: 1000000                 // the context window, in tokens
+ *             max_output: 128000               // (optional) the most output tokens a call can ask for
+ *             prices: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }   // USD per million tokens
+ *             tiers: [{ above: 200000, prices: { ... } }]          // (optional) a long prompt's prices
+ *             changes: [{ from: '2027-01-01', prices: { ... } }]   // (optional) announced changes, from their date
+ *         }
+ *     }
+ *
+ * A price can be a function of the call instead of a number, for one that changes (Ex. by the time of day):
+ *
+ *     prices: { output: 1.2, fn input(call: obj) -> float { <ExampleHours>.peak() ? 0.3 : 0.15 } }
+ *
+ * The catalog's tests (src/router/tests/catalog.stof) and both SDKs' router tests walk every provider here, so a new
+ * file is tested as it is. `version` is the catalog's format: a router reads catalogs of its own major version.
  */
 
 version: 1.0.0
 
+/// The model every model of a `free` provider is (Ex. a local model server's): it costs nothing.
+free: { label: 'Free', prices: { input: 0, output: 0 } }
+
 import './anthropic' as self.providers.anthropic;
+import './openai' as self.providers.openai;
+import './gemini' as self.providers.gemini;
+import './xai' as self.providers.xai;
+import './deepseek' as self.providers.deepseek;
+import './groq' as self.providers.groq;
+import './mistral' as self.providers.mistral;
+import './cerebras' as self.providers.cerebras;
+import './together' as self.providers.together;
+import './fireworks' as self.providers.fireworks;
+import './openrouter' as self.providers.openrouter;
+import './ollama' as self.providers.ollama;
+import './vllm' as self.providers.vllm;
+import './lmstudio' as self.providers.lmstudio;

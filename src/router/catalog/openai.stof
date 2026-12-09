@@ -1,0 +1,79 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * OpenAI's models: prices in USD per million tokens (Standard processing), and limits, from each model's page
+ * (`source` is the pricing page; each model's page is under `models_source`), checked on `checked`. `cache_read` is
+ * cached input, `cache_write` a write with the default 30-minute lifetime, and `cache_write_12h` a 12-hour one
+ * (`prompt_cache_options.ttl`: 2.5 times the input price). Every model has higher prices for a
+ * prompt over 272K tokens (`tiers`: twice the input and cache prices, and 1.5 times the output, for the whole
+ * request). `context` is the context window; a request's input can be at most 922K of it.
+ *
+ * OpenAI hasn't published GPT-6's tokenizer, so these models' input counts are estimates.
+ */
+
+adapter: 'openai'
+url: 'https://api.openai.com/v1'
+hosts: ['api.openai.com']
+key: 'openai'
+source: 'https://developers.openai.com/api/docs/pricing'
+models_source: 'https://developers.openai.com/api/docs/models'
+checked: '2026-12-07'
+
+models: {
+    'gpt-6.2-astra': {
+        label: 'GPT-6.2 Astra'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 8, output: 40, cache_read: 0.4, cache_write: 10, cache_write_12h: 20 }
+        tiers: [{ above: 272000, prices: { input: 16, output: 60, cache_read: 0.8, cache_write: 20, cache_write_12h: 40 } }]
+    }
+    'gpt-6.2-sol': {
+        label: 'GPT-6.2 Sol'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5 }
+        tiers: [{ above: 272000, prices: { input: 4, output: 15, cache_read: 0.2, cache_write: 5, cache_write_12h: 10 } }]
+    }
+    'gpt-6-astra': {
+        label: 'GPT-6 Astra'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 10, output: 50, cache_read: 1, cache_write: 12.5, cache_write_12h: 25 }
+        tiers: [{ above: 272000, prices: { input: 20, output: 75, cache_read: 2, cache_write: 25, cache_write_12h: 50 } }]
+    }
+    'gpt-6.1-sol': {
+        label: 'GPT-6.1 Sol'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5 }
+        tiers: [{ above: 272000, prices: { input: 4, output: 15, cache_read: 0.2, cache_write: 5, cache_write_12h: 10 } }]
+    }
+    'gpt-6.1-terra': {
+        label: 'GPT-6.1 Terra'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25, cache_write_12h: 2.5 }
+        tiers: [{ above: 272000, prices: { input: 2, output: 7.5, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5 } }]
+    }
+    'gpt-6-luna': {
+        label: 'GPT-6 Luna'
+        context: 1050000
+        max_output: 128000
+        prices: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, cache_write_12h: 0.25 }
+        tiers: [{ above: 272000, prices: { input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, cache_write_12h: 0.5 } }]
+    }
+}

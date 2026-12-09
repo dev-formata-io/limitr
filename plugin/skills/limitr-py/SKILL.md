@@ -305,19 +305,23 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
 
 - **`router.http_client()`** / **`router.async_http_client()`** go in a provider SDK's `http_client`. Model API
   requests go through the policy and come back in the provider's format; anything else goes out unchanged. A refusal
-  is the provider's 403 (`anthropic.PermissionDeniedError`, with the policy's reason). The client is made with the
-  SDK's HTTP library: `library='auto'` (the default) uses `httpx2` when it's installed (Anthropic's SDK 2.x), else
-  `httpx` (Ex. OpenAI's SDK); pass `library='httpx'` to choose. Other keyword arguments go to the client.
+  is the provider's 403 (Ex. `anthropic.PermissionDeniedError`, with the policy's reason). The client is made with
+  the SDK's HTTP library: `library='auto'` (the default) uses `httpx2` when it's installed (Anthropic's SDK 2.x and
+  OpenAI's 3.x use it), else `httpx`; pass `library='httpx'` for an SDK that still uses httpx. Other keyword arguments
+  go to the client.
 - **`router.chat(request, customer=None, feature=None, meta=None)`** and **`router.stream(...)`** call the provider
   with no SDK installed, in Stof's common format (`{'model': 'anthropic/claude-sonnet-5-5', 'messages': [...]}`).
   `chat` returns `{text, message, tool_calls, stop, usage}`; `stream` is a generator of events, and leaving it early
   closes the call (the hold is released). Errors raise `ValueError` with the AI package's error (a refusal is the
   kind `denied`).
-- **Who a call is for, keys, and hosts** work as in TypeScript: `keys={'anthropic': ...}` or the SDK's own key
-  (`request_keys=False` turns that off), `hosts`, `providers`, and `timeout` (seconds, 600 by default).
-- **One call at a time per engine:** Stof's Python host holds the document for a whole call, including while it waits
-  on the network, so calls on one `Limitr` (and its other methods) wait for each other. Use one `Limitr` per worker
-  thread or process. The async client runs engine calls on a worker thread, so the event loop keeps going.
+- **Who a call is for, keys, hosts, and where a request goes** work as in TypeScript: a request goes where the SDK
+  sends it (its `base_url`), priced as the catalog provider at that host; `keys={'anthropic': ...}` go only to their
+  provider's hosts, else the SDK's own key is used (`request_keys=False` turns that off); `hosts`, `providers`, and
+  `timeout` (seconds, 600 by default). `router.catalog()` returns the catalog; local servers (Ollama, vLLM, LM Studio)
+  need `limitr.doc.allow_private_network()`.
+- **Calls side by side:** a call lets go of the engine while it waits on the provider, so one `Limitr` serves model
+  calls from many threads at once, and a stream doesn't hold up the others. The async client runs engine calls on a
+  worker thread, so the event loop keeps going.
 - Handle the `router-call` event (`add_handler`) for each call's tokens, cost in USD, latency, and outcome. It carries
   no prompt or answer text unless the policy sets `router.content: true`.
 

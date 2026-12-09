@@ -47,11 +47,12 @@ RouterCall: {
     obj policy: null
 
 
-    /// The output tokens this call may make: the request's `max_tokens`, else the model's largest.
+    /// The output tokens this call may make: the request's `max_tokens`, else the model's largest (its context when
+    /// the catalog doesn't say).
     fn max_tokens() -> int {
         const asked = self.request?.max_tokens;
         if (asked != null) return asked as int;
-        (self.entry?.max_output ?? 4096) as int
+        (self.entry?.max_output ?? self.entry?.context ?? 4096) as int
     }
 
 
@@ -72,26 +73,53 @@ RouterCall: {
         const input: float = usage.get('input') ?? 0;
         const read: float = usage.get('cache_read') ?? 0;
         const write: float = usage.get('cache_write') ?? 0;
-        const hour: float = usage.get('cache_write_1h') ?? 0;
+        const hour: float = usage.get('cache_write_1h') ?? 0;    // Anthropic's 1-hour writes
+        const half_day: float = usage.get('cache_write_12h') ?? 0; // OpenAI's 12-hour writes
         const output: float = usage.get('output') ?? 0;
+        const per_input = self.rate(prices, 'input');
+        const per_write = self.rate(prices, 'cache_write') ?? per_input;
         const total = (
-            input * prices.input +
-            read * (prices.cache_read ?? prices.input) +
-            (write - hour) * (prices.cache_write ?? prices.input) +
-            hour * (prices.cache_write_1h ?? prices.cache_write ?? prices.input) +
-            output * prices.output
+            input * per_input +
+            read * (self.rate(prices, 'cache_read') ?? per_input) +
+            (write - hour - half_day) * per_write +
+            hour * (self.rate(prices, 'cache_write_1h') ?? per_write) +
+            half_day * (self.rate(prices, 'cache_write_12h') ?? per_write) +
+            output * self.rate(prices, 'output')
         );
         total / 1_000_000
     }
 
 
-    /// The prices that apply to `usage` (a tier when its prompt is over the tier's `above`), or null without an entry.
+    /**
+     * One of a set of prices (USD per million tokens), or null when it doesn't have it: a number, or a function of
+     * this call for a price that changes (Ex. `fn input(call: obj) -> float { ... }` for a rate by the time of day).
+     */
+    fn rate(prices: obj, kind: str!) -> unknown {
+        if (prices == null) return null;
+        const value = prices.get(kind);
+        if (typeof value == 'fn') return value(self) as float;
+        value
+    }
+
+
+    /**
+     * The prices that apply to `usage`, or null without an entry: the model's prices (and `tiers`) as of today (its
+     * last `changes` entry whose `from` date, UTC, has come, Ex. when an introductory price ends: each change has its
+     * own prices and tiers), and a tier of them when the prompt is over the tier's `above`.
+     */
     fn prices_for(usage: map) -> obj {
         if (self.entry == null) return null;
+        let current = self.entry;
+        if (self.entry.changes != null) {
+            const today = Time::to_rfc3339(Time::now()).substring(0, 10);
+            for (const change in self.entry.changes) {
+                if (change.from <= today) current = change;
+            }
+        }
         const input: float = usage.get('input') ?? 0;
         const prompt = input + (usage.get('cache_read') ?? 0) + (usage.get('cache_write') ?? 0);
-        let prices = self.entry.prices;
-        for (const tier in self.entry.tiers ?? []) {
+        let prices = current.prices;
+        for (const tier in current.tiers ?? []) {
             if (prompt > tier.above) prices = tier.prices;
         }
         prices
@@ -107,11 +135,11 @@ RouterCall: {
     /// How many output tokens `usd` pays for after this call's input, at this model's prices (0 when it doesn't
     /// cover the input).
     fn tokens_for(usd: float) -> float {
-        const prices = self.prices_for(map(('input', self.input)));
-        if (prices == null || prices.output <= 0) return self.max_tokens();
+        const output = self.rate(self.prices_for(map(('input', self.input))), 'output');
+        if (output == null || output <= 0) return self.max_tokens();
         const left = usd - self.price(map(('input', self.input)));
         if (left <= 0) return 0;
-        Num::floor(left / prices.output * 1_000_000)
+        Num::floor(left / output * 1_000_000)
     }
 
 

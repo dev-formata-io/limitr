@@ -39,6 +39,7 @@ for any engine call; hooks that call the engine on an unknown customer get its u
 
 The engine loads and checks the section with the module (`#[limitr_valid]`, `#[limitr_policy_updated]`), so a policy
 published by Limitr Cloud with a changed `router` takes effect on the next call, and keeps the providers the SDK set.
+A call already open (Ex. a stream) finishes under the hooks it started with.
 
 ## The call (RouterCall)
 
@@ -128,22 +129,45 @@ More designs (stacking, a credit per model) are in `patterns.md`; in a router th
 
 ## The catalog
 
-The bundled catalog (`src/router/catalog`) lists each provider (`adapter`, `key`, `source`, `checked`) and its
-`models`, each with `prices` in USD per million tokens (`input`, `output`, `cache_read`, `cache_write`,
-`cache_write_1h`), `context`, `max_output`, and optional `tiers` (`{ above, prices }`: higher prices for a prompt
-over `above` tokens). It has Anthropic's models today. A policy's `router.catalog` has the same shape and comes first:
+The bundled catalog (`src/router/catalog`, one file per provider; its `mod.stof` shows the shape) lists each
+provider: `adapter` (the AI package adapter for its API), `url`, `hosts` (where its key may go, and which requests
+are priced as it), `key` (the key's name), `free` (every model costs nothing, Ex. a local server), `source` and
+`checked` (where and when its prices were checked), and `models`. Each model has `label`, `context`, `max_output`
+(optional), `prices` in USD per million tokens (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`),
+optional `tiers` (`{ above, prices }`: higher prices for a prompt over `above` tokens), and optional `changes`
+(`{ from: 'YYYY-MM-DD', prices, tiers }`: announced prices that apply from their date, UTC). A price can be a function
+of the call instead of a number (`fn input(call: obj) -> float { ... }`), for one that changes: DeepSeek's are, by
+its peak hours. `router.catalog()` in the SDKs shows a function's value now, and lists it in the model's `dynamic`.
+
+It has Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, and Groq with models and prices; Mistral, Cerebras, Together
+AI, Fireworks AI, and OpenRouter with how to reach them but no models yet; and Ollama, vLLM, and LM Studio on the
+local machine, free. A model the catalog doesn't have follows `unknown`. Known gaps: GPT-6's input counts are
+estimates (its tokenizer isn't public), DeepSeek's off-peak price doesn't know Chinese public holidays, and xAI's prices over 200K tokens aren't published.
+
+A policy's `router.catalog` has the same shape and comes first, field by field (Ex. a negotiated price, a private
+model, or a provider of your own with its `adapter`, `url`, and `hosts`):
 
 ```stof
 router: {
     catalog: {
         providers: {
-            anthropic: { models: { 'claude-sonnet-5-5': { prices: { input: 1.5, output: 8 } } } }
+            anthropic: { models: { 'claude-sonnet-5-5': { label: 'Sonnet (our rate)', context: 1000000, prices: { input: 1.5, output: 8 } } } }
+            mistral: { models: { 'mistral-large-latest': { label: 'Mistral Large', context: 128000, prices: { input: 0.7, output: 2.1 } } } }
         }
     }
 }
 ```
 
 A `version` in `router.catalog` must have the router's catalog major version (1), or the policy is refused.
+
+## Where a call goes
+
+A call through `chat` or `stream` names its provider (`'groq/openai/gpt-oss-120b'` is Groq's `openai/gpt-oss-120b`),
+and goes to that provider's `url` with its key. A provider SDK's request goes where the SDK sent it, and is priced as
+the catalog provider whose `hosts` include that host (the app's `hosts` first): the OpenAI SDK pointed at
+`https://api.groq.com/openai/v1` is priced as Groq. A host no provider has is priced as a model the catalog doesn't
+have (`unknown`). The router's own key for a provider goes only to that provider's hosts; elsewhere the request's own
+key is used, for that host only.
 
 ## The router-call event
 

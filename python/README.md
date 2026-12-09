@@ -136,8 +136,8 @@ client = anthropic.Anthropic(http_client=router.http_client())   # async: router
 Or with no provider SDK: `router.chat(request)` and `router.stream(request)` call the provider directly. Each call ends
 with a `router-call` event (tokens, cost in USD, outcome), and nothing from a prompt or answer is kept unless the
 policy asks. The hooks and the model catalog are in the
-[router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md). One
-`Limitr` runs one model call at a time (the lock below holds through the call), so use one per worker.
+[router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md).
+One `Limitr` serves model calls from many threads at once: a call lets go of the engine while it waits on the provider.
 
 ## Notes
 

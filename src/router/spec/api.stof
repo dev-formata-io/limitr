@@ -39,12 +39,31 @@ fn router() -> Router {
     root.policy.router
 }
 
-/// Configure a provider on the router's Ai (Ex. one for a key a request carried: `catalog` names the catalog's
-/// provider it is, Ex. 'anthropic'). Replaces one with the same name.
-fn provider(name: str!, config: map!) { self.router().ai.provider(name, config); }
+/// Configure a provider: a catalog provider's settings (adapter, URL, key name) with `overrides` over them, or, for a
+/// name the catalog doesn't have, `overrides` as they are. Replaces one with the same name.
+fn configure(name: str!, overrides: map = null) { self.router().configure(name, overrides); }
 
-/// Whether the router's Ai has a provider by this name.
-fn has_provider(name: str!) -> bool { self.router().ai.providers?.get(name) != null }
+/// A provider's hosts, where its key may go and the policy may reach: the app's (`set_hosts`), else the catalog's.
+fn hosts(provider: str!) -> list { self.router().hosts_of(provider) }
+
+/// The hosts a provider is at, over the catalog's (Ex. a proxy's, or a local server's).
+fn set_hosts(provider: str!, hosts: list!) {
+    const router = self.router();
+    if (router.hosts == null) router.hosts = map();
+    router.hosts.insert(provider, hosts);
+}
+
+/// Every provider in the catalog (the policy's and the bundled one's).
+fn providers() -> list { self.router().names() }
+
+/// The catalog as plain data, the policy's entries over the bundled ones: each provider's `adapter`, `url`, `hosts`,
+/// `key`, `free`, `source`, `checked`, and `models` (each model's `label`, limits, `prices`, `tiers`, and `changes`).
+fn catalog() -> map { self.router().plain_catalog() }
+
+/// The provider for a provider SDK's request (see Router.target): its name, to forward the request to.
+fn target(format: str!, base: str!, host: str!, keyed: list = [], carried: str = null) -> str {
+    self.router().target(format, base, host, keyed, carried)
+}
 
 /// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): the response.
 async fn chat(request: map!, meta: map = null) -> map { await self.router().chat(request, meta) }
@@ -65,7 +84,9 @@ async fn forward(format: str!, body: unknown, meta: map = null, provider: str = 
     await router.ai.forward(format, body, router, provider, meta)
 }
 
-/// The next server-sent event text of a forwarded stream, or null once it's over.
+
+/// The next server-sent event text of a forwarded stream, or null once it's over. Its last event finishes the call
+/// first (priced, settled, and reported), so a client that stops reading there doesn't cancel a call that's done.
 async fn forward_next(call: unknown) -> unknown { await self.router().ai.forward_next(call) }
 
 /// Stop a forwarded stream early.

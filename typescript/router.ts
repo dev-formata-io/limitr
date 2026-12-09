@@ -31,13 +31,16 @@ export interface LimitrRouterInit {
      */
     keys?: Record<string, string>;
 
-    /** Each provider's hosts, for keys and for reaching it (known providers have theirs: Ex. api.anthropic.com). */
+    /**
+     * Each provider's hosts, over the catalog's: where its key may go, and which requests are priced as it (Ex. {
+     * openai: ['llm-proxy.internal'] } for a proxy).
+     */
     hosts?: Record<string, string[]>;
 
     /**
-     * Provider settings by name, for the AI package's `provider(name, config)` (Ex. { local: { url:
-     * 'http://localhost:11434/v1' } } for Ollama, or a `url` for a known provider's proxy). A provider made for a key
-     * a request carries starts from its provider's settings here.
+     * Provider settings by name, over the catalog's (Ex. { ollama: { url: 'http://10.0.0.5:11434/v1' } }), or a
+     * provider the catalog doesn't have (with its `adapter`). For `chat` and `stream`; a provider SDK's requests go
+     * where the SDK sends them.
      */
     providers?: Record<string, Record<string, unknown>>;
 
@@ -70,20 +73,24 @@ export interface LimitrRouteOptions {
 }
 
 
-/** The hosts of the providers the router knows (keys go only to these, and the policy may reach them). */
-const PROVIDER_HOSTS: Record<string, string[]> = {
-    anthropic: ['api.anthropic.com'],
-    openai: ['api.openai.com'],
-    gemini: ['generativelanguage.googleapis.com'],
-};
+/** A model API request: its format, whether it's token counting, and its base URL (Gemini also names the model). */
+export interface LimitrRoute {
+    format: string;
+    count: boolean;
+    base: string;
+    model?: string;
+    stream?: boolean;
+}
 
-/** A provider format: the catalog's provider for it, and the adapter that speaks it. */
-const FORMATS: Record<string, { provider: string, adapter: string }> = {
-    anthropic: { provider: 'anthropic', adapter: 'anthropic' },
-    openai: { provider: 'openai', adapter: 'openai' },
-    openai_chat: { provider: 'openai', adapter: 'openai_chat' },
-    gemini: { provider: 'gemini', adapter: 'gemini' },
-};
+/** Model API paths: the suffix a request's path ends with, its format, whether it counts tokens, and the part of the
+ *  path the format's adapter adds itself (what's left is the base URL). */
+const ROUTES: [string, string, boolean, string][] = [
+    ['/v1/messages', 'anthropic', false, '/v1/messages'],
+    ['/v1/messages/count_tokens', 'anthropic', true, '/v1/messages/count_tokens'],
+    ['/responses', 'openai', false, '/responses'],
+    ['/responses/input_tokens', 'openai', true, '/responses/input_tokens'],
+    ['/chat/completions', 'openai_chat', false, '/chat/completions'],
+];
 
 /** Documents the router module (and the AI package) is loaded into. */
 const READY = new WeakSet<StofDoc>();
@@ -142,6 +149,17 @@ export class LimitrRouter {
 
 
     /**
+     * The model catalog this router prices calls from, as plain data: each provider's `adapter`, `url`, `hosts`, `key`,
+     * `free`, `source`, `checked`, and `models` (each model's `label`, `context`, `max_output`, `prices` in USD per
+     * million tokens, `tiers`, and `changes`), the policy's entries (`router.catalog`) over the bundled ones.
+     */
+    async catalog(): Promise<Record<string, any>> {
+        const doc = await this.ready();
+        return toPlain(doc.sync_call('LimitrRouter.catalog')) as Record<string, any>;
+    }
+
+
+    /**
      * A fetch for a provider's SDK (Ex. `new Anthropic({ fetch: router.fetch })`). Requests to a model API (Anthropic
      * Messages, OpenAI Responses and Chat Completions, Gemini generateContent, and their token counting) go through
      * the policy; anything else (Ex. listing models) goes out as it is. `x-limitr-customer` and `x-limitr-feature`
@@ -152,6 +170,7 @@ export class LimitrRouter {
         const route = LimitrRouter.route(new URL(request.url));
         if (!route) return await globalThis.fetch(request);
 
+        const url = new URL(request.url);
         let body = await request.text();
         if (route.model != null || route.stream) {
             // Gemini says the model and streaming in its URL: give them in the body
@@ -164,7 +183,7 @@ export class LimitrRouter {
             customer: request.headers.get('x-limitr-customer') ?? undefined,
             feature: request.headers.get('x-limitr-feature') ?? undefined,
         });
-        const provider = await this.providerFor(route.format, request.headers);
+        const provider = await this.target(route, url, request.headers);
         const answer = await this.run(route.count ? 'LimitrRouter.forward_count' : 'LimitrRouter.forward', [route.format, body, meta, provider]) as Map<string, unknown>;
 
         const status = answer.get('status') as number;
@@ -189,17 +208,22 @@ export class LimitrRouter {
     };
 
 
-    /** A model API request's format, from its URL, or null for anything else. */
-    static route(url: URL): { format: string, count: boolean, model?: string, stream?: boolean } | null {
+    /**
+     * A model API request's format, from its URL, and its `base` (the URL up to the API's own path, where the
+     * provider's adapter sends it), or null for anything else.
+     */
+    static route(url: URL): LimitrRoute | null {
         const path = url.pathname;
-        if (path.endsWith('/v1/messages')) return { format: 'anthropic', count: false };
-        if (path.endsWith('/v1/messages/count_tokens')) return { format: 'anthropic', count: true };
-        if (path.endsWith('/v1/responses')) return { format: 'openai', count: false };
-        if (path.endsWith('/v1/responses/input_tokens')) return { format: 'openai', count: true };
-        if (path.endsWith('/chat/completions')) return { format: 'openai_chat', count: false };
+        const at = (suffix: string) => url.origin + path.substring(0, path.length - suffix.length);
+        for (const [suffix, format, count, strip] of ROUTES) {
+            if (path.endsWith(suffix)) return { format, count, base: at(strip) };
+        }
         const gemini = /\/models\/([^/:]+):(generateContent|streamGenerateContent|countTokens)$/.exec(path);
         if (gemini) {
-            return { format: 'gemini', count: gemini[2] === 'countTokens', model: decodeURIComponent(gemini[1]), stream: gemini[2] === 'streamGenerateContent' };
+            return {
+                format: 'gemini', count: gemini[2] === 'countTokens', base: at(gemini[0]),
+                model: decodeURIComponent(gemini[1]), stream: gemini[2] === 'streamGenerateContent',
+            };
         }
         return null;
     }
@@ -217,24 +241,21 @@ export class LimitrRouter {
 
 
     /**
-     * The provider to send a forwarded request to: the format's own (with the router's key), or, when the router has
-     * no key for it and the request carries one, a provider for that key (named for its hash, priced as the format's).
+     * The provider for a provider SDK's request (the router module decides, from the catalog): it goes where the SDK
+     * sent it, priced as the provider at that host, with the router's key for that provider, else the key the
+     * request carries (for that host only), else none.
      */
-    private async providerFor(format: string, headers: Headers): Promise<string> {
-        const { provider, adapter } = FORMATS[format];
-        if (this.init.keys?.[provider] != null || this.init.requestKeys === false) return provider;
-        const key = headers.get('x-api-key') ?? headers.get('x-goog-api-key') ?? headers.get('authorization')?.replace(/^Bearer\s+/i, '');
-        if (!key) return provider;
-        const id = `${provider}-key-${await LimitrRouter.hash(key)}`;
+    private async target(route: LimitrRoute, url: URL, headers: Headers): Promise<string> {
         const doc = await this.ready();
-        const hosts = this.hostsOf(provider);
-        doc.secret(id, key, hosts);
-        for (const host of hosts) this.limitr.allowNetworkHost(`https://${host}`, doc);
-        if (!(doc.sync_call('LimitrRouter.has_provider', id) as boolean)) {
-            const config = { ...(this.init.providers?.[provider] ?? {}), adapter, key: id, catalog: provider };
-            doc.sync_call('LimitrRouter.provider', id, new Map<string, unknown>(Object.entries(config)));
+        let carried: string | null = null;
+        const key = headers.get('x-api-key') ?? headers.get('x-goog-api-key') ?? headers.get('authorization')?.replace(/^Bearer\s+/i, '');
+        if (key && this.init.requestKeys !== false) {
+            carried = `key-${await LimitrRouter.hash(key)}`;
+            doc.secret(carried, key, [url.host]);
         }
-        return id;
+        this.limitr.allowNetworkHost(url.origin, doc);
+        const keyed = Object.keys(this.init.keys ?? {});
+        return doc.sync_call('LimitrRouter.target', route.format, route.base, url.host, keyed, carried) as string;
     }
 
 
@@ -245,15 +266,9 @@ export class LimitrRouter {
     }
 
 
-    /** A provider's hosts: the router's option, else the known ones. */
-    private hostsOf(provider: string): string[] {
-        return this.init.hosts?.[provider] ?? PROVIDER_HOSTS[provider] ?? [];
-    }
-
-
     /**
-     * The policy's document, with the AI package and the router module loaded, and the router's keys and hosts
-     * given (once per document: a Limitr Cloud policy can replace the document).
+     * The policy's document, with the AI package and the router module loaded, and the router's providers, hosts,
+     * and keys given (once per document: a Limitr Cloud policy can replace the document).
      */
     async ready(): Promise<StofDoc> {
         let doc = this.limitr.doc;
@@ -265,17 +280,15 @@ export class LimitrRouter {
         }
         if (!this.configured.has(doc)) {
             this.configured.add(doc);
+            for (const [name, hosts] of Object.entries(this.init.hosts ?? {})) doc.sync_call('LimitrRouter.set_hosts', name, hosts);
             for (const [name, config] of Object.entries(this.init.providers ?? {})) {
-                const settings = { ...config };
-                if (this.init.keys?.[name] != null && settings.key == null) settings.key = name;
-                if (settings.adapter == null && FORMATS[name] != null) settings.adapter = FORMATS[name].adapter;
-                doc.sync_call('LimitrRouter.provider', name, new Map<string, unknown>(Object.entries(settings)));
+                doc.sync_call('LimitrRouter.configure', name, new Map<string, unknown>(Object.entries(config)));
             }
-        }
-        for (const [provider, key] of Object.entries(this.init.keys ?? {})) {
-            const hosts = this.hostsOf(provider);
-            doc.secret(provider, key, hosts);
-            for (const host of hosts) this.limitr.allowNetworkHost(`https://${host}`, doc);
+            for (const [provider, key] of Object.entries(this.init.keys ?? {})) {
+                const hosts = doc.sync_call('LimitrRouter.hosts', provider) as string[];
+                doc.secret(provider, key, hosts);
+                for (const host of hosts) this.limitr.allowNetworkHost(`https://${host}`, doc);
+            }
         }
         return doc;
     }

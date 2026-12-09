@@ -68,6 +68,19 @@ Router: {
     /// The AI package's Ai this policy's calls run on (made when the router loads).
     obj ai: null
 
+    #[no-export]
+    /// Hosts the app gave for providers (Ex. a proxy's), over the catalog's: name to a list of hosts.
+    map hosts: null
+
+    #[no-export]
+    /// Calls this router started that haven't finished (a stream that's open, Ex.).
+    int open: 0
+
+    #[no-export]
+    /// Routers an update replaced while their calls were open: each finishes its calls under its own hooks, and is
+    /// dropped at a later update once they're done.
+    list retired: null
+
 
     #[static]
     /// Type and check the policy's router (made when it has none), and make its Ai. False, with
@@ -77,6 +90,7 @@ Router: {
         if (!<Router>.check(policy)) return false;
         const router: Router = policy.router;
         if (router.ai == null) router.ai = new Ai {} on router;
+        router.connect();
         true
     }
 
@@ -118,9 +132,9 @@ Router: {
 
     #[static]
     /**
-     * `parent`'s child object named `name`, or null. The catalog's parts are imported files, and in the sealed module
-     * a lookup by name (`parent.name`) can't be used for them (Stof adds a field for an imported child on its first
-     * lookup, and a seal refuses it), so they're found among the children.
+     * `parent`'s child object named `name`, or null. The catalog's parts are imported files, and an imported child is
+     * found by a path written out (`parent.providers`), not by a name in a variable (`parent[name]` and `Obj::get` read
+     * fields, and an imported child isn't one until a path names it), so it's found among the children.
      */
     fn child(parent: obj, name: str!) -> obj {
         if (parent == null) return null;
@@ -141,8 +155,35 @@ Router: {
         const old = policy.router;
         policy.router = updated;
         updated.move(policy);
-        if (old != null) drop(old);
+        // a router with calls still open (Ex. a stream) is kept until they finish, so they end under their own hooks
+        const retired = [];
+        if (old != null) {
+            for (const done in old.retired ?? []) {
+                if (done.open > 0) {
+                    done.move(updated);
+                    retired.push_back(done);
+                } else {
+                    drop(done);
+                }
+            }
+            old.retired = null;
+            if (old.open > 0) {
+                old.move(updated);
+                retired.push_back(old);
+            } else {
+                drop(old);
+            }
+        }
+        updated.retired = retired;
         <Router>.load(policy)
+    }
+
+
+    #[static]
+    /// The adapter that speaks each provider API format a request can come in.
+    fn format_adapter(format: str!) -> str {
+        const adapters = {'anthropic': 'anthropic', 'openai': 'openai', 'openai_chat': 'openai_chat', 'gemini': 'gemini'};
+        adapters.get(format)
     }
 
 
@@ -150,15 +191,197 @@ Router: {
     fn policy() -> obj { <LimitrValidation>.get_policy(self) }
 
 
-    /// The catalog's model for `name` on `provider` (the policy's catalog first, then the bundled one), or null.
-    fn model(provider: str!, name: str!) -> obj {
-        for (const catalog in [self.catalog, <Router>.bundled()]) {
-            const models = <Router>.child(<Router>.child(catalog, 'providers'), provider)?.models;
-            if (models == null) continue;
-            const found = models.get(name);
-            if (found != null) return found;
+    /// The catalogs this router reads, in order: the policy's (`catalog`), then the bundled one.
+    fn catalogs() -> list { [self.catalog, <Router>.bundled()] }
+
+
+    /// The catalogs' entries for a provider, the policy's first (a policy's entry may only change some of it).
+    fn entries(provider: str!) -> list {
+        const out = [];
+        for (const catalog in self.catalogs()) {
+            const found = <Router>.child(<Router>.child(catalog, 'providers'), provider);
+            if (found != null) out.push_back(found);
+        }
+        out
+    }
+
+
+    /// The first value of `field` among a provider's catalog entries, or null.
+    fn field(provider: str!, field: str!) -> unknown {
+        for (const entry in self.entries(provider)) {
+            const value = entry.get(field);
+            if (value != null) return value;
         }
         null
+    }
+
+
+    /// Every provider in the catalogs (the policy's first).
+    fn names() -> list {
+        const out = [];
+        for (const catalog in self.catalogs()) {
+            for (const entry in <Router>.child(catalog, 'providers')?.children() ?? []) {
+                if (!out.contains(entry.name())) out.push_back(entry.name());
+            }
+        }
+        out
+    }
+
+
+    /// The catalog's model for `name` on `provider` (the policy's catalog first, then the bundled one), or null. A
+    /// provider marked `free` (Ex. a local model server) prices every model at 0.
+    fn model(provider: str!, name: str!) -> obj {
+        for (const entry in self.entries(provider)) {
+            const found = entry.models?.get(name);
+            if (found != null) return found;
+        }
+        if (self.field(provider, 'free') == true) {
+            return <Router>.child(<Router>.bundled(), 'free') ?? null;
+        }
+        null
+    }
+
+
+    /// A provider's hosts (where its key may go): the ones the app gave, else the catalog's.
+    fn hosts_of(provider: str!) -> list {
+        self.hosts?.get(provider) ?? self.field(provider, 'hosts') ?? []
+    }
+
+
+    /// The catalog provider a host belongs to (the app's hosts first, then the catalogs'), or null.
+    fn provider_at(host: str!) -> str {
+        for (const (name, hosts) in self.hosts ?? map()) {
+            if (hosts.contains(host)) return name;
+        }
+        for (const name in self.names()) {
+            if (self.hosts_of(name).contains(host)) return name;
+        }
+        null
+    }
+
+
+    /// The settings a catalog provider starts with on the Ai: its adapter, URL, key name, and itself as `catalog`.
+    fn settings(provider: str!) -> map {
+        const out = map(('catalog', provider));
+        for (const name in ['adapter', 'url', 'key']) {
+            const value = self.field(provider, name);
+            if (value != null) out.insert(name, value);
+        }
+        out
+    }
+
+
+    /// The catalog as plain data (see LimitrRouter.catalog): the policy's entries over the bundled ones.
+    fn plain_catalog() -> map {
+        const out = map();
+        for (const name in self.names()) {
+            const provider = map();
+            for (const field in ['adapter', 'url', 'key', 'free', 'source', 'checked']) {
+                const value = self.field(name, field);
+                if (value != null) provider.insert(field, value);
+            }
+            provider.insert('hosts', self.hosts_of(name));
+            const models = map();
+            const entries = self.entries(name);
+            let i = entries.len();
+            while (i > 0) {   // the bundled entry first, so the policy's models go over it
+                i -= 1;
+                for (const (id, model) in entries[i].models?.fields() ?? []) models.insert(id, <Router>.plain_model(model));
+            }
+            provider.insert('models', models);
+            out.insert(name, provider);
+        }
+        out
+    }
+
+
+    #[static]
+    /// A catalog model as plain data. A price that's a function shows its value now (for a call with no usage yet),
+    /// and the model lists the kinds of price that are functions in `dynamic`.
+    fn plain_model(model: obj!) -> map {
+        using call = new RouterCall {};
+        const dynamic = [];
+        const out = <Router>.plain_prices_of(model, call, dynamic);
+        for (const (key, value) in model.fields()) {
+            if (!['prices', 'tiers', 'changes'].contains(key)) out.insert(key, <Ai>.plain(value));
+        }
+        if (dynamic.len() > 0) out.insert('dynamic', dynamic);
+        out
+    }
+
+    #[static]
+    /// The plain `prices`, `tiers`, and `changes` of a model, a tier, or a change (see plain_model).
+    fn plain_prices_of(entry: unknown, call: obj, dynamic: list) -> map {
+        const out = map();
+        const prices = entry.get('prices');
+        if (prices != null) {
+            const plain = map();
+            for (const kind in ['input', 'output', 'cache_read', 'cache_write', 'cache_write_1h', 'cache_write_12h']) {
+                const value = prices.get(kind);
+                if (typeof value == 'fn') {
+                    plain.insert(kind, value(call) as float);
+                    if (!dynamic.contains(kind)) dynamic.push_back(kind);
+                } else if (value != null) {
+                    plain.insert(kind, value);
+                }
+            }
+            out.insert('prices', plain);
+        }
+        for (const key in ['above', 'from']) {
+            if (entry.get(key) != null) out.insert(key, entry.get(key));
+        }
+        for (const key in ['tiers', 'changes']) {
+            const list = entry.get(key);
+            if (list == null) continue;
+            const plain = [];
+            for (const item in list) plain.push_back(<Router>.plain_prices_of(item, call, dynamic));
+            out.insert(key, plain);
+        }
+        out
+    }
+
+
+    /// Give the Ai every catalog provider it doesn't have yet (so `'groq/<model>'` works with a `groq` key).
+    fn connect() {
+        for (const name in self.names()) {
+            if (self.ai.providers.get(name) == null) self.ai.provider(name, self.settings(name));
+        }
+    }
+
+
+    /// Configure a catalog provider with `overrides` over its catalog settings (Ex. a `url` for a proxy).
+    fn configure(provider: str!, overrides: map) {
+        const config = self.settings(provider);
+        for (const (key, value) in overrides ?? map()) config.insert(key, value);
+        self.ai.provider(provider, config);
+    }
+
+
+    /**
+     * The Ai provider for a provider SDK's request: sent to where the SDK sent it (`base`, its URL up to the API's
+     * path), priced as the catalog provider whose hosts include `host` (else as a model the catalog doesn't have),
+     * and with a key: the router's own (`keyed` lists the providers it has keys for) when the host is that provider's,
+     * else the key the request carried (`carried`: its secret's name, for this host only), else none. Made the first
+     * time and kept, named for what it is. Returns its name.
+     */
+    fn target(format: str!, base: str!, host: str!, keyed: list = [], carried: str = null) -> str {
+        const adapter = <Router>.format_adapter(format);
+        if (adapter == null) throw(<Ai>.failure('bad_request', `no provider format '${format}'`));
+        const catalog = self.provider_at(host);
+        const key = catalog != null && keyed.contains(catalog) ? catalog : carried;
+        const id = Std::sha256(format + '|' + base + '|' + (key ?? '')).substring(0, 12);
+        const name = `${catalog ?? 'unknown'}-${id}`;
+        if (self.ai.providers.get(name) == null) {
+            const config = map();
+            const known = catalog != null ? self.ai.providers.get(catalog) : null;
+            for (const (field, value) in <Ai>.plain_fields(known)) config.insert(field, value);
+            config.insert('adapter', adapter);
+            config.insert('url', base);
+            config.insert('key', key);
+            config.insert('catalog', catalog ?? name);
+            self.ai.provider(name, config);
+        }
+        name
     }
 
 
@@ -198,6 +421,7 @@ Router: {
     #[ai-before]
     /// Find who and what the call is for, price and count it, then run the policy's `before` (a reason refuses it).
     async fn router_before(ctx: obj) -> unknown {
+        self.open += 1;   // the after or error hook always follows
         const call = new RouterCall { started: Time::now() } on ctx;
         ctx.data.insert('router', call);
         call.request = ctx.request;
@@ -236,6 +460,7 @@ Router: {
     #[ai-after]
     /// Price what the call used, run the policy's `after`, and send the call's event.
     async fn router_after(ctx: obj) {
+        self.open -= 1;
         const call: RouterCall = ctx.data.get('router');
         if (call == null) return;
         call.usage = <Ai>.plain(ctx.response.usage);
@@ -251,6 +476,7 @@ Router: {
     #[ai-error]
     /// Run the policy's `error` (so what `before` held is released), and send the call's event.
     async fn router_error(ctx: obj) {
+        self.open -= 1;
         const call: RouterCall = ctx.data.get('router');
         if (call == null) return;
         call.error = <Ai>.plain(ctx.error);

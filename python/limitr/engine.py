@@ -294,10 +294,12 @@ class Limitr:
         the AI package and the Router module the first time.
 
         `keys` are provider keys by provider (Ex. {'anthropic': os.environ['ANTHROPIC_API_KEY']}): used, never read,
-        and sent only to the provider's hosts (`hosts`, or the known ones). `providers` are provider settings by name
-        (Ex. {'local': {'url': 'http://localhost:11434/v1'}}). `customer` and `feature` say who calls are for when a
-        call doesn't. With `request_keys` (the default), a provider SDK's own key, carried by its request, is used when
-        `keys` has none for that provider. `timeout` is the longest one router call may run, in seconds (None for no
+        and sent only to the provider's hosts (the catalog's, or `hosts`: Ex. {'openai': ['llm-proxy.internal']}).
+        `providers` are provider settings over the catalog's, for `chat` and `stream` (Ex. {'ollama': {'url':
+        'http://10.0.0.5:11434/v1'}}); a provider SDK's requests go where the SDK sends them, priced as the provider at
+        that host. `customer` and `feature` say who calls are for when a call doesn't. With `request_keys` (the
+        default), a provider SDK's own key, carried by its request, is used (for that host only) when `keys` has none
+        for that provider. `timeout` is the longest one router call may run, in seconds (None for no
         limit). Each router has its own defaults; they share the policy.
         """
         from .router import LimitrRouter

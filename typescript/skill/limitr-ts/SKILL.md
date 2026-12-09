@@ -377,7 +377,9 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
 
 - **`router.fetch`** goes in a provider SDK's `fetch` option. Model API requests (Anthropic Messages, OpenAI
   Responses and Chat Completions, Gemini, and their token counting) go through the policy and come back in the
-  provider's format; anything else goes out unchanged. A refusal is the provider's 403, so the SDK throws its usual
+  provider's format; anything else goes out unchanged. A request goes where the SDK sends it (its `baseURL`) and is
+  priced as the catalog provider at that host, so `new OpenAI({ baseURL: 'https://api.groq.com/openai/v1', fetch:
+  router.fetch })` is priced as Groq. A refusal is the provider's 403, so the SDK throws its usual
   `PermissionDeniedError` with the policy's reason.
 - **`router.chat(request, { customer, feature, meta })`** and **`router.stream(...)`** call the provider with no SDK
   installed, in Stof's common format: `{ model: 'anthropic/claude-sonnet-5-5', messages, system?, max_tokens? }`.
@@ -388,8 +390,13 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`. Hooks call the
   engine for that customer, so create it first (an unknown customer is denied, as for `allow`).
 - **Keys:** `keys: { anthropic: process.env.ANTHROPIC_API_KEY }`, or by default the key the SDK's request carries
-  (`requestKeys: false` turns that off). Keys are Stof secrets: the policy's hooks use them but can't read them, and
-  each goes only to its provider's hosts (`hosts` adds hosts; `providers` sets a provider's `url`, Ex. a proxy).
+  (`requestKeys: false` turns that off). Keys are Stof secrets: the policy's hooks use them but can't read them. A
+  router key goes only to its provider's hosts (the catalog's, or `hosts: { openai: ['llm-proxy.internal'] }` for a
+  proxy, which also prices that host's requests as OpenAI); anywhere else the request's own key is used, for that host
+  only. `providers` sets a provider's settings over the catalog's for `chat` and `stream` (Ex. `{ ollama: { url } }`).
+- **Providers:** the catalog (in the limitr skill's `references/router.md`) has the providers' URLs, hosts, and
+  prices; `await router.catalog()` returns it. Local servers (Ollama, vLLM, LM Studio) are free and need
+  `limitr.doc.allowPrivateNetwork()`.
 - **`timeout`**: the longest one call may run (10 minutes by default; `null` for none). Router calls run beside the
   policy's other calls, so a long answer never holds up `allow`.
 - Handle the `router-call` event (with `addHandler`) for each call's tokens, cost in USD, latency, and outcome. It

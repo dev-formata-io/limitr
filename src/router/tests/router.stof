@@ -357,3 +357,62 @@ async fn a_key_provider_is_its_catalog_provider() {
     assert_eq(event.get('provider'), 'anthropic');
     assert_eq(Num::round(event.get('cost'), 9), 0.002, '1,000 input at $2 per million');
 }
+
+#[test]
+/// A provider SDK's request for a model with a '/' in its name (Ex. Groq's 'openai/gpt-oss-120b') goes to the provider
+/// it was sent to, and is priced as that provider's model.
+async fn forwarded_models_with_a_slash_keep_their_provider() {
+    using policy = <TestRouting>.policy(self.Open, ['open_8']);
+    policy.router.ai.provider('groq', {'adapter': 'mock', 'script': [{'text': 'ok', 'usage': {'input': 1000, 'output': 1000}}]});
+    const body = {'model': 'openai/gpt-oss-120b', 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('openai_chat', body, policy.router, 'groq', {'customer': 'open_8'});
+    assert_eq(answer.get('status'), 200, answer.get('body'));
+    const event = <TestRouting>.events(self, 'open_8')[0];
+    assert_eq(event.get('provider'), 'groq');
+    assert_eq(event.get('model'), 'openai/gpt-oss-120b');
+    assert_eq(Num::round(event.get('cost'), 9), 0.00104, "1,000 input at $0.33 and 1,000 output at $0.71 per million");
+}
+
+#[test]
+/// A provider SDK's token counting request is answered by the router (counted locally): the provider isn't called,
+/// and nothing is billed.
+async fn token_counting_is_answered_here() {
+    using policy = <TestRouting>.policy(self.Billed, ['billed_3']);
+    const body = {'model': 'claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'How many tokens is this?'}]};
+    const answer = await policy.router.ai.forward_count('anthropic', body, null, null, {'customer': 'billed_3'});
+    assert_eq(answer.get('status'), 200, answer.get('body'));
+    assert(<Ai>.parse_json(answer.get('body')).get('input_tokens') > 0, answer.get('body'));
+    assert_eq(<TestRouting>.sent(policy).len(), 0, 'the provider was not called');
+    assert_eq(policy.value('billed_3', 'chat'), 0, 'nothing was metered');
+}
+
+#[test]
+/// A policy update while a stream is open: the open call finishes under the hooks it started with (what its before
+/// hook held is settled), and the next call runs the new ones.
+async fn an_update_during_a_stream() {
+    using policy = <TestRouting>.policy(self.Budget, ['budget_5'], [
+        {'text': 'one two three', 'usage': {'input': 10, 'output': 3}},
+        {'text': 'refused', 'usage': {'input': 10, 'output': 3}},
+    ]);
+    const call = await policy.router.stream(<TestRouting>.request('budget_5'));
+    await policy.router.next(call);
+    const updated = new {};
+    parse("fn before(call: obj) -> unknown { 'closed for maintenance' }", updated);
+    assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
+    let event = await policy.router.next(call);
+    while (event != null) event = await policy.router.next(call);
+    const events = <TestRouting>.events(self, 'budget_5');
+    assert_eq(events.map((e: map): str => e.get('outcome')), ['ok']);
+    assert_eq(Num::round(policy.value('budget_5', 'spend'), 9), Num::round(events[0].get('cost'), 9), 'settled at its cost');
+    assert_eq(Num::round(policy.allowance('budget_5', 'spend'), 9), Num::round(0.01 - events[0].get('cost'), 9), 'nothing left held');
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('budget_5')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'closed for maintenance');
+    assert_eq(policy.router.retired.len(), 1, 'the old router waited for its stream');
+    const again = new {};
+    parse("unknown: 'refuse'", again);
+    assert(<Router>.take_update(policy, again), <LimitrValidation>.error_message);
+    assert_eq(policy.router.retired.len(), 0, 'and is dropped at the next update, its calls done');
+}
+

@@ -12,24 +12,30 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   which feature), priced from a model catalog, counted, and run through the policy's own hooks, which can allow,
   reserve, cap, or refuse it before it's sent and settle it after. It runs in your app with your provider keys, and
   Limitr is the only dependency. Two ways in, in both SDKs:
-  - **Under a provider's SDK, in one line:** `new Anthropic({ fetch: router.fetch })` in TypeScript, or
-    `anthropic.Anthropic(http_client=router.http_client())` in Python (`async_http_client()` for the async client;
-    the client is made with the HTTP library the SDK uses, `httpx2` or `httpx`). The SDK keeps its key and its types,
-    and a refusal reaches it as the provider's own error (a 403). Requests to anything but a model endpoint pass
-    through unchanged. `x-limitr-customer` and `x-limitr-feature` headers say who a request is for.
+  - **Under a provider's SDK, in one line:** `new Anthropic({ fetch: router.fetch })` (or `new OpenAI(...)`) in
+    TypeScript, or `anthropic.Anthropic(http_client=router.http_client())` in Python (`async_http_client()` for the
+    async client; the client is made with the HTTP library the SDK uses: `httpx2` for Anthropic's 2.x and OpenAI's
+    3.x, or `httpx`). The SDK keeps its key and its types, and a refusal reaches it as the provider's own error (a
+    403). A request goes where the SDK sends it (its `baseURL`), and is priced as the catalog provider at that host:
+    the OpenAI SDK pointed at Groq, xAI, DeepSeek, or a local Ollama is priced as that provider. Requests to anything
+    but a model endpoint pass through unchanged. `x-limitr-customer` and `x-limitr-feature` headers say who a request
+    is for.
   - **Standalone:** `router.chat(request)` and `router.stream(request)` take Stof's common request format (`model` is
     `'anthropic/claude-sonnet-5-5'`) and call the provider directly. Breaking out of a stream closes the call, so what
     the policy held is released.
 
   `limitr.router({ keys, customer, feature, providers, hosts, requestKeys, timeout })` (snake_case in Python) loads
   the AI package and the Router module the first time. Keys stay Stof secrets: the policy uses them but never reads
-  them, and each goes only to its provider's hosts. A key given here wins over the one an SDK's request carries.
+  them. A key given here goes only to its provider's hosts (the catalog's, or `hosts`), and wins over the one an SDK's
+  request carries there; anywhere else, the request's own key is used, for that host only. `router.catalog()` gives
+  the catalog as plain data (providers, models, and prices), the policy's entries over the bundled ones.
 - **`policy.router`:** the router's section of a policy. Settings: a default `customer` and `feature`, what to do with
   a model the catalog doesn't have (`unknown: 'refuse'`, the default, or `'price'` at `unknown_prices`), a
   `vendor_plan` that gives each provider a vendor customer (`vendor:anthropic`) for limits and analytics across every
   customer, `catalog` entries over the bundled ones (Ex. a negotiated rate), and `content` (off by default). Hooks:
   `before(call)` returns a reason to refuse, `after(call)` settles, and `error(call)` releases what `before` held;
-  `before` is always followed by one of the other two. Each hook gets the call: `customer`, `vendor`, `feature`,
+  `before` is always followed by one of the other two, even across a policy update: a call that's open when one
+  arrives (Ex. a stream) finishes under the hooks it started with. Each hook gets the call: `customer`, `vendor`, `feature`,
   `provider`, `model`, its counted `input`, the catalog `entry`, and after it, `usage` and `cost` in USD, with helpers
   to cap its output (`cap`, `tokens_for`, `max_tokens`) and price it (`price`, `worst_case`). A policy with no hooks
   allows every call. Limitr Cloud loads, checks, and updates the section like any other part of the policy, and keeps
@@ -37,27 +43,47 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
 - **The `router-call` event:** one per call when it's over, with who, what, tokens, cost in USD, time, and how it
   ended (`ok`, `refused`, `error`, `cancelled`). It carries no prompt or answer text unless the policy sets
   `router.content: true`.
-- **The model catalog (`src/router/catalog`):** Anthropic's current models (Claude Fable 5.2, Opus 5.5, Sonnet 5.5,
-  and Haiku 5.5, with its long-prompt tier) with prices in USD per million tokens, including cache reads and 5-minute
-  and 1-hour cache writes, each with its source and the date it was checked. The catalog has a version, and a policy
-  whose catalog is another major version than the router reads is refused. More providers come next.
-- **Tests:** the router in `src/router/tests` (on the AI package's mock adapter), a TypeScript recipe
-  (`typescript/recipes/router`), and Python tests (`python/tests/test_router.py`), the last two end to end against a
-  stand-in Anthropic API, standalone and through the Anthropic SDK.
+- **The model catalog (`src/router/catalog`):** one file per provider with everything about it: its adapter, URL,
+  hosts, key name, and models with prices in USD per million tokens (cache reads and writes, long-prompt `tiers`, and
+  announced `changes` that apply from their date), with the source and the date they were checked. A price can be a
+  Stof function of the call, for one that changes (Ex. by the time of day), in the bundled catalog or a policy's. Adding a provider
+  is a file and an import line; the SDKs read it all from the module and keep no provider details of their own:
+  - **Anthropic:** Claude Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 (with its long-prompt tier), with 5-minute
+    and 1-hour cache writes.
+  - **OpenAI:** GPT-6.2 Astra and Sol, GPT-6 Astra, GPT-6.1 Sol and Terra, and GPT-6 Luna, at Standard processing,
+    with 30-minute and 12-hour cache writes (the 12-hour ones priced apart once Stof reports them, after 0.14.2) and
+    the long-context prices for a prompt over 272K tokens. OpenAI hasn't published
+    GPT-6's tokenizer, so their input counts before a call are estimates.
+  - **Google Gemini (AI Studio):** Gemini 3.8 Flash (its introductory price until 2027, then the standard one), 3.5
+    Flash-Lite, and 3.1 Pro (with its long-prompt tier).
+  - **xAI:** Grok 4.7. xAI doesn't publish its prices over 200K tokens, so they're priced at the standard rate.
+  - **DeepSeek:** V4.1 Flash and V4 Pro, at half price outside its peak hours (a price that's a function of the
+    time). Its Anthropic-format API is priced as DeepSeek too.
+  - **Groq:** GPT OSS 120B and 20B.
+  - **Mistral, Cerebras, Together AI, Fireworks AI, and OpenRouter:** how to reach them (URL, hosts, key), with no
+    models yet: their calls follow the policy's unknown-model setting, or its own catalog entries.
+  - **Ollama, vLLM, and LM Studio** on this machine: no key, and every model free.
 
-One Python router runs one model call at a time per engine: Stof's Python host holds the document for a whole call,
-including while it waits on the network. Use one `Limitr` per worker (thread or process) until Stof lets go while a
-call waits, as its JavaScript host does.
+  The catalog has a version, and a policy whose catalog is another major version than the router reads is refused.
+- **Tests that walk the catalog:** the engine's (`src/router/tests/catalog.stof`) check every provider's file and price
+  a call to every model; each SDK's (`typescript/recipes/router`, `python/tests/test_router.py`, the same tests by the
+  same names) send a call through every provider's SDK to a stand-in API, whole and streamed. A new provider file is
+  tested without a new test. AGENTS.md has the plan for where each kind of test goes.
 
 ### Changed
 
-- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.2` and the Python SDK on `stof>=0.14.2,<0.15`,
-  and the engine is compiled with the stof CLI 0.17.2. The engine and the SDK APIs are unchanged, and every existing
+- **Events whose value is a map reach the app as JSON text**, like events whose value is an object (they arrived as
+  a JavaScript `Map` or a Python `dict`). The engine's own events are objects, so they're unchanged.
+- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.3` and the Python SDK on `stof>=0.14.3,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.3. The engine and the SDK APIs are unchanged, and every existing
   test passes as before. What the SDKs get from Stof:
   - **Faster decisions:** Stof 0.13's runtime is 2 to 3 times faster on most benchmarks, with collections in about half
     the memory; 2,000 Limitr decisions went from 2.5 s to 1.3 s.
   - **Freed documents (0.14.1):** a policy or customer document you stop using is freed in JavaScript and Python, even
     when its library functions refer back to it, and JavaScript's `dispose()` is safe to call twice.
+  - **Calls side by side (0.14.3):** a Python call lets go of the engine while it waits on the network, so one
+    `Limitr` serves model calls from many threads at once (a router's streams don't wait for each other), and calls on
+    one engine in either SDK are whole between their waits.
 - **Two Stof changes can affect a policy's own Stof code** (its functions, not its fields), as of Stof 0.13; the
   engine itself needed no change:
   - **Indexing is by key:** `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`, so `m[0]` on a map or an object is

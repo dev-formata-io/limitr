@@ -15,15 +15,19 @@
 #
 
 """
-Tests for Limitr Router in the Python SDK, end to end: the router calls a stand-in Anthropic API over HTTP (on a
-thread, on this machine), standalone and through the Anthropic SDK (sync and async), under a policy whose router holds
-each call's worst case against a dollar budget and settles what it cost. The router itself is tested in the engine
-(src/router/tests). Run: python -m pytest
+Limitr Router through each provider SDK, end to end. The router's logic (pricing, hooks, routing, the catalog) is tested
+in the engine (src/router/tests); these test the handoff with each SDK: requests in each provider format, keys,
+streams, refusals, and events. A stand-in provider API runs on this machine, and the provider walk covers every
+provider in the catalog, so a new provider file is tested here without a new test. The TypeScript SDK has the same
+tests (typescript/recipes/router). Run: python -m pytest
 """
 
 import asyncio
+import datetime
 import json
+import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -34,10 +38,146 @@ try:
     import anthropic
 except ImportError:  # the SDK tests need it (Python 3.10+); the standalone ones don't
     anthropic = None
+try:
+    import openai
+except ImportError:
+    openai = None
 
-needs_sdk = pytest.mark.skipif(anthropic is None, reason='needs the anthropic package')
+needs_sdks = pytest.mark.skipif(anthropic is None or openai is None, reason='needs the anthropic and openai packages')
 
-POLICY = '''
+
+class FakeAPI:
+    """
+    A stand-in provider API: Anthropic Messages, OpenAI Responses and Chat Completions (whole or streamed), and Gemini
+    generateContent, each answering `text` with the usage given. Records each request (path, key, and body). `delay`
+    (seconds) is how long it thinks before answering.
+    """
+
+    def __init__(self, input_tokens=1000, output_tokens=100, text='Hello there', fail=None, delay=0):
+        self.requests = []
+        api = self
+        words = [word + ' ' for word in text.split(' ')[:-1]] + [text.split(' ')[-1]]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def json(self, value, status=200):
+                body = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def sse(self):
+                self.send_response(200)
+                self.send_header('content-type', 'text/event-stream')
+                self.end_headers()
+
+            def send(self, event, data):
+                text = data if isinstance(data, str) else json.dumps(data)
+                self.wfile.write(((f'event: {event}\n' if event else '') + f'data: {text}\n\n').encode())
+                self.wfile.flush()
+
+            def do_POST(self):
+                params = json.loads(self.rfile.read(int(self.headers.get('content-length') or 0)) or b'{}')
+                key = self.headers.get('x-api-key') or self.headers.get('x-goog-api-key') or \
+                    (self.headers.get('authorization') or '').replace('Bearer ', '')
+                api.requests.append({'path': self.path, 'key': key, 'params': params})
+                if fail:
+                    return self.json({'type': 'error', 'error': {'type': 'rate_limit_error', 'message': fail}}, 429)
+                time.sleep(delay)
+                path = self.path.split('?')[0]
+                if path.endswith('/v1/messages'):
+                    usage = {'input_tokens': input_tokens, 'output_tokens': output_tokens,
+                             'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0}
+                    message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': params.get('model'),
+                               'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn',
+                               'stop_sequence': None, 'usage': usage}
+                    if not params.get('stream'):
+                        return self.json(message)
+                    self.sse()
+                    self.send('message_start', {'type': 'message_start', 'message': {
+                        **message, 'content': [], 'stop_reason': None, 'usage': {**usage, 'output_tokens': 0}}})
+                    self.send('content_block_start', {'type': 'content_block_start', 'index': 0,
+                                                      'content_block': {'type': 'text', 'text': ''}})
+                    for word in words:
+                        self.send('content_block_delta', {'type': 'content_block_delta', 'index': 0,
+                                                          'delta': {'type': 'text_delta', 'text': word}})
+                    self.send('content_block_stop', {'type': 'content_block_stop', 'index': 0})
+                    self.send('message_delta', {'type': 'message_delta', 'usage': {'output_tokens': output_tokens},
+                                                'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}})
+                    return self.send('message_stop', {'type': 'message_stop'})
+                if path.endswith('/responses'):
+                    item = {'id': 'msg_1', 'type': 'message', 'status': 'completed', 'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': text, 'annotations': []}]}
+                    usage = {'input_tokens': input_tokens, 'input_tokens_details': {'cached_tokens': 0},
+                             'output_tokens': output_tokens, 'output_tokens_details': {'reasoning_tokens': 0},
+                             'total_tokens': input_tokens + output_tokens}
+                    response = {'id': 'resp_1', 'object': 'response', 'created_at': 1796400000, 'status': 'completed',
+                                'model': params.get('model'), 'output': [item], 'usage': usage, 'error': None,
+                                'incomplete_details': None}
+                    if not params.get('stream'):
+                        return self.json(response)
+                    self.sse()
+                    sequence = iter(range(100))
+
+                    def event(kind, data):
+                        self.send(kind, {'type': kind, **data, 'sequence_number': next(sequence)})
+
+                    event('response.created', {'response': {**response, 'status': 'in_progress', 'output': [], 'usage': None}})
+                    event('response.output_item.added', {'output_index': 0, 'item': {**item, 'status': 'in_progress', 'content': []}})
+                    event('response.content_part.added', {'item_id': 'msg_1', 'output_index': 0, 'content_index': 0,
+                                                          'part': {'type': 'output_text', 'text': '', 'annotations': []}})
+                    for word in words:
+                        event('response.output_text.delta', {'item_id': 'msg_1', 'output_index': 0, 'content_index': 0,
+                                                             'delta': word, 'logprobs': []})
+                    event('response.output_text.done', {'item_id': 'msg_1', 'output_index': 0, 'content_index': 0,
+                                                        'text': text, 'logprobs': []})
+                    event('response.output_item.done', {'output_index': 0, 'item': item})
+                    return event('response.completed', {'response': response})
+                if path.endswith('/chat/completions'):
+                    usage = {'prompt_tokens': input_tokens, 'completion_tokens': output_tokens,
+                             'total_tokens': input_tokens + output_tokens, 'prompt_tokens_details': {'cached_tokens': 0}}
+                    base = {'id': 'chatcmpl_1', 'created': 1796400000, 'model': params.get('model')}
+                    if not params.get('stream'):
+                        return self.json({**base, 'object': 'chat.completion', 'usage': usage, 'choices': [
+                            {'index': 0, 'message': {'role': 'assistant', 'content': text}, 'finish_reason': 'stop'}]})
+                    self.sse()
+
+                    def chunk(choices, **more):
+                        self.send(None, {**base, 'object': 'chat.completion.chunk', 'choices': choices, **more})
+
+                    for word in words:
+                        chunk([{'index': 0, 'delta': {'role': 'assistant', 'content': word}, 'finish_reason': None}])
+                    chunk([{'index': 0, 'delta': {}, 'finish_reason': 'stop'}])
+                    chunk([], usage=usage)
+                    return self.send(None, '[DONE]')
+                if re.search(r'/models/[^/]+:generateContent$', path):
+                    return self.json({'candidates': [{'content': {'role': 'model', 'parts': [{'text': text}]},
+                                                      'finishReason': 'STOP', 'index': 0}],
+                                      'usageMetadata': {'promptTokenCount': input_tokens,
+                                                        'candidatesTokenCount': output_tokens,
+                                                        'totalTokenCount': input_tokens + output_tokens}})
+                self.send_response(404)
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.host = f'127.0.0.1:{self.server.server_address[1]}'
+        self.url = f'http://{self.host}'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+#: No hooks: every call is allowed and priced (and a model the catalog doesn't have, at a stand-in price).
+OPEN = '''policy: { plans: { free: { default: true, entitlements: {} } }
+    router: { unknown: 'price', unknown_prices: { input: 1, output: 1 } } }'''
+
+#: Keeps each customer to $0.01: caps output at what's left, holds the worst case, settles the cost.
+BUDGET = '''
 policy: {
     credits: { dollar: { label: 'Dollar' } }
     plans: { starter: { default: true, entitlements: { spend: { limit: { credit: 'dollar', value: 0.01 } } } } }
@@ -58,132 +198,158 @@ policy: {
 }'''
 
 
-class FakeAnthropic:
-    """A stand-in for the Anthropic API: answers /v1/messages (whole or streamed) with the usage given, and records requests."""
-
-    def __init__(self, input_tokens=1000, output_tokens=100, text='Hello there'):
-        self.requests = []
-        api = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                params = json.loads(self.rfile.read(int(self.headers.get('content-length') or 0)) or b'{}')
-                api.requests.append({'path': self.path, 'key': self.headers.get('x-api-key'), 'params': params})
-                usage = {'input_tokens': input_tokens, 'output_tokens': output_tokens,
-                         'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0}
-                message = {'id': f'msg_{len(api.requests)}', 'type': 'message', 'role': 'assistant',
-                           'model': params.get('model'), 'content': [{'type': 'text', 'text': text}],
-                           'stop_reason': 'end_turn', 'stop_sequence': None, 'usage': usage}
-                if not params.get('stream'):
-                    body = json.dumps(message).encode()
-                    self.send_response(200)
-                    self.send_header('content-type', 'application/json')
-                    self.send_header('content-length', str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_response(200)
-                self.send_header('content-type', 'text/event-stream')
-                self.end_headers()
-
-                def send(event, data):
-                    self.wfile.write(f'event: {event}\ndata: {json.dumps({"type": event, **data})}\n\n'.encode())
-
-                send('message_start', {'message': {**message, 'content': [], 'stop_reason': None,
-                                                   'usage': {**usage, 'output_tokens': 0}}})
-                send('content_block_start', {'index': 0, 'content_block': {'type': 'text', 'text': ''}})
-                for word in text.split(' '):
-                    piece = word if word == text.split(' ')[-1] else word + ' '
-                    send('content_block_delta', {'index': 0, 'delta': {'type': 'text_delta', 'text': piece}})
-                send('content_block_stop', {'index': 0})
-                send('message_delta', {'delta': {'stop_reason': 'end_turn', 'stop_sequence': None},
-                                       'usage': {'output_tokens': output_tokens}})
-                send('message_stop', {})
-
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.host = f'127.0.0.1:{self.server.server_address[1]}'
-        self.url = f'http://{self.host}'
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self):
-        self.server.shutdown()
-
-
-def setup(customers, api=None, **router):
-    api = api or FakeAnthropic()
-    policy = Limitr(POLICY)
+def setup(source, customers, **init):
+    """A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`."""
+    policy = Limitr(source)
     policy.doc.allow_private_network()   # the stand-in API is on this machine
     for customer in customers:
         policy.ensure_customer(customer)
-    router = policy.router(providers={'anthropic': {'url': api.url}}, hosts={'anthropic': [api.host]}, **router)
-    return api, policy, router
+    events = []
+
+    def handler(name, value):
+        if name == 'router-call':
+            events.append(json.loads(value) if isinstance(value, str) else value)
+
+    policy.add_handler('test', handler)
+    return policy, policy.router(**init), events
 
 
-def spent(policy, customer):
-    return round(policy.value(customer, 'spend'), 9)
+def call(adapter, url, router, model, stream=False, key='sk-request', customer='acme', **params):
+    """One call through the SDK for a provider format, to the stand-in API at `url` with the SDK's own key: its text."""
+    headers = {'x-limitr-customer': customer}
+    if adapter == 'anthropic':
+        client = anthropic.Anthropic(api_key=key, base_url=url, http_client=router.http_client(),
+                                     default_headers=headers, max_retries=0)
+        request = {'model': model, 'max_tokens': 200, 'messages': [{'role': 'user', 'content': 'Hi'}], **params}
+        if not stream:
+            return client.messages.create(**request).content[0].text
+        return ''.join(event.delta.text for event in client.messages.create(**request, stream=True)
+                       if event.type == 'content_block_delta')
+    if adapter == 'gemini':
+        # no Gemini SDK here: its REST request, through the router's client the way an SDK's would go
+        response = router.http_client().post(f'{url}/models/{model}:generateContent',
+                                             headers={'x-goog-api-key': key, **headers},
+                                             json={'contents': [{'role': 'user', 'parts': [{'text': 'Hi'}]}]})
+        assert response.status_code == 200, response.text
+        return response.json()['candidates'][0]['content']['parts'][0]['text']
+    client = openai.OpenAI(api_key=key, base_url=url, http_client=router.http_client(), default_headers=headers,
+                           max_retries=0)
+    if adapter == 'openai':
+        request = {'model': model, 'input': 'Hi', **params}
+        if not stream:
+            return client.responses.create(**request).output_text
+        return ''.join(event.delta for event in client.responses.create(**request, stream=True)
+                       if event.type == 'response.output_text.delta')
+    if adapter == 'openai_chat':
+        request = {'model': model, 'messages': [{'role': 'user', 'content': 'Hi'}], **params}
+        if not stream:
+            return client.chat.completions.create(**request).choices[0].message.content
+        return ''.join((chunk.choices[0].delta.content or '') if chunk.choices else ''
+                       for chunk in client.chat.completions.create(**request, stream=True))
+    raise ValueError(f"no SDK for the '{adapter}' format")
 
 
-REQUEST = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]}
+def base(adapter, url):
+    """The base URL an SDK for `adapter` uses for a stand-in API at `url`."""
+    return url if adapter == 'anthropic' else f'{url}/v1beta' if adapter == 'gemini' else f'{url}/v1'
 
 
-def test_chat_calls_the_provider_with_the_routers_key_and_settles():
-    api, policy, router = setup(['acme'], keys={'anthropic': 'sk-router'}, customer='acme')
-    response = router.chat(REQUEST)
-    assert response['text'] == 'Hello there'
+def prices_today(model):
+    """A model's prices today (its last change whose date has come)."""
+    today = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+    current = model
+    for change in model.get('changes') or []:
+        if change['from'] <= today:
+            current = change
+    return current['prices']
+
+
+def test_standalone_chat_and_stream_call_the_provider_with_the_routers_key_and_stopping_early_releases_the_hold():
+    api = FakeAPI()
+    policy, router, _ = setup(BUDGET, ['acme'], keys={'anthropic': 'sk-router'}, customer='acme',
+                              providers={'anthropic': {'url': api.url}}, hosts={'anthropic': [api.host]})
+    request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]}
+    assert router.chat(request)['text'] == 'Hello there'
     assert api.requests[0]['key'] == 'sk-router', 'the key went to the provider (and only there)'
-    assert spent(policy, 'acme') == 0.003, '1,000 input at $2 and 100 output at $10 per million'
-    api.close()
-
-
-def test_stream_gives_events_and_stopping_early_releases_the_hold():
-    api, policy, router = setup(['acme'], keys={'anthropic': 'sk-router'})
-    text = ''.join(event['text'] for event in router.stream(REQUEST, customer='acme') if event['type'] == 'text')
-    assert text == 'Hello there'
-    assert spent(policy, 'acme') == 0.003
-    for event in router.stream(REQUEST, customer='acme'):
+    assert round(policy.value('acme', 'spend'), 9) == 0.003, '1,000 input at $2 and 100 output at $10 per million'
+    assert ''.join(event['text'] for event in router.stream(request) if event['type'] == 'text') == 'Hello there'
+    assert round(policy.value('acme', 'spend'), 9) == 0.006
+    for event in router.stream(request):
         if event['type'] == 'start':
             break
-    assert spent(policy, 'acme') == 0.003, 'the call stopped early spent nothing'
-    assert round(policy.allowance('acme', 'spend'), 9) == 0.007, 'and holds nothing'
+    assert round(policy.value('acme', 'spend'), 9) == 0.006, 'the call stopped early spent nothing'
+    assert round(policy.allowance('acme', 'spend'), 9) == 0.004, 'and holds nothing'
     api.close()
 
 
-@needs_sdk
-def test_the_anthropic_sdk_through_the_router_uses_its_own_key():
-    api, policy, router = setup(['acme'])
-    client = anthropic.Anthropic(api_key='sk-request', http_client=router.http_client(),
-                                 default_headers={'x-limitr-customer': 'acme'})
-    message = client.messages.create(model='claude-sonnet-5-5', max_tokens=200,
-                                     messages=[{'role': 'user', 'content': 'Hi'}])
-    assert message.content[0].text == 'Hello there'
-    assert message.usage.output_tokens == 100
-    assert api.requests[0]['key'] == 'sk-request', "the SDK's key, carried by its request"
-    assert spent(policy, 'acme') == 0.003
-    api.close()
+@needs_sdks
+def test_every_catalog_provider_through_its_sdk_routed_by_host_whole_and_streamed_priced_from_the_catalog():
+    _, reader, _ = setup(OPEN, [])
+    providers = 0
+    for name, provider in reader.catalog().items():
+        ids = list(provider['models'])
+        if not ids and not provider.get('free'):
+            continue   # priced by the policy (the engine's tests cover it)
+        model = ids[0] if ids else 'any-model'
+        api = FakeAPI()
+        _, router, events = setup(OPEN, ['acme'], hosts={name: [api.host]})
+        url = base(provider['adapter'], api.url)
+        streams = provider['adapter'] != 'gemini'
+        for stream in ([False, True] if streams else [False]):
+            assert call(provider['adapter'], url, router, model, stream=stream) == 'Hello there', name
+        assert all(request['key'] == 'sk-request' for request in api.requests), f"{name}: the SDK's key went to its host"
+        prices = prices_today(provider['models'][model]) if ids else {'input': 0, 'output': 0}
+        cost = round((1000 * prices['input'] + 100 * prices['output']) / 1e6, 9)
+        assert len(events) == (2 if streams else 1), f'{name}: an event per call, to the app'
+        for event in events:
+            assert event['provider'] == name
+            assert event['model'] == model
+            assert round(event["cost"], 9) == cost, f"{name}/{model}: {event}"
+        api.close()
+        providers += 1
+    assert providers >= 8, f'every provider with models, and the local ones ({providers})'
 
 
-@needs_sdk
-def test_the_anthropic_sdk_streams_through_the_router():
-    api, policy, router = setup(['acme'])
-    client = anthropic.Anthropic(api_key='sk-request', http_client=router.http_client(),
-                                 default_headers={'x-limitr-customer': 'acme'})
-    stream = client.messages.create(model='claude-sonnet-5-5', max_tokens=200, stream=True,
-                                    messages=[{'role': 'user', 'content': 'Hi'}])
-    text = ''.join(event.delta.text for event in stream if event.type == 'content_block_delta')
-    assert text == 'Hello there'
-    assert spent(policy, 'acme') == 0.003
-    api.close()
+@needs_sdks
+def test_the_routers_own_key_goes_only_to_its_providers_hosts():
+    mine, elsewhere = FakeAPI(), FakeAPI()
+    _, router, events = setup(OPEN, ['acme'], keys={'openai': 'sk-router'}, hosts={'openai': [mine.host]})
+    call('openai', f'{mine.url}/v1', router, 'gpt-6.2-sol')
+    call('openai', f'{elsewhere.url}/v1', router, 'gpt-6.2-sol')
+    assert mine.requests[0]['key'] == 'sk-router', "its provider's host gets the router's key"
+    assert elsewhere.requests[0]['key'] == 'sk-request', "another host gets the request's own"
+    assert events[0]['provider'] == 'openai'
+    assert events[1]['provider'] != 'openai', 'and is priced as a model the catalog does not have'
+    mine.close()
+    elsewhere.close()
 
 
-@needs_sdk
-def test_the_async_anthropic_sdk_through_the_router():
-    api, policy, router = setup(['acme'])
+@needs_sdks
+def test_a_refusal_is_each_sdks_permission_error_and_the_provider_is_never_called():
+    for adapter, provider, model, limit in [('anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'),
+                                            ('openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'),
+                                            ('openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens')]:
+        api = FakeAPI(output_tokens=700)
+        _, router, _ = setup(BUDGET, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model, **{limit: 1000})   # $0.002 + $0.007: $0.001 left
+        call(adapter, url, router, model, **{limit: 1000})   # capped to what's left
+        sent = api.requests[1]['params']
+        assert (sent.get('max_tokens') or sent.get('max_output_tokens') or sent.get('max_completion_tokens')) < 100, adapter
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.PermissionDeniedError, match='over budget'):
+            call(adapter, url, router, model, **{limit: 1000})
+        assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
+        api.close()
+
+
+@needs_sdks
+def test_the_async_clients_go_through_the_router():
+    api = FakeAPI()
+    _, router, events = setup(OPEN, ['acme'], hosts={'anthropic': [api.host]})
 
     async def ask():
-        client = anthropic.AsyncAnthropic(api_key='sk-request', http_client=router.async_http_client(),
+        client = anthropic.AsyncAnthropic(api_key='sk-request', base_url=api.url, http_client=router.async_http_client(),
                                           default_headers={'x-limitr-customer': 'acme'})
         whole = await client.messages.create(model='claude-sonnet-5-5', max_tokens=200,
                                              messages=[{'role': 'user', 'content': 'Hi'}])
@@ -193,20 +359,76 @@ def test_the_async_anthropic_sdk_through_the_router():
         return whole.content[0].text, text
 
     assert asyncio.run(ask()) == ('Hello there', 'Hello there')
-    assert spent(policy, 'acme') == 0.006
+    assert [round(event['cost'], 9) for event in events] == [0.003, 0.003]
     api.close()
 
 
-@needs_sdk
-def test_over_budget_is_the_sdks_permission_error_and_the_provider_is_never_called():
-    api, _, router = setup(['acme'], api=FakeAnthropic(input_tokens=1000, output_tokens=700))
-    client = anthropic.Anthropic(api_key='sk-request', http_client=router.http_client(),
-                                 default_headers={'x-limitr-customer': 'acme'}, max_retries=0)
-    params = {'model': 'claude-sonnet-5-5', 'max_tokens': 1000, 'messages': [{'role': 'user', 'content': 'Hi'}]}
-    client.messages.create(**params)   # $0.002 + $0.007: $0.001 left
-    client.messages.create(**params)   # capped to what's left
-    assert api.requests[1]['params']['max_tokens'] < 100
-    with pytest.raises(anthropic.PermissionDeniedError, match='over budget'):
-        client.messages.create(**params)
-    assert len(api.requests) == 2
+@needs_sdks
+def test_token_counting_through_the_sdk_is_answered_by_the_router_and_the_provider_isnt_called():
+    api = FakeAPI()
+    policy, router, _ = setup(BUDGET, ['acme'], hosts={'anthropic': [api.host]})
+    client = anthropic.Anthropic(api_key='sk-request', base_url=api.url, http_client=router.http_client(),
+                                 default_headers={'x-limitr-customer': 'acme'})
+    counted = client.messages.count_tokens(model='claude-sonnet-5-5',
+                                           messages=[{'role': 'user', 'content': 'How many tokens is this?'}])
+    assert counted.input_tokens > 0
+    assert api.requests == []
+    assert round(policy.value('acme', 'spend'), 9) == 0, 'nothing billed'
+    api.close()
+
+
+@needs_sdks
+def test_a_providers_error_reaches_the_sdk_as_its_own_error_and_what_the_policy_held_is_released():
+    api = FakeAPI(fail='slow down')
+    policy, router, events = setup(BUDGET, ['acme'], hosts={'anthropic': [api.host]})
+    with pytest.raises(anthropic.RateLimitError):
+        call('anthropic', api.url, router, 'claude-sonnet-5-5')
+    assert events[0]['outcome'] == 'error'
+    assert round(policy.value('acme', 'spend'), 9) == 0, 'nothing billed'
+    assert round(policy.allowance('acme', 'spend'), 9) == 0.01, 'and nothing held'
+    api.close()
+
+
+def test_two_routers_on_one_policy_keep_their_own_defaults():
+    api = FakeAPI()
+    policy = Limitr(OPEN)
+    policy.doc.allow_private_network()
+    for customer in ['acme', 'beta']:
+        policy.ensure_customer(customer)
+    customers = []
+    policy.add_handler('test', lambda name, value: customers.append(
+        (json.loads(value) if isinstance(value, str) else value)['customer']) if name == 'router-call' else None)
+    config = {'keys': {'anthropic': 'sk-router'}, 'providers': {'anthropic': {'url': api.url}}, 'hosts': {'anthropic': [api.host]}}
+    first, second = policy.router(customer='acme', **config), policy.router(customer='beta', **config)
+    request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]}
+    first.chat(request)
+    second.chat(request)
+    first.chat(request)
+    assert customers == ['acme', 'beta', 'acme']
+    api.close()
+
+
+@needs_sdks
+def test_calls_on_one_engine_run_side_by_side_while_they_wait_on_the_provider():
+    # Python only: threads. Each call lets go of the engine while it waits on the provider, so four calls on one
+    # Limitr take about as long as one, whole or streamed, and each is priced on its own.
+    api = FakeAPI(delay=0.3)
+    _, router, events = setup(OPEN, ['acme'], hosts={'anthropic': [api.host]})
+    for stream in [False, True]:
+        start = time.time()
+        one = call('anthropic', api.url, router, 'claude-sonnet-5-5', stream=stream)
+        alone = time.time() - start
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(
+            call('anthropic', api.url, router, 'claude-sonnet-5-5', stream=stream))) for _ in range(4)]
+        start = time.time()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        together = time.time() - start
+        assert one == 'Hello there' and results == ['Hello there'] * 4, results
+        assert together < alone * 2, f'stream={stream}: four calls took {together:.2f} s, one took {alone:.2f} s'
+    assert len(events) == 10, events
+    assert all(event['outcome'] == 'ok' and round(event['cost'], 9) == 0.003 for event in events), events
     api.close()

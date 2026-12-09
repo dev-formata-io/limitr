@@ -1,0 +1,71 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * DeepSeek's models: prices in USD per million tokens and limits from the pricing page, checked on `checked`.
+ * `cache_read` is a cache hit. DeepSeek charges half outside its peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday
+ * through Friday), so each price is a function of the time (DeepSeek also charges off-peak rates on Chinese public
+ * holidays, which these don't know). DeepSeek also speaks Anthropic's format (at /anthropic on the same host): both
+ * are priced as DeepSeek.
+ */
+
+adapter: 'openai_chat'
+url: 'https://api.deepseek.com'
+hosts: ['api.deepseek.com']
+key: 'deepseek'
+source: 'https://api-docs.deepseek.com/quick_start/pricing'
+checked: '2026-12-07'
+
+models: {
+    'deepseek-flash': {
+        label: 'DeepSeek V4.1 Flash'
+        context: 1000000
+        max_output: 384000
+        prices: {
+            fn input(call: obj) -> float { <DeepSeekHours>.rate(0.3) }
+            fn output(call: obj) -> float { <DeepSeekHours>.rate(1.2) }
+            fn cache_read(call: obj) -> float { <DeepSeekHours>.rate(0.006) }
+        }
+    }
+    'deepseek-v4-pro': {
+        label: 'DeepSeek V4 Pro'
+        context: 1000000
+        max_output: 384000
+        prices: {
+            fn input(call: obj) -> float { <DeepSeekHours>.rate(1.32) }
+            fn output(call: obj) -> float { <DeepSeekHours>.rate(3.96) }
+            fn cache_read(call: obj) -> float { <DeepSeekHours>.rate(0.044) }
+        }
+    }
+}
+
+#[type]
+/**
+ * DeepSeek's peak hours.
+ */
+DeepSeekHours: {
+    #[static]
+    /// Whether `time` (ms, now by default) is in DeepSeek's peak hours: 01:00-04:00 and 06:00-10:00 UTC, weekdays.
+    fn peak(time: float = null) -> bool {
+        const at = time ?? Time::now();
+        const hour = Time::hour(at);
+        Time::day_of_week(at) < 5 && ((hour >= 1 && hour < 4) || (hour >= 6 && hour < 10))
+    }
+
+    #[static]
+    /// A price now: `peak` in peak hours, else half of it.
+    fn rate(peak: float) -> float { <DeepSeekHours>.peak() ? peak : peak / 2 }
+}

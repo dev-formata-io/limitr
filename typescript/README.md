@@ -242,7 +242,8 @@ client = anthropic.Anthropic(http_client=router.http_client())
 Without a provider SDK, `router.chat(request)` and `router.stream(request)` call the provider directly, with Limitr
 as the only dependency. The hooks and the catalog are in the
 [router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md). The catalog
-has Anthropic's models today, with more providers coming.
+covers Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, Groq, Mistral, Cerebras, Together AI, Fireworks AI,
+OpenRouter, and local models (Ollama, vLLM, LM Studio), one file per provider, so adding one is a pull request.
 
 ## Limitr Network
 

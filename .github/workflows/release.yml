@@ -33,7 +33,7 @@ permissions:
   contents: read
 
 env:
-  STOF_CLI: https://github.com/dev-formata-io/stof-cli/releases/download/v0.17.2/stof-cli-installer.sh
+  STOF_CLI: https://github.com/dev-formata-io/stof-cli/releases/download/v0.17.3/stof-cli-installer.sh
 
 jobs:
   engine:
@@ -91,7 +91,7 @@ jobs:
       - name: Build the package
         run: pip install build twine pytest && python -m build python && twine check python/dist/*
       - name: Test the built package
-        run: pip install python/dist/*.whl anthropic && cd python/tests && python -m pytest -q
+        run: pip install python/dist/*.whl anthropic openai && cd python/tests && python -m pytest -q
       - uses: actions/upload-artifact@v4
         with:
           name: python-dist

@@ -17,3 +17,4 @@
 // the router runs on the AI package, which a host loads itself (Ex. doc.ai() in JavaScript)
 import '@formata/ai';
 import './router' as TestRouter;
+import './catalog' as TestCatalogs;

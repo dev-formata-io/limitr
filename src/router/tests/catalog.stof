@@ -1,0 +1,310 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * The model catalog, checked as a whole: every provider in it is walked, so a new provider or model file is tested
+ * here without a new test. A provider's file is the only place its details live (src/router/catalog).
+ */
+
+/// Every router-call event from these tests.
+seen: []
+
+#[router-call]
+fn record(event: map) { self.seen.push_back(event); }
+
+#[type_ignore]
+/// No hooks: every call is allowed and priced.
+Limitr Open: {
+    plans: { free: { default: true, entitlements: {} } }
+    router: {}
+}
+
+#[type]
+/**
+ * Helpers for walking the catalog.
+ */
+TestCatalog: {
+    #[static]
+    /// The bundled catalog's providers (objects, by name).
+    fn providers() -> list { <Router>.child(<Router>.bundled(), 'providers').children() }
+
+    #[static]
+    /// What `usage` costs at `prices` (USD per million tokens), the way a provider bills it.
+    fn cost(prices: map, usage: map) -> float {
+        const input: float = usage.get('input') ?? 0;   // floats, so the division isn't integer division
+        (
+            input * prices.get('input') +
+            (usage.get('cache_read') ?? 0) * (prices.get('cache_read') ?? prices.get('input')) +
+            (usage.get('output') ?? 0) * prices.get('output')
+        ) / 1_000_000
+    }
+
+    #[static]
+    /// A request for `model` for `customer`.
+    fn request(model: str!, customer: str!) -> map {
+        {'model': model, 'messages': [{'role': 'user', 'content': 'Hi'}], 'meta': {'customer': customer}}
+    }
+}
+
+
+#[test]
+/// Every provider has what the router needs to reach it (an adapter, a URL, hosts, and a key name unless it's free),
+/// and every model a label, limits, and prices that make sense, with a source and the date they were checked.
+fn every_provider_is_complete() {
+    const adapters = ['anthropic', 'openai', 'openai_chat', 'gemini', 'bedrock', 'vertex', 'azure'];
+    using call = new RouterCall {};
+    const providers = <TestCatalog>.providers();
+    assert(providers.len() >= 10, 'the launch providers');
+    for (const provider in providers) {
+        const name = provider.name();
+        assert(adapters.contains(provider.adapter), `${name}: an adapter the AI package has`);
+        assert(provider.url?.starts_with('https://') || provider.url?.starts_with('http://localhost'), `${name}: a URL`);
+        assert(provider.hosts?.len() > 0, `${name}: hosts (where its key may go)`);
+        assert(provider.key != null || provider.free == true, `${name}: a key name, unless it's free`);
+        const models = provider.models.fields();
+        if (models.len() > 0) {
+            assert(provider.source?.starts_with('https://'), `${name}: a source for its prices`);
+            assert(provider.checked?.len() == 10, `${name}: the date its prices were checked (YYYY-MM-DD)`);
+        }
+        for (const (id, model) in models) {
+            assert(model.label != null, `${name}/${id}: a label`);
+            assert(model.context > 0, `${name}/${id}: a context window`);
+            assert(model.max_output == null || (model.max_output > 0 && model.max_output <= model.context), `${name}/${id}: max output`);
+            const sets = [model];
+            let from = '';
+            for (const change in model.changes ?? []) {
+                assert(change.from?.len() == 10 && change.from > from, `${name}/${id}: changes are dated, in order`);
+                from = change.from;
+                sets.push_back(change);
+            }
+            for (const set in sets) {
+                const all = [set.prices];
+                let above = 0;
+                for (const tier in set.tiers ?? []) {
+                    assert(tier.above > above, `${name}/${id}: tiers go up`);
+                    above = tier.above;
+                    all.push_back(tier.prices);
+                }
+                for (const prices in all) {
+                    // a price can be a function of the call (Ex. by the time of day): checked at its value now
+                    const rate = (kind: str): unknown => {
+                        const value = prices.get(kind);
+                        typeof value == 'fn' ? value(call) : value
+                    };
+                    assert(rate('input') > 0 && rate('output') > 0, `${name}/${id}: input and output prices`);
+                    for (const kind in ['cache_read', 'cache_write', 'cache_write_1h', 'cache_write_12h']) {
+                        const price = rate(kind);
+                        assert(price == null || price > 0, `${name}/${id}: a ${kind} price is a positive number`);
+                    }
+                    assert((rate('cache_read') ?? 0) < rate('input'), `${name}/${id}: a cache read costs less than input`);
+                }
+            }
+        }
+    }
+}
+
+
+#[test]
+/// A call to every model in the catalog is priced as its provider bills it: input, cache reads, and output (a free
+/// provider's at nothing, and a provider with no models by the policy's unknown-model setting).
+async fn every_model_is_priced() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    policy.create_customer('priced');
+    const usage = {'input': 1000, 'cache_read': 2000, 'output': 100};
+    let calls = 0;
+    for (const provider in <TestCatalog>.providers()) {
+        const name = provider.name();
+        const models = provider.models.fields();
+        const ids = models.len() > 0 ? models.map((field: unknown): str => field[0]) : ['any-model'];
+        policy.router.ai.provider(name, {'adapter': 'mock', 'script': ids.map((id: str): map => {'text': 'ok', 'usage': usage})});
+        for (const id in ids) {
+            const request = <TestCatalog>.request(`${name}/${id}`, 'priced');
+            if (models.len() < 1 && provider.free != true) {
+                let refused = null;
+                try { await policy.router.chat(request); }
+                catch (error: map) { refused = error; }
+                assert(refused?.get('message')?.contains("isn't in the catalog"), `${name}: unknown models are refused`);
+                continue;
+            }
+            await policy.router.chat(request);
+            calls += 1;
+            const mine = self.seen.filter((event: map): bool => event.get('customer') == 'priced');
+            const event = mine.at(mine.len() - 1);
+            assert_eq(event.get('provider'), name);
+            assert_eq(event.get('model'), id);
+            const model = models.len() > 0 ? policy.router.model(name, id) : <Router>.child(<Router>.bundled(), 'free');
+            const prices = <Router>.plain_model(model).get('prices');   // a function price at its value now
+            const expected = Num::round(<TestCatalog>.cost(prices, usage), 9);
+            assert_eq(Num::round(event.get('cost'), 9), expected, `${name}/${id}`);
+        }
+    }
+    assert(calls > 10, `every model was called (${calls})`);
+}
+
+
+#[test]
+/// A prompt over a tier's size is priced at the tier's prices, for the whole request (OpenAI's over 272K tokens).
+async fn tiers_price_long_prompts() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    policy.create_customer('tiered');
+    policy.router.ai.provider('openai', {'adapter': 'mock', 'script': [
+        {'text': 'short', 'usage': {'input': 1000, 'output': 500, 'cache_read': 2000, 'cache_write': 1000}},
+        {'text': 'long', 'usage': {'input': 300000, 'output': 1000}},
+    ]});
+    const request = <TestCatalog>.request('openai/gpt-6.2-sol', 'tiered');
+    await policy.router.chat(request);
+    await policy.router.chat(request);
+    const events = self.seen.filter((event: map): bool => event.get('customer') == 'tiered');
+    // 1,000 input at $2, 2,000 cached at $0.10, 1,000 written at $2.50, and 500 output at $10 per million
+    assert_eq(Num::round(events[0].get('cost'), 9), 0.0097);
+    // over 272K: 300,000 input at $4 and 1,000 output at $15 per million
+    assert_eq(Num::round(events[1].get('cost'), 9), 1.215);
+}
+
+
+#[test]
+/// A model's price changes on its `from` date: one that has come applies (with its own tiers), one that hasn't doesn't.
+async fn price_changes_apply_from_their_date() {
+    using policy = copy(self.Open);
+    policy.router.catalog = new {} on policy.router;
+    parse("""
+        providers: { anthropic: { models: {
+            'claude-old': { label: 'Old', context: 1000, prices: { input: 1, output: 1 },
+                            tiers: [{ above: 10, prices: { input: 9, output: 9 } }],
+                            changes: [{ from: '2020-01-01', prices: { input: 2, output: 2 } },
+                                      { from: '2999-01-01', prices: { input: 100, output: 100 } }] }
+        } } }
+    """, policy.router.catalog);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    policy.create_customer('dated');
+    policy.router.ai.provider('anthropic', {'adapter': 'mock', 'script': [{'text': 'ok', 'usage': {'input': 1000, 'output': 1000}}]});
+    await policy.router.chat(<TestCatalog>.request('anthropic/claude-old', 'dated'));
+    const event = self.seen.filter((event: map): bool => event.get('customer') == 'dated').at(0);
+    assert_eq(Num::round(event.get('cost'), 9), 0.004, "the 2020 price, without the original tiers, not 2999's");
+}
+
+
+#[test]
+/// A provider SDK's request is priced as the provider at its host, and goes where the SDK sent it. The router's own
+/// key goes only to its provider's hosts; elsewhere the request's own key is used, and a host the catalog doesn't
+/// have is priced as a model it doesn't have.
+fn hosts_route_to_their_provider() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    const router = policy.router;
+    for (const provider in <TestCatalog>.providers()) {
+        for (const host in provider.hosts) {
+            const name = router.target('openai_chat', `https://${host}/v1`, host, [provider.name()], 'key-carried');
+            const made = router.ai.providers.get(name);
+            assert_eq(made.catalog, provider.name(), host);
+            assert_eq(made.url, `https://${host}/v1`, 'where the SDK sent it');
+            assert_eq(made.adapter, 'openai_chat', "the adapter for the request's format");
+            assert_eq(made.key, provider.name(), "the router's key for its own provider");
+        }
+    }
+    const elsewhere = router.ai.providers.get(router.target('anthropic', 'https://llm.example.com', 'llm.example.com', ['anthropic'], 'key-carried'));
+    assert_eq(elsewhere.key, 'key-carried', "the router's key never goes to another host");
+    assert(elsewhere.catalog.starts_with('unknown-'), 'priced as a model the catalog does not have');
+    const keyless = router.ai.providers.get(router.target('anthropic', 'https://api.anthropic.com', 'api.anthropic.com', []));
+    assert_null(keyless.key, 'no key of its own and none carried');
+    router.hosts = {'openai': ['llm-proxy.internal']};
+    const proxied = router.ai.providers.get(router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']));
+    assert_eq(proxied.catalog, 'openai', "the app's hosts for a provider");
+    assert_eq(proxied.key, 'openai');
+    assert_eq(router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']), router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']), 'made once');
+}
+
+
+#[test]
+/// Every catalog provider is ready on the router's Ai with its catalog settings, so a model it names works with a key.
+fn providers_are_connected() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    for (const provider in <TestCatalog>.providers()) {
+        const made = policy.router.ai.providers.get(provider.name());
+        assert(made != null, provider.name());
+        assert_eq(made.adapter, provider.adapter);
+        assert_eq(made.url, provider.url);
+        assert_eq(made.get('key'), provider.key);
+    }
+    const plain = policy.router.plain_catalog();
+    assert_eq(plain.get('openai').get('hosts'), ['api.openai.com']);
+    assert_eq(plain.get('openai').get('models').get('gpt-6.2-sol').get('prices').get('input'), 2, 'the catalog as plain data');
+    policy.router.configure('ollama', {'url': 'http://10.0.0.5:11434/v1'});
+    assert_eq(policy.router.ai.providers.get('ollama').url, 'http://10.0.0.5:11434/v1', 'overrides over the catalog');
+    assert_eq(policy.router.ai.providers.get('ollama').adapter, 'openai_chat', 'and the rest from it');
+}
+
+
+#[test]
+/// A price can be a function of the call: the call is priced at what it returns, and the plain catalog shows its
+/// value now and lists it as dynamic.
+async fn prices_can_be_functions() {
+    using policy = copy(self.Open);
+    policy.router.catalog = new {} on policy.router;
+    parse("""
+        providers: { anthropic: { models: { 'claude-member': { label: 'Member rate', context: 1000,
+            prices: { output: 1, fn input(call: obj) -> float { call.customer == 'member' ? 1 : 3 } } } } } }
+    """, policy.router.catalog);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    for (const id in ['member', 'guest']) policy.create_customer(id);
+    policy.router.ai.provider('anthropic', {'adapter': 'mock', 'script': [
+        {'text': 'ok', 'usage': {'input': 1000, 'output': 1000}},
+        {'text': 'ok', 'usage': {'input': 1000, 'output': 1000}},
+    ]});
+    await policy.router.chat(<TestCatalog>.request('anthropic/claude-member', 'member'));
+    await policy.router.chat(<TestCatalog>.request('anthropic/claude-member', 'guest'));
+    const cost = (id: str): float => Num::round(self.seen.filter((event: map): bool => event.get('customer') == id).at(0).get('cost'), 9);
+    assert_eq(cost('member'), 0.002, '1,000 input at $1 and 1,000 output at $1 per million');
+    assert_eq(cost('guest'), 0.004, 'input at $3 for everyone else');
+    const plain = policy.router.plain_catalog().get('anthropic').get('models').get('claude-member');
+    assert_eq(plain.get('prices').get('input'), 3, 'its value now, for a call with no customer');
+    assert_eq(plain.get('dynamic'), ['input']);
+}
+
+
+#[test]
+/// DeepSeek's prices are half outside its peak hours (01:00-04:00 and 06:00-10:00 UTC, weekdays).
+fn deepseek_peak_hours() {
+    const hour = 60 * 60 * 1000;
+    const monday = 1797206400000;   // 2026-12-14T00:00:00Z, a Monday
+    assert_eq(Time::day_of_week(monday), 0);
+    assert_not(<DeepSeekHours>.peak(monday + 0 * hour), 'midnight');
+    assert(<DeepSeekHours>.peak(monday + 1 * hour), '01:00');
+    assert(<DeepSeekHours>.peak(monday + 3 * hour + 59 * 60000), '03:59');
+    assert_not(<DeepSeekHours>.peak(monday + 4 * hour), '04:00');
+    assert(<DeepSeekHours>.peak(monday + 6 * hour), '06:00');
+    assert_not(<DeepSeekHours>.peak(monday + 10 * hour), '10:00');
+    assert_not(<DeepSeekHours>.peak(monday + 5 * 24 * hour + 2 * hour), 'Saturday 02:00');
+}
+
+
+#[test]
+/// Cache writes that last longer cost more, priced apart: OpenAI's 12-hour writes and Anthropic's 1-hour ones.
+fn longer_cache_writes_are_priced_apart() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    using openai = new RouterCall { entry: policy.router.model('openai', 'gpt-6.2-sol') };
+    // 1,000 written: 400 for 30 minutes at $2.50 and 600 for 12 hours at $5 per million
+    assert_eq(Num::round(openai.price({'cache_write': 1000, 'cache_write_12h': 600}), 9), 0.004);
+    using anthropic = new RouterCall { entry: policy.router.model('anthropic', 'claude-sonnet-5-5') };
+    const prices = anthropic.entry.prices;
+    const expected = (400 * prices.cache_write + 600 * prices.cache_write_1h) / 1_000_000.0;
+    assert_eq(Num::round(anthropic.price({'cache_write': 1000, 'cache_write_1h': 600}), 9), Num::round(expected, 9));
+}
+

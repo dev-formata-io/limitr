@@ -36,7 +36,10 @@ Cloud test (`python/tests/test_cloud.py`).
 
 ## Stof, the dependency
 
-Limitr runs on Stof, so a Stof release usually means a Limitr pass:
+Limitr runs on Stof, so a Stof release usually means a Limitr pass. Stof releases are slow, so they shift left (see
+Stof's AGENTS.md): when Limitr works around Stof, the workaround says so in a comment naming the Stof fix that would
+remove it, and the fix goes on the list for the next Stof release (the Router doc's "For the next Stof pass").
+After a release, remove the workarounds it fixed. Then:
 
 - `@formata/stof` in `typescript/package.json` (then `npm install`), and `stof` in `python/pyproject.toml`.
 - `STOF_CLI` (the stof-cli installer URL) in `.github/workflows/ci.yml` and `release.yml`: the same version in both,
@@ -46,10 +49,33 @@ Limitr runs on Stof, so a Stof release usually means a Limitr pass:
 
 ## Tests
 
-- `stof test` and `stof test --leaks` at the root: the engine, the Network module, and the Router module.
-- TypeScript: `npm run build` in `typescript`, then each recipe's tests (`npm ci && npm test` in
-  `typescript/recipes/*`; CI runs every recipe folder). A new recipe needs its `package-lock.json` committed.
-- Python: build the wheel, then `python -m pytest -q` in `python/tests`.
+One place for each kind of test, so a change gets a test where one already lives (add a case to an existing file
+before adding a file):
+
+- **The engine and modules, in Stof** (`stof test` and `stof test --leaks` at the root): every rule a policy, the
+  Network, or the Router decides. `src/tests` (the engine), `src/network/tests`, and `src/router/tests`
+  (`router.stof`: hooks, pricing, events, streams; `catalog.stof`: walks every catalog provider and model, so a new
+  provider or model file is tested without a new test).
+- **Each SDK** tests its own surface: the API calling into the engine, and handing requests to and from provider
+  SDKs. TypeScript: `npm run build` in `typescript`, then each recipe's tests (`npm ci && npm test` in
+  `typescript/recipes/*`; CI runs every recipe folder; a new recipe needs its `package-lock.json` committed).
+  Python: build the wheel, then `python -m pytest -q` in `python/tests`.
+- **The router through provider SDKs** is one file per SDK with the same tests by the same names:
+  `typescript/recipes/router/test.mjs` and `python/tests/test_router.py`. A stand-in API on the machine speaks each
+  provider format, and the provider walk covers every catalog provider through its SDK (Anthropic's for `anthropic`,
+  OpenAI's for `openai` and `openai_chat`, Gemini's REST requests for `gemini`). Something an SDK does that the
+  other doesn't (Ex. Python's async client) is tested only there.
+
+A test fails when the behavior it names breaks; check that it does (break the code, see it fail) before adding it.
+
+## The model catalog
+
+`src/router/catalog` has one file per provider, imported in its `mod.stof`. A provider's file is the only place its
+details live: its `adapter` (the AI package adapter that speaks its API), `url`, `hosts` (where its key may go, and
+which requests are priced as it), `key` (the secret's name), and `models` with prices in USD per million tokens, each
+checked against the provider's `source` on the date in `checked`. Adding a provider is a file and an import line;
+adding a model or changing a price is a few lines (an announced change goes in the model's `changes`, from its date).
+The SDKs read the catalog from the module (`router.catalog()`), and never keep provider details of their own.
 
 ## Every change
 

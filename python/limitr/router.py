@@ -22,7 +22,7 @@ src/router). The same API as the TypeScript SDK's, in snake_case:
 - `http_client()` / `async_http_client()`: an HTTP client for a provider's SDK (Ex.
   `anthropic.Anthropic(http_client=router.http_client())`): the SDK's requests go through the policy, and it gets the
   provider's answers and errors (a refusal is the API's 403). Provider SDKs bring their HTTP library: httpx2 (Ex.
-  Anthropic's) or httpx (Ex. OpenAI's); the client is made with the one the SDK uses (`library`).
+  Anthropic's 2.x and OpenAI's 3.x) or httpx (older SDKs); the client is made with the one the SDK uses (`library`).
 
 Each router call holds the policy's document while it runs (its network waits included), so calls from other
 threads wait for it: fine for scripts and single-threaded apps; a busy multi-threaded server should give the router
@@ -35,47 +35,42 @@ import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from pystof import Doc
     from .engine import Limitr
 
 
-#: The hosts of the providers the router knows (keys go only to these, and the policy may reach them).
-PROVIDER_HOSTS: Dict[str, List[str]] = {
-    'anthropic': ['api.anthropic.com'],
-    'openai': ['api.openai.com'],
-    'gemini': ['generativelanguage.googleapis.com'],
-}
-
-#: A provider format: the catalog's provider for it, and the adapter that speaks it.
-FORMATS: Dict[str, Tuple[str, str]] = {
-    'anthropic': ('anthropic', 'anthropic'),
-    'openai': ('openai', 'openai'),
-    'openai_chat': ('openai', 'openai_chat'),
-    'gemini': ('gemini', 'gemini'),
-}
+#: Model API paths: the suffix a request's path ends with, its format, whether it counts tokens, and the part of the
+#: path the format's adapter adds itself (what's left is the base URL).
+_ROUTES: List[Tuple[str, str, bool, str]] = [
+    ('/v1/messages', 'anthropic', False, '/v1/messages'),
+    ('/v1/messages/count_tokens', 'anthropic', True, '/v1/messages/count_tokens'),
+    ('/responses', 'openai', False, '/responses'),
+    ('/responses/input_tokens', 'openai', True, '/responses/input_tokens'),
+    ('/chat/completions', 'openai_chat', False, '/chat/completions'),
+]
 
 _GEMINI = re.compile(r'/models/([^/:]+):(generateContent|streamGenerateContent|countTokens)$')
 
 
-def route(path: str) -> Optional[Dict[str, Any]]:
-    """A model API request's format, from its URL path, or None for anything else (it goes out as it is)."""
-    if path.endswith('/v1/messages'):
-        return {'format': 'anthropic', 'count': False}
-    if path.endswith('/v1/messages/count_tokens'):
-        return {'format': 'anthropic', 'count': True}
-    if path.endswith('/v1/responses'):
-        return {'format': 'openai', 'count': False}
-    if path.endswith('/v1/responses/input_tokens'):
-        return {'format': 'openai', 'count': True}
-    if path.endswith('/chat/completions'):
-        return {'format': 'openai_chat', 'count': False}
+def route(url: str) -> Optional[Dict[str, Any]]:
+    """
+    A model API request's format, from its URL, and its `base` (the URL up to the API's own path, where the
+    provider's adapter sends it), or None for anything else (it goes out as it is).
+    """
+    parts = urlsplit(url)
+    path = parts.path
+    origin = f'{parts.scheme}://{parts.netloc}'
+    for suffix, format, count, strip in _ROUTES:
+        if path.endswith(suffix):
+            return {'format': format, 'count': count, 'base': origin + path[:len(path) - len(strip)], 'host': parts.netloc}
     found = _GEMINI.search(path)
     if found:
         return {'format': 'gemini', 'count': found.group(2) == 'countTokens', 'model': unquote(found.group(1)),
-                'stream': found.group(2) == 'streamGenerateContent'}
+                'stream': found.group(2) == 'streamGenerateContent', 'base': origin + path[:found.start()],
+                'host': parts.netloc}
     return None
 
 
@@ -135,13 +130,22 @@ class LimitrRouter:
                 except Exception:
                     pass
 
-    def forward(self, path: str, body: bytes, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    def catalog(self) -> Dict[str, Any]:
         """
-        A provider SDK's request (its URL path, body, and headers): the answer, as `status`, `headers`, and `body`
-        (bytes) or `chunks` (an iterator of bytes, for a stream; close it to stop early). None for a path that isn't a
-        model API (send it as it is). `x-limitr-customer` and `x-limitr-feature` headers say who it's for.
+        The model catalog this router prices calls from, as plain data: each provider's `adapter`, `url`, `hosts`,
+        `key`, `free`, `source`, `checked`, and `models` (each model's `label`, `context`, `max_output`, `prices` in USD
+        per million tokens, `tiers`, and `changes`), the policy's entries (`router.catalog`) over the bundled ones.
         """
-        found = route(path)
+        return self.ready().call('LimitrRouter.catalog', [])
+
+    def forward(self, url: str, body: bytes, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        """
+        A provider SDK's request (its URL, body, and headers): the answer, as `status`, `headers`, and `body` (bytes)
+        or `chunks` (an iterator of bytes, for a stream; close it to stop early). None for a URL that isn't a model API
+        (send it as it is). It goes where the SDK sent it, priced as the catalog provider at that host.
+        `x-limitr-customer` and `x-limitr-feature` headers say who it's for.
+        """
+        found = route(url)
         if found is None:
             return None
         lower = {k.lower(): v for k, v in headers.items()}
@@ -155,7 +159,7 @@ class LimitrRouter:
                 parsed['stream'] = True
             text = json.dumps(parsed)
         meta = self._meta(lower.get('x-limitr-customer'), lower.get('x-limitr-feature'), None)
-        provider = self._provider_for(found['format'], lower)
+        provider = self._target(found, lower)
         path_fn = 'LimitrRouter.forward_count' if found['count'] else 'LimitrRouter.forward'
         answer = self._run(path_fn, [found['format'], text, meta, provider])
         out = {'status': answer['status'], 'headers': {k: str(v) for k, v in (answer.get('headers') or {}).items()}}
@@ -171,7 +175,7 @@ class LimitrRouter:
         """
         An HTTP client for a provider's SDK (Ex. `anthropic.Anthropic(http_client=router.http_client())`): model API
         requests go through the policy; anything else goes out as it is. `library` is the SDK's HTTP library:
-        'httpx2' (Ex. Anthropic's SDK), 'httpx' (Ex. OpenAI's), or 'auto' (httpx2 when it's installed, else httpx).
+        'httpx2' (Anthropic's SDK 2.x, OpenAI's 3.x), 'httpx' (older SDKs), or 'auto' (httpx2 when it's installed, else httpx).
         Keyword arguments go to its Client.
         """
         hx = _library(library)
@@ -196,37 +200,28 @@ class LimitrRouter:
             out['feature'] = feature
         return out
 
-    def _hosts_of(self, provider: str) -> List[str]:
-        return self.hosts.get(provider) or PROVIDER_HOSTS.get(provider, [])
-
-    def _provider_for(self, format: str, headers: Dict[str, str]) -> str:
+    def _target(self, found: Dict[str, Any], headers: Dict[str, str]) -> str:
         """
-        The provider to send a forwarded request to: the format's own (with the router's key), or, when the router has
-        no key for it and the request carries one, a provider for that key (named for its hash, priced as the format's).
+        The provider for a provider SDK's request (the router module decides, from the catalog): it goes where the SDK
+        sent it, priced as the provider at that host, with the router's key for that provider, else the key the
+        request carries (for that host only), else none.
         """
-        provider, adapter = FORMATS[format]
-        if provider in self.keys or not self.request_keys:
-            return provider
+        doc = self.ready()
         key = headers.get('x-api-key') or headers.get('x-goog-api-key') or ''
         if not key and headers.get('authorization', '').lower().startswith('bearer '):
             key = headers['authorization'][7:].strip()
-        if not key:
-            return provider
-        name = f"{provider}-key-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
-        doc = self.ready()
-        hosts = self._hosts_of(provider)
-        doc.secret(name, key, hosts)
-        for host in hosts:
-            self._limitr.allow_network_host(f'https://{host}', doc)
-        if not doc.call('LimitrRouter.has_provider', [name]):
-            config = {**self.providers.get(provider, {}), 'adapter': adapter, 'key': name, 'catalog': provider}
-            doc.call('LimitrRouter.provider', [name, config])
-        return name
+        carried = None
+        if key and self.request_keys:
+            carried = f"key-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+            doc.secret(carried, key, [found['host']])
+        origin = found['base'].split('/', 3)
+        self._limitr.allow_network_host('/'.join(origin[:3]), doc)
+        return doc.call('LimitrRouter.target', [found['format'], found['base'], found['host'], list(self.keys), carried])
 
     def ready(self) -> 'Doc':
         """
-        The policy's document, with the AI package and the router module loaded, and this router's providers, keys,
-        and hosts given (once per document: a Limitr Cloud policy can replace the document).
+        The policy's document, with the AI package and the router module loaded, and this router's providers, hosts,
+        and keys given (once per document: a Limitr Cloud policy can replace the document).
         """
         from .engine import _router
         limitr = self._limitr
@@ -237,18 +232,15 @@ class LimitrRouter:
             doc = limitr.doc
         if id(doc) not in self._configured:
             self._configured.append(id(doc))
+            for name, hosts in self.hosts.items():
+                doc.call('LimitrRouter.set_hosts', [name, list(hosts)])
             for name, config in self.providers.items():
-                settings = dict(config)
-                if name in self.keys and 'key' not in settings:
-                    settings['key'] = name
-                if 'adapter' not in settings and name in FORMATS:
-                    settings['adapter'] = FORMATS[name][1]
-                doc.call('LimitrRouter.provider', [name, settings])
-        for provider, key in self.keys.items():
-            hosts = self._hosts_of(provider)
-            doc.secret(provider, key, hosts)
-            for host in hosts:
-                limitr.allow_network_host(f'https://{host}', doc)
+                doc.call('LimitrRouter.configure', [name, dict(config)])
+            for provider, key in self.keys.items():
+                hosts = doc.call('LimitrRouter.hosts', [provider])
+                doc.secret(provider, key, hosts)
+                for host in hosts:
+                    limitr.allow_network_host(f'https://{host}', doc)
         return doc
 
     def _run(self, path: str, args: List[Any]) -> Any:
@@ -316,7 +308,7 @@ def _transport(hx: Any, router: LimitrRouter) -> Any:
             self._passthrough = hx.HTTPTransport()
 
         def handle_request(self, request: Any) -> Any:
-            answer = router.forward(request.url.path, request.read(), dict(request.headers))
+            answer = router.forward(str(request.url), request.read(), dict(request.headers))
             if answer is None:
                 return self._passthrough.handle_request(request)
             if 'chunks' in answer:
@@ -354,7 +346,7 @@ def _async_transport(hx: Any, router: LimitrRouter) -> Any:
 
         async def handle_async_request(self, request: Any) -> Any:
             body = await request.aread()
-            answer = await asyncio.to_thread(router.forward, request.url.path, body, dict(request.headers))
+            answer = await asyncio.to_thread(router.forward, str(request.url), body, dict(request.headers))
             if answer is None:
                 return await self._passthrough.handle_async_request(request)
             if 'chunks' in answer:
