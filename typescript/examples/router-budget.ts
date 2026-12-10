@@ -23,10 +23,11 @@
  *     npm install && npm run build
  *     ANTHROPIC_API_KEY=sk-ant-... node examples/router-budget.ts
  *
- * The policy gives each customer a tenth of a cent of model spend, in 'usd' (a currency in the exchange table is a credit
- * with no declaration). Before each call the router caps its output at what's left and holds its worst case; after,
- * it settles at what the call cost. The last call that fits gets a shorter answer, and the next one is refused before
- * it reaches Anthropic, as the SDK's own permission error.
+ * The policy gives each customer a tenth of a cent of model spend, in 'usd', and names it the router's `budget`: no hooks
+ * to write. Before each call the router caps its output at what's left and holds the most it can cost; after, it
+ * settles at what the call cost. The last call that fits gets a shorter answer, and the next one is refused before it
+ * reaches Anthropic, as the SDK's own permission error. (`requests: 'calls'` beside it would add a rate limit; any of
+ * these steps can be replaced by a function of the same name in the router section, Ex. `fn hold_budget(call)`.)
  *
  * The cap and the hold use the call's input tokens, counted before the call. That count is an estimate (Anthropic adds
  * a few tokens of its own to every request), and the router corrects it by what Anthropic reported for earlier calls
@@ -47,23 +48,7 @@ policy: {
             entitlements: { spend: { limit: { credit: 'usd', value: 0.001 } } }
         }
     }
-    router: {
-        // before the call: cap its output at what's left, then hold its worst case (none fits: refused)
-        fn before(call: obj) -> unknown {
-            call.cap(call.tokens_for(call.policy.allowance(call.customer, 'spend')));
-            const hold = call.policy.reserve(call.customer, 'spend', call.worst_case());
-            if (hold == null) return 'out of budget';
-            call.data.insert('hold', hold);
-            null
-        }
-        // after the call: settle the hold at what it cost, in USD from the catalog's prices
-        fn after(call: obj) { call.policy.settle(call.customer, 'spend', call.data.get('hold'), call.cost); }
-        // a call that failed: give the hold back
-        fn error(call: obj) {
-            const hold = call.data.get('hold');
-            if (hold != null) call.policy.release(call.customer, 'spend', hold);
-        }
-    }
+    router: { budget: 'spend' }
 }`);
 await policy.ensureCustomer('acme');
 

@@ -134,6 +134,17 @@ const RATE_LIMITED = LIMITED.replace("as int}", "as int, 'kind': 'rate_limit'}")
 /** One call a second, refused as a rate limit: an SDK that retries waits out `retry-after` and the call goes through. */
 const EVERY_SECOND = RATE_LIMITED.replace('value: 2', 'value: 1').replace('reset_inc: 1min', 'reset_inc: 1s');
 
+/** The default hooks, declared: two requests a minute and a cent of spend, with no hook written. */
+const DECLARED = `
+policy: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: {
+        calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } }
+        spend: { limit: { credit: 'usd', value: 0.01 } }
+    } } }
+    router: { requests: 'calls', budget: 'spend' }
+}`;
+
 /** A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`. */
 async function setup(source, customers, init = {}) {
     const policy = await Limitr.new(source);
@@ -362,6 +373,54 @@ await test("with no policy and no customer, a call through the SDK is for the 'd
     assert.deepEqual(events.map((event) => [event.customer, event.outcome]), [['default', 'ok']]);
     assert.ok(events[0].cost > 0, 'priced from the catalog');
     api.close();
+});
+
+await test("declared requests: each SDK gets its rate limit error past the limit, with retry-after", async () => {
+    for (const [adapter, provider, model] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
+        ['openai', 'openai', 'gpt-6.2-sol'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol'],
+    ]) {
+        const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+        const api = await fakeAPI({ input: 10, output: 5 });
+        const { policy, router } = await setup(DECLARED, ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        await call(adapter, url, router, model);
+        await call(adapter, url, router, model);
+        await assert.rejects(call(adapter, url, router, model), (error) => {
+            assert.ok(error instanceof sdk.RateLimitError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /too many requests/);
+            const wait = Number(error.headers?.get?.('retry-after') ?? error.headers?.['retry-after']);
+            assert.ok(wait > 0 && wait <= 60, `${adapter}: retry-after within the minute (${wait})`);
+            return true;
+        });
+        assert.equal(api.requests.length, 2, `${adapter}: the refused call never reached the provider`);
+        assert.equal(await policy.value('acme', 'calls'), 2, `${adapter}: the refused call wasn't counted`);
+        api.close();
+    }
+});
+
+await test("a declared budget: capped to what's left, then each SDK's permission error, with no hook written", async () => {
+    for (const [adapter, provider, model, limit] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'],
+        ['openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens'],
+    ]) {
+        const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+        const api = await fakeAPI({ input: 10, output: 900 });
+        const { router } = await setup(DECLARED.replace("requests: 'calls', ", ''), ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        await call(adapter, url, router, model, { [limit]: 1000 }); // $0.00002 + $0.009: about $0.001 left
+        await call(adapter, url, router, model, { [limit]: 1000 }); // capped to what's left
+        assert.ok(JSON.stringify(api.requests[1].params).match(/"max_(output_|completion_)?tokens":(\d+)/)[2] < 100, `${adapter}: capped`);
+        await assert.rejects(call(adapter, url, router, model, { [limit]: 1000 }), (error) => {
+            assert.ok(error instanceof sdk.PermissionDeniedError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /out of budget/);
+            return true;
+        });
+        assert.equal(api.requests.length, 2, `${adapter}: the refused call never reached the provider`);
+        api.close();
+    }
 });
 
 await test("token counting through the SDK is answered by the router, and the provider isn't called", async () => {

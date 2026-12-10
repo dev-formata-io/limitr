@@ -21,15 +21,59 @@ Limitr policy: {
         content: false          // put the request and answer text on router-call events
         catalog: null           // catalog entries over the bundled ones (same shape, below)
 
-        fn before(call: obj) -> unknown { ... }   // a reason (str or {message, retry_after}) refuses the call; null lets it go
-        fn after(call: obj) { ... }               // after a call that worked
-        fn error(call: obj) { ... }               // after a call that failed, was refused, or was stopped
+        requests: null          // the default hooks (below): an entitlement each call counts one of
+        budget: null            // an entitlement a call's cost goes on, capped and held before the call
+        hold: null              // what a budget holds: null (the most a call can cost) or a quantile (Ex. 0.95)
+
+        fn before(call: obj) -> unknown { ... }   // replaces the default before: a reason (str or {message, retry_after}) refuses the call; null lets it go
+        fn after(call: obj) { ... }               // replaces the default after, for a call that worked
+        fn error(call: obj) { ... }               // replaces the default error, for a call that failed, was refused, or was stopped
     }
 }
 ```
 
-Every field is optional, and so is the section: with no hooks, every call (of a model the catalog has) is allowed,
-priced, and reported. `before` is always followed by `after` or `error`, so a hold made in `before` can always be
+Every field is optional, and so is the section: with none, every call (of a model the catalog has) is allowed,
+priced, and reported.
+
+## The default hooks
+
+Most policies need a request limit, a budget, or both, so the router has them built in: name the entitlements and
+write no hooks.
+
+```stof
+plans: { free: { default: true, entitlements: {
+    calls: { limit: { credit: 'request', value: 60, resets: true, reset_inc: 1min } }
+    spend: { limit: { credit: 'usd', value: 5, resets: true, reset_sch: 'monthly' } }
+} } }
+router: { requests: 'calls', budget: 'spend' }
+```
+
+- **`requests`:** each call counts one before it's sent. Past a limit that resets, the call is refused as a rate
+  limit (`{message: 'too many requests', retry_after, kind: 'rate_limit'}`: a 429 with `retry-after`, which SDKs
+  retry); past one that doesn't, as a permission error (`'out of requests'`, a 403).
+- **`budget`:** any entitlement whose credit converts from USD through the exchange (`usd`, or a credit with an
+  exchange pair). Before the call, its output is capped at what's left (`call.cap(call.tokens_for(...))`) and room
+  is held (`reserve`); `'out of budget'` (a 403) when none fits. After, the hold settles at what the call cost
+  (`settle`, which also teaches the entitlement's estimate); a call that fails gives the room back. An entitlement
+  with no limit is a gate only (nothing capped, held, or metered).
+- **`hold`:** null holds the most a call can cost, so even calls running at once never go over. A quantile (Ex.
+  `0.95`) holds the entitlement's predicted cost for the call (`estimate`) once it has learned one: less is held,
+  and the cap still keeps each call within what's left, but calls running at once can go past it. Set
+  `estimate_basis: 'input'` on the entitlement to predict by the call's input tokens, and `estimate_segment: 'model'`
+  for each model apart.
+- **Order:** requests, then the budget (cheap refusals first). A refusal from the budget gives back the request it
+  counted, so only calls that were sent are counted.
+- **Which entitlement:** a name; an object of names by model (`{ 'anthropic/claude-opus*': 'opus_spend', '*':
+  'spend' }`: 'provider/model' or 'model', a trailing `*` matches a prefix, `*` anything else); or a function of the
+  call as a lambda (`(call: obj): str => call.feature == 'pro' ? 'pro_spend' : 'spend'`). Not a `fn` named like the
+  field: the field's default would hide it. Named entitlements must be in one of the policy's plans; a customer whose
+  plan lacks one is refused, saying so (`the customer has no 'spend'`).
+
+**Overriding:** the defaults are functions on the router, like a `#[type]`'s. Define one of the same name in the
+section and it runs instead, while the rest still run: `limit_requests(call)` and `hold_budget(call)` (each returns
+null or a refusal), `give_back_requests(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`,
+`after` or `error` to replace a whole hook (its steps then don't run unless it calls them, Ex.
+`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `budget`, `budget_hold`). `before` is always followed by `after` or `error`, so a hold made in `before` can always be
 settled or released. A refusal from `before` reaches the caller as the AI package's `denied` error (through a
 provider's SDK, the provider's 403). A refusal can say when to try again: return `{message, retry_after}` (seconds),
 and `retry_after` is on the `denied` error and a `retry-after` header on the 403 (the SDK's error carries it). SDKs
@@ -97,13 +141,13 @@ router: {
 }
 ```
 
-A dollar budget: cap the call at what's left (`allowance`), hold its worst case, settle what it cost, release on an
-error. The cap and the hold use the input count made before the call, an estimate unless the model's vocabulary is
-loaded. The router corrects estimates by what the provider reported on earlier calls to the same model: it fits a
-fixed part (the provider's framing) plus a share of the estimate (text that tokenizes denser or lighter than
-estimated), from five running sums per model kept across policy updates. After a model's first call the framing is
-right, and after calls of a couple of sizes the estimate is within a few percent; until then, spend can end slightly
-over. A provider's `count: 'api'` (Ex. `providers: {
+A dollar budget by hand (what `budget: 'spend'` does): cap the call at what's left (`allowance`), hold its worst case,
+settle what it cost, release on an error. The cap and the hold use the input count made before the call, an estimate unless the model's vocabulary is
+loaded. The router corrects estimates by what the provider reported on earlier calls to the same model: an
+`Estimate` per model (its basis the estimate, its value what was reported, `fit_after: 2`) learns a fixed part (the
+provider's framing) plus a share of the estimate (text that tokenizes denser or lighter than estimated), kept across
+policy updates. After a model's first call, a prompt of the same size is right; after calls of two sizes, any size is
+within a few percent. Until then, spend can end slightly over. A provider's `count: 'api'` (Ex. `providers: {
 anthropic: { count: 'api' } }` on the router) counts exactly from the first call, for one more request per call.
 
 ```stof

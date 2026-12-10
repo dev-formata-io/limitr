@@ -219,6 +219,18 @@ RATE_LIMITED = LIMITED.replace("as int}", "as int, 'kind': 'rate_limit'}")
 EVERY_SECOND = RATE_LIMITED.replace('value: 2', 'value: 1').replace('reset_inc: 1min', 'reset_inc: 1s')
 
 
+# The default hooks, declared: two requests a minute and a cent of spend, with no hook written.
+DECLARED = '''
+policy: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: {
+        calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } }
+        spend: { limit: { credit: 'usd', value: 0.01 } }
+    } } }
+    router: { requests: 'calls', budget: 'spend' }
+}'''
+
+
 def setup(source, customers, **init):
     """A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`."""
     policy = Limitr(source) if source is not None else Limitr()
@@ -433,6 +445,45 @@ def test_with_no_policy_and_no_customer_a_call_through_the_sdk_is_for_the_defaul
     assert [(event['customer'], event['outcome']) for event in events] == [('default', 'ok')]
     assert events[0]['cost'] > 0, 'priced from the catalog'
     api.close()
+
+
+@needs_sdks
+def test_declared_requests_each_sdk_gets_its_rate_limit_error_past_the_limit_with_retry_after():
+    for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
+                                     ('openai', 'openai', 'gpt-6.2-sol'),
+                                     ('openai_chat', 'openai', 'gpt-6.2-sol')]:
+        api = FakeAPI(input_tokens=10, output_tokens=5)
+        policy, router, _ = setup(DECLARED, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model)
+        call(adapter, url, router, model)
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.RateLimitError, match='too many requests') as refused:
+            call(adapter, url, router, model)
+        wait = int(refused.value.response.headers.get('retry-after') or 0)
+        assert 0 < wait <= 60, f'{adapter}: retry-after within the minute ({wait})'
+        assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
+        assert policy.value('acme', 'calls') == 2, f"{adapter}: the refused call wasn't counted"
+        api.close()
+
+
+@needs_sdks
+def test_a_declared_budget_is_capped_then_each_sdks_permission_error_with_no_hook_written():
+    for adapter, provider, model, limit in [('anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'),
+                                            ('openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'),
+                                            ('openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens')]:
+        api = FakeAPI(input_tokens=10, output_tokens=900)
+        _, router, _ = setup(DECLARED.replace("requests: 'calls', ", ''), ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model, **{limit: 1000})   # $0.00002 + $0.009: about $0.001 left
+        call(adapter, url, router, model, **{limit: 1000})   # capped to what's left
+        sent = api.requests[1]['params']
+        assert (sent.get('max_tokens') or sent.get('max_output_tokens') or sent.get('max_completion_tokens')) < 100, adapter
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.PermissionDeniedError, match='out of budget'):
+            call(adapter, url, router, model, **{limit: 1000})
+        assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
+        api.close()
 
 
 @needs_sdks

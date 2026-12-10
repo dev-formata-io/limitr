@@ -329,7 +329,15 @@ Limitr TestReservationsPolicy: {
         const per_call = new Estimate {};
         for (const v in [10, 12, 8, 10, 10]) assert(per_call.observe(v));
         assert_not(per_call.fitted());             // no basis: a plain per-call estimate
-        drop(early, same_size, per_call);
+
+        // an amount that follows its basis closely can use the line sooner (fit_after), Ex. 7 + 1.25 per unit
+        const close = new Estimate { fit_after: 2 };
+        assert(close.observe(19.5, 0, basis = 10, per_basis = true));
+        assert_not(close.fitted());                // one call: no line yet
+        assert(close.observe(132, 0, basis = 100, per_basis = true));
+        assert(close.fitted());                    // two calls of different sizes
+        assert_eq(Num::round(close.predict(400, 0.5).get('value'), 6), 507);
+        drop(early, same_size, per_call, close);
     }
 
 

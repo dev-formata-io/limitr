@@ -29,11 +29,20 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   them. A key given here goes only to its provider's hosts (the catalog's, or `hosts`), and wins over the one an SDK's
   request carries there; anywhere else, the request's own key is used, for that host only. `router.catalog()` gives
   the catalog as plain data (providers, models, and prices), the policy's entries over the bundled ones.
+- **Default router hooks:** `router: { requests: 'calls', budget: 'spend' }` limits requests and spend with no hooks
+  written. `requests` counts one per call (a 429 with `retry-after` past a limit that resets, a 403 past one that
+  doesn't); `budget` caps each call's output at what's left, holds room for it, settles at what it cost, and gives
+  the room back when it fails (any entitlement whose credit converts from USD). `hold: 0.95` holds the predicted
+  cost instead of the most a call can cost. Each names an entitlement, an object of them by model, or a lambda of the
+  call. The steps are functions on the router (`limit_requests`, `hold_budget`, ...): a policy replaces one by
+  defining it in its router section, or a whole hook by defining `before`, `after` or `error`, as before.
 - **Input estimates learn from the provider:** where a model's input count is an estimate (Ex. Claude's), the router
-  corrects it by what the provider reported for earlier calls to the model: a fixed part (its framing) plus a share
-  of the estimate, fit from five running sums per model and kept across policy updates. So `call.input`,
-  `call.cap(...)` and `call.worst_case()` have the framing right after a model's first call and are within a few
-  percent after calls of a couple of sizes, and a budget that caps and holds stays within it. `count: 'api'` on a provider still counts
+  corrects it by what the provider reported for earlier calls to the model, with an `Estimate` per model (the same
+  one entitlements use): a fixed part (its framing) plus a share of the estimate, kept across policy updates. So
+  `call.input`, `call.cap(...)` and `call.worst_case()` are right after a model's first call for prompts of that size,
+  and within a few percent for any size after calls of two sizes, and a budget that caps and holds stays within it.
+- **`Estimate.fit_after`:** the calls an estimate needs before it uses its learned line, over `FIT_SAMPLES` (5), for
+  an amount that follows its basis closely (the router's input counts use 2). `count: 'api'` on a provider still counts
   exactly from the first call.
 - **Currencies are credits:** a limit or topup can use a currency from the exchange table (`usd` is always there, or
   a pair the policy adds, Ex. `euro`) as its credit without declaring it: `spend: { limit: { credit: 'usd', value: 5

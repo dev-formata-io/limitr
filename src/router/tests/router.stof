@@ -370,14 +370,15 @@ async fn estimates_learn_what_the_provider_reports() {
     assert(first < 25, `the plain estimate is under what the provider reports: ${first}`);
     assert_eq(policy.inputs[1], 25, 'corrected by the first call\'s gap');
     assert_eq(policy.inputs[2], 25, 'and it holds');
-    assert_eq(policy.router.gaps.len(), 1, 'one entry per model');
+    assert_eq(policy.router.input_estimates.fields().len(), 1, 'one estimate per model');
 
     // a policy update keeps what was learned
-    const gaps = policy.router.gaps;
+    const learned = policy.router.input_estimates;
     const updated = new {};
     parse("fn before(call: obj) -> unknown { null }", updated);
     assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
-    assert_eq(policy.router.gaps, gaps);
+    assert_eq(policy.router.input_estimates, learned);
+    assert_eq(policy.router.input_estimates.get(<Estimate>.key('anthropic/claude-sonnet-5-5'))?.samples, 3);
 }
 
 #[test]

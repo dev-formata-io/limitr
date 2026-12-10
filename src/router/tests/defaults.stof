@@ -1,0 +1,418 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * The router's default hooks: `requests` and `budget`, alone and together, scoped by model or by a function, with a
+ * step or a whole hook overridden, and every way a call is refused. Each test works on its own copy of a policy below
+ * (with <TestRouting> from the router tests), and its own customer.
+ */
+
+seen: []
+
+#[router-call]
+fn record(event: map) { self.seen.push_back(event); }
+
+reply: {'text': 'ok', 'usage': {'input': 10, 'output': 5}}
+
+
+/// Two requests a minute.
+Limitr Rated: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } } } }
+    router: { requests: 'calls' }
+}
+
+/// Two requests, ever: a quota, not a rate.
+Limitr Quota: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 2 } } } } }
+    router: { requests: 'calls' }
+}
+
+/// A cent of model spend, in USD.
+Limitr Budgeted: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 0.01 } } } } }
+    router: { budget: 'spend' }
+}
+
+/// Ten requests a minute and a tenth of a cent: the budget runs out first.
+Limitr Both: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } }
+                spend: { limit: { credit: 'usd', value: 0.0001 } }
+            }
+        }
+    }
+    router: { requests: 'calls', budget: 'spend' }
+}
+
+/// Opus calls on their own budget, everything else on the general one.
+Limitr ByModel: {
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                opus_spend: { limit: { credit: 'usd', value: 0.001 } }
+                spend: { limit: { credit: 'usd', value: 0.01 } }
+            }
+        }
+    }
+    router: { budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' } }
+}
+
+/// The budget picked by a function of the call: its feature.
+Limitr ByFeature: {
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                pro_spend: { limit: { credit: 'usd', value: 1 } }
+                spend: { limit: { credit: 'usd', value: 0.00001 } }
+            }
+        }
+    }
+    router: {
+        budget: (call: obj): str => call.feature == 'pro' ? 'pro_spend' : 'spend'
+    }
+}
+
+/// A budget in a credit of its own, priced through the exchange: a coin is a tenth of a cent.
+Limitr Coins: {
+    exchange: { coin: { value: 0.001, currency: 'usd' } }
+    credits: { coin: { label: 'Coin' } }
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'coin', value: 10 } } } } }
+    router: { budget: 'spend' }
+}
+
+/// A budget in a credit that doesn't convert from USD.
+Limitr Widgets: {
+    credits: { widget: { label: 'Widget' } }
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'widget', value: 10 } } } } }
+    router: { budget: 'spend' }
+}
+
+/// A budget entitlement with no limit: a gate only, so nothing is capped, held, or metered.
+Limitr Unlimited: {
+    plans: { free: { default: true, entitlements: { spend: {} } } }
+    router: { budget: 'spend' }
+}
+
+/// A plan without the budget's entitlement.
+Limitr Lacking: {
+    plans: {
+        free: { default: true, entitlements: { other: {} } }
+        paid: { entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } }
+    }
+    router: { budget: 'spend' }
+}
+
+/// A budget that holds its predicted cost (the median) instead of the most a call can cost.
+Limitr Predicted: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 0.01 } } } } }
+    router: { budget: 'spend', hold: 0.5 }
+}
+
+/// The budget step overridden: requests still count, and are given back when the override refuses.
+Limitr OwnBudgetStep: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } }
+                spend: { limit: { credit: 'usd', value: 1 } }
+            }
+        }
+    }
+    router: {
+        requests: 'calls'
+        budget: 'spend'
+        fn hold_budget(call: obj) -> unknown { call.feature == 'blocked' ? 'blocked by the policy' : null }
+    }
+}
+
+/// The whole before hook overridden: the declared steps don't run.
+Limitr OwnBefore: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1min } } } } }
+    router: {
+        requests: 'calls'
+        fn before(call: obj) -> unknown { null }
+    }
+}
+
+/// Requests and a budget for every customer through the 'default' customer: no setup at all.
+Limitr DefaultCustomer: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                calls: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1min } }
+                spend: { limit: { credit: 'usd', value: 1 } }
+            }
+        }
+    }
+    router: { requests: 'calls', budget: 'spend' }
+}
+
+
+/// A call that's refused: the error map.
+async fn refused(policy: obj, request: map) -> map {
+    try { await policy.router.chat(request); }
+    catch (error: map) { return error; }
+    null
+}
+
+/// This customer's router-call outcomes so far.
+fn outcomes(customer: str) -> list {
+    <TestRouting>.events(self, customer).map((event: map): str => event.get('outcome'))
+}
+
+
+#[test]
+/// Requests count one per call; past a limit that resets, the call is a rate limit with when to try again.
+async fn requests_refuse_past_the_rate_with_retry_after() {
+    using policy = <TestRouting>.policy(self.Rated, ['rated_1'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('rated_1'));
+    await policy.router.chat(<TestRouting>.request('rated_1'));
+    assert_eq(policy.value('rated_1', 'calls'), 2);
+    const error = await self.refused(policy, <TestRouting>.request('rated_1'));
+    assert_eq(error?.get('message'), 'too many requests');
+    const reason = error?.get('reason');
+    assert_eq(reason?.get('kind'), 'rate_limit');
+    assert(reason?.get('retry_after') > 0 && reason?.get('retry_after') <= 60, `retry_after: ${reason?.get('retry_after')}`);
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'the refused call was never sent');
+    assert_eq(policy.value('rated_1', 'calls'), 2, 'and never counted');
+
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, {'customer': 'rated_1'});
+    assert_eq(answer.get('status'), 429, 'an SDK gets a 429, which it retries');
+    assert_eq(self.outcomes('rated_1'), ['ok', 'ok', 'refused', 'refused']);
+}
+
+#[test]
+/// Past a limit that never resets, the call is refused as a permission error: retrying wouldn't help.
+async fn requests_past_a_quota_are_a_permission_error() {
+    using policy = <TestRouting>.policy(self.Quota, ['quota_1'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('quota_1'));
+    await policy.router.chat(<TestRouting>.request('quota_1'));
+    const error = await self.refused(policy, <TestRouting>.request('quota_1'));
+    assert_eq(error?.get('message'), 'out of requests');
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, {'customer': 'quota_1'});
+    assert_eq(answer.get('status'), 403);
+}
+
+#[test]
+/// A budget caps each call's output at what's left, holds the most it can cost, and settles at what it did cost; past
+/// it, a call is refused before it's sent.
+async fn a_budget_caps_holds_and_settles() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['budgeted_1'], [
+        {'text': 'first', 'usage': {'input': 1000, 'output': 500}},
+        {'text': 'second', 'usage': {'input': 1000, 'output': 100}},
+    ]);
+    await policy.router.chat(<TestRouting>.request('budgeted_1'));
+    assert_eq(Num::round(policy.value('budgeted_1', 'spend'), 9), 0.007, '1,000 in at $2, 500 out at $10 per million');
+    assert_eq(policy.held('budgeted_1', 'spend'), 0, 'the hold settled');
+
+    await policy.router.chat(<TestRouting>.request('budgeted_1'));
+    const counted: float = <TestRouting>.events(self, 'budgeted_1')[1].get('input');
+    const affordable = Num::floor((0.003 - counted * 2 / 1_000_000) / 10 * 1_000_000);
+    const capped = <TestRouting>.sent(policy)[1].get('max_tokens');
+    assert(Num::abs(capped - affordable) <= 1, `capped at ${capped}, expected about ${affordable}`);
+    assert_eq(Num::round(policy.value('budgeted_1', 'spend'), 9), 0.01);
+
+    const error = await self.refused(policy, <TestRouting>.request('budgeted_1'));
+    assert_eq(error?.get('message'), 'out of budget');
+    assert_eq(<TestRouting>.sent(policy).len(), 2);
+    assert_eq(self.outcomes('budgeted_1'), ['ok', 'ok', 'refused']);
+}
+
+#[test]
+/// A call that fails gives its hold back: nothing is spent and nothing stays held.
+async fn a_failed_call_gives_the_budget_back() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['budgeted_2'], [{'error': {'kind': 'server', 'message': 'down'}}]);
+    const error = await self.refused(policy, <TestRouting>.request('budgeted_2'));
+    assert_eq(error?.get('kind'), 'server');
+    assert_eq(policy.value('budgeted_2', 'spend'), 0);
+    assert_eq(policy.held('budgeted_2', 'spend'), 0);
+    assert_eq(Num::round(policy.allowance('budgeted_2', 'spend'), 9), 0.01);
+    assert_eq(self.outcomes('budgeted_2'), ['error']);
+}
+
+#[test]
+/// A stream holds its room while it's open; closing it early gives the room back.
+async fn a_stream_holds_until_it_ends_or_closes() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['budgeted_3'], [self.reply, self.reply]);
+    const open = await policy.router.stream(<TestRouting>.request('budgeted_3'));
+    assert(policy.held('budgeted_3', 'spend') > 0.009, 'the most the call can cost is held while it streams');
+    const error = await self.refused(policy, <TestRouting>.request('budgeted_3'));
+    assert_eq(error?.get('message'), 'out of budget', 'so a second call has no room');
+    assert(await policy.router.close(open));
+    assert_eq(policy.held('budgeted_3', 'spend'), 0);
+    assert_eq(Num::round(policy.allowance('budgeted_3', 'spend'), 9), 0.01, 'closing it gave the room back');
+}
+
+#[test]
+/// Requests and a budget together: when the budget refuses, the request it counted is given back.
+async fn a_budget_refusal_gives_back_the_request() {
+    using policy = <TestRouting>.policy(self.Both, ['both_1'], [{'text': 'ok', 'usage': {'input': 10, 'output': 20}}]);
+    await policy.router.chat(<TestRouting>.request('both_1'));
+    assert_eq(policy.value('both_1', 'calls'), 1);
+    let error = await self.refused(policy, <TestRouting>.request('both_1', 'Hello again, a little longer this time'));
+    while (error == null) error = await self.refused(policy, <TestRouting>.request('both_1'));
+    assert_eq(error.get('message'), 'out of budget');
+    assert_eq(policy.value('both_1', 'calls'), <TestRouting>.sent(policy).len(), 'only the calls that were sent are counted');
+}
+
+#[test]
+/// A budget by model: Opus calls go on their own budget, everything else on the general one.
+async fn a_budget_can_be_picked_by_model() {
+    using policy = <TestRouting>.policy(self.ByModel, ['model_1'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('model_1'));
+    const opus = {'model': 'anthropic/claude-opus-5-5', 'messages': [{'role': 'user', 'content': 'Hello'}], 'meta': {'customer': 'model_1'}};
+    await policy.router.chat(opus);
+    assert_eq(Num::round(policy.value('model_1', 'spend'), 9), Num::round((10 * 2 + 5 * 10) / 1_000_000.0, 9), 'the Sonnet call');
+    assert_eq(Num::round(policy.value('model_1', 'opus_spend'), 9), Num::round((10 * 4 + 5 * 20) / 1_000_000.0, 9), 'the Opus call');
+}
+
+#[test]
+/// A budget picked by a function of the call: the 'pro' feature has its own.
+async fn a_budget_can_be_picked_by_a_function() {
+    using policy = <TestRouting>.policy(self.ByFeature, ['feature_1'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('feature_1'), {'feature': 'pro'});
+    assert(policy.value('feature_1', 'pro_spend') > 0);
+    const error = await self.refused(policy, <TestRouting>.request('feature_1'));
+    assert_eq(error?.get('message'), 'out of budget', 'the general budget is too small for any call');
+}
+
+#[test]
+/// A budget in its own credit: the call's USD cost is converted through the exchange (a coin is $0.001).
+async fn a_budget_in_another_credit_converts_from_usd() {
+    using policy = <TestRouting>.policy(self.Coins, ['coins_1'], [{'text': 'ok', 'usage': {'input': 1000, 'output': 100}}]);
+    await policy.router.chat(<TestRouting>.request('coins_1'));
+    assert_eq(Num::round(policy.value('coins_1', 'spend'), 6), 3, '$0.003 is 3 coins');
+}
+
+#[test]
+/// A budget whose credit doesn't convert from USD refuses with why, before anything is sent.
+async fn a_budget_that_doesnt_convert_says_why() {
+    using policy = <TestRouting>.policy(self.Widgets, ['widgets_1'], [self.reply]);
+    const error = await self.refused(policy, <TestRouting>.request('widgets_1'));
+    assert(error?.get('message').contains("credit 'widget' doesn't convert from USD"), error?.get('message'));
+    assert_eq(<TestRouting>.sent(policy).len(), 0);
+}
+
+#[test]
+/// A budget entitlement with no limit is a gate: the call goes, uncapped, with nothing held.
+async fn a_budget_with_no_limit_is_a_gate() {
+    using policy = <TestRouting>.policy(self.Unlimited, ['unlimited_1'], [self.reply]);
+    const answer = await policy.router.chat(<TestRouting>.request('unlimited_1'));
+    assert_eq(answer.get('text'), 'ok');
+    assert_null(<TestRouting>.sent(policy)[0].get('max_tokens'), 'not capped');
+    assert_eq(policy.held('unlimited_1', 'spend'), 0);
+}
+
+#[test]
+/// A customer whose plan lacks the budget's entitlement is refused, saying so; one whose plan has it isn't.
+async fn a_customer_without_the_budget_is_refused() {
+    using policy = <TestRouting>.policy(self.Lacking, ['lacking_1'], [self.reply]);
+    const error = await self.refused(policy, <TestRouting>.request('lacking_1'));
+    assert_eq(error?.get('message'), "the customer has no 'spend'");
+    policy.set_customer_plan('lacking_1', 'paid');
+    await policy.router.chat(<TestRouting>.request('lacking_1'));
+    assert(policy.value('lacking_1', 'spend') > 0);
+}
+
+#[test]
+/// With `hold`, once the budget has learned what calls cost, a call holds its predicted cost instead of the most it
+/// can cost: a second call can run beside an open stream. Without it, the open stream holds the whole budget.
+async fn a_budget_can_hold_its_prediction() {
+    using predicted = <TestRouting>.policy(self.Predicted, ['predicted_1'], [self.reply, self.reply, self.reply]);
+    await predicted.router.chat(<TestRouting>.request('predicted_1'));   // learns what a call costs
+    const open = await predicted.router.stream(<TestRouting>.request('predicted_1'));
+    assert(predicted.held('predicted_1', 'spend') < 0.001, `the stream holds its prediction: ${predicted.held('predicted_1', 'spend')}`);
+    await predicted.router.chat(<TestRouting>.request('predicted_1'));
+    assert(await predicted.router.close(open));
+    assert_eq(predicted.held('predicted_1', 'spend'), 0);
+
+    using worst = <TestRouting>.policy(self.Budgeted, ['predicted_2'], [self.reply, self.reply, self.reply]);
+    await worst.router.chat(<TestRouting>.request('predicted_2'));
+    const holding = await worst.router.stream(<TestRouting>.request('predicted_2'));
+    const error = await self.refused(worst, <TestRouting>.request('predicted_2'));
+    assert_eq(error?.get('message'), 'out of budget', 'the open stream holds what was left');
+    assert(await worst.router.close(holding));
+}
+
+#[test]
+/// Overriding one step: the policy's own `hold_budget` runs instead of the default, requests still count, and a
+/// refusal from it gives the request back.
+async fn a_step_can_be_overridden() {
+    using policy = <TestRouting>.policy(self.OwnBudgetStep, ['own_step_1'], [self.reply]);
+    const error = await self.refused(policy, <TestRouting>.request('own_step_1'));
+    assert_null(error, 'the override lets ordinary calls go');
+    assert_eq(policy.value('own_step_1', 'calls'), 1);
+    assert_eq(policy.value('own_step_1', 'spend'), 0, "the override took the default's place, so nothing was held or settled on spend");
+    let blocked = null;
+    try { await policy.router.chat(<TestRouting>.request('own_step_1'), {'feature': 'blocked'}); }
+    catch (refusal: map) { blocked = refusal; }
+    assert_eq(blocked?.get('message'), 'blocked by the policy');
+    assert_eq(policy.value('own_step_1', 'calls'), 1, 'the refused call gave its request back');
+}
+
+#[test]
+/// Overriding the whole `before`: none of the declared steps run.
+async fn the_whole_hook_can_be_overridden() {
+    using policy = <TestRouting>.policy(self.OwnBefore, ['own_before_1'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('own_before_1'));
+    await policy.router.chat(<TestRouting>.request('own_before_1'));
+    assert_eq(policy.value('own_before_1', 'calls'), 0, 'requests were never counted');
+}
+
+#[test]
+/// With no customer named, the defaults apply to the 'default' customer on the default plan.
+async fn the_defaults_apply_to_the_default_customer() {
+    using policy = <TestRouting>.policy(self.DefaultCustomer, [], [self.reply, self.reply]);
+    const request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    await policy.router.chat(request);
+    assert_eq(policy.value('default', 'calls'), 1);
+    assert(policy.value('default', 'spend') > 0);
+    const error = await self.refused(policy, request);
+    assert_eq(error?.get('message'), 'too many requests');
+}
+
+#[test]
+/// The policy is checked: a field naming an entitlement no plan has, or a hold that isn't a quantile, is refused.
+fn the_fields_are_checked() {
+    for (const source in [
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spent' }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { requests: { '*': 'calls' } }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spend', hold: 1.5 }",
+    ]) {
+        using holder = new {};
+        parse(`Limitr policy: { ${source} }`, holder, 'stof');
+        assert_not(<Router>.load(holder.policy), source);
+        assert(<LimitrValidation>.error_message.len() > 0);
+    }
+    using fine = new {};
+    parse("Limitr policy: { plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spend', hold: 0.9 } }", fine, 'stof');
+    assert(<Router>.load(fine.policy), <LimitrValidation>.error_message);
+}

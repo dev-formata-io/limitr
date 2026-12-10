@@ -250,6 +250,7 @@ With a basis, predictions follow a line: `value_mean + (value_cov / basis_var) *
 variance the line doesn't explain. Until there are `<Estimate>.FIT_SAMPLES` (5) calls whose bases differ by
 `<Estimate>.FIT_SPREAD` (standard deviation over mean, 0.1), the average call is scaled by `basis / basis_mean`
 instead. `fitted()` says which one is in use. A Cloud seed for a per-basis estimate sets the basis fields too.
+| `fit_after` | int | null | Calls before the line is used, over `FIT_SAMPLES` (Ex. 2 for an amount that follows its basis closely). |
 | `source` | str | `'local'` | `'cloud'` when seeded or pooled by Limitr Cloud. |
 | `updated` | ms | null | Last observation. |
 

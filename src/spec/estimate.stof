@@ -73,6 +73,11 @@ Estimate: {
     /// calls that are all about the same size, the line can't tell a fixed amount from a per-unit one.
     const float FIT_SPREAD: 0.1;
 
+    /// Calls needed before per-basis predictions use the learned line, over FIT_SAMPLES (null: FIT_SAMPLES). Lower
+    /// it for an amount that follows its basis closely (Ex. the router's input counts, 2), where waiting only costs
+    /// accuracy.
+    int fit_after: null;
+
     /// 'local' (learned in this engine) or 'cloud' (seeded or pooled by Limitr Cloud).
     str source: 'local';
 
@@ -175,7 +180,7 @@ Estimate: {
      */
     fn fitted() -> bool {
         self.per_basis &&
-            self.samples >= <Estimate>.FIT_SAMPLES &&
+            self.samples >= (self.fit_after ?? <Estimate>.FIT_SAMPLES) &&
             self.basis_mean > 0 &&
             Num::sqrt(max(0, self.basis_var)) >= <Estimate>.FIT_SPREAD * self.basis_mean
     }

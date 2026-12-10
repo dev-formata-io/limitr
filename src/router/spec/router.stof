@@ -18,15 +18,17 @@
 /**
  * The policy's `router` section: how model calls through Limitr Router are identified, priced, and controlled.
  *
- * Every call runs the section's own hooks, when it has them (functions in the section, given the call: a
- * RouterCall):
+ * Every call runs the hooks below, given the call (a RouterCall). The defaults run the steps whose fields are set:
  *
  *     router: {
+ *         requests: 'calls'                // an entitlement each call counts one of (a 429 past a rate)
+ *         budget: 'spend'                  // an entitlement the call's cost goes on: capped, held, settled
  *         vendor_plan: 'vendor'            // a vendor customer per provider ('vendor:anthropic'), on this plan
- *         fn before(call: obj) -> unknown { ... }   // reserve, allow, cap the call; return a reason to refuse
- *         fn after(call: obj) { ... }               // settle with call.usage and call.cost
- *         fn error(call: obj) { ... }               // release what before held
  *     }
+ *
+ * Like a #[type]'s, each step is a function a policy can replace by defining one of the same name in the section
+ * (`limit_requests`, `hold_budget`, ...), and each hook likewise (`fn before(call: obj) -> unknown`, `fn after`,
+ * `fn error`), for anything the fields don't cover.
  *
  * A provider configured for one key (Ex. the key an SDK's request carried) names the catalog's provider it is
  * (`catalog`), so it's priced, and its vendor counted, as that provider.
@@ -74,6 +76,23 @@ Router: {
     /// Catalog entries over the bundled catalog, in its shape (`providers.<name>.models.<id>`).
     obj catalog: null
 
+    /// Requests: the entitlement each call counts one of before it's sent (Ex. 'calls', 60 a minute). Past its limit
+    /// the call is refused: as a rate limit (a 429 with `retry_after`, which SDKs retry) when the limit resets, else
+    /// as a permission error (a 403). An entitlement's name, an object of names by model ('provider/model' or 'model',
+    /// a trailing '*' matches a prefix, '*' anything else), or a function of the call that returns one, as a lambda
+    /// (Ex. `(call: obj): str => call.feature == 'batch' ? 'batch_calls' : 'calls'`; null: none).
+    unknown requests: null
+    /// Budget: the entitlement a call's cost goes on (any whose credit converts from USD, Ex. 'usd'). Before the call,
+    /// its output is capped at what's left and room is held for it (refused, a 403, when none fits); after, the hold
+    /// settles at what it cost; a call that fails gives the room back. Named like `requests`.
+    unknown budget: null
+    /// What a budget holds before the call: null (the default) holds the most it can cost, so even many calls at once
+    /// never go over; a quantile (Ex. 0.95) holds the budget's predicted cost for the call at that quantile, once the
+    /// entitlement has learned one (the most it can cost until then): less is held, the cap still keeps each call
+    /// within what's left, but calls running at once can go past it. Predictions follow the call's input tokens when
+    /// the entitlement sets `estimate_basis: 'input'`, and each model apart with `estimate_segment: 'model'`.
+    float hold: null
+
     #[no-export]
     /// The AI package's Ai this policy's calls run on (made when the router loads).
     obj ai: null
@@ -87,11 +106,11 @@ Router: {
     int open: 0
 
     #[no-export]
-    /// How estimated input counts compare with what providers report, by 'provider/model': running sums (`n`, `x`,
-    /// `y`, `xx`, `xy`, older calls weighing less) that fit what's reported as a fixed part plus a share of the
-    /// estimate, so both a provider's framing and an estimate that runs high or low with size are corrected. Only
-    /// models whose counts are estimates get one; it's five numbers per model called, and an update keeps it.
-    map gaps: null
+    /// What providers report for input counts that are estimates, by model (an Estimate each, keyed by
+    /// <Estimate>.key('provider/model'), per basis: the estimate is the basis, what's reported the value). The line
+    /// it learns is a fixed part (the provider's framing) plus a share of the estimate (text that tokenizes denser or
+    /// lighter than estimated). A few numbers per model called; an update keeps them.
+    obj input_estimates: null
 
     #[no-export]
     /// Routers an update replaced while their calls were open: each finishes its calls under its own hooks, and is
@@ -155,7 +174,34 @@ Router: {
                 }
             }
         }
+        for (const field in ['requests', 'budget']) {
+            const missing = <Router>.unnamed(policy, router.get(field));
+            if (missing != null) {
+                return <LimitrValidation>.error(`The router's ${field} names '${missing}', which isn't an entitlement in any of the policy's plans`);
+            }
+        }
+        if (router.hold != null && (router.hold <= 0 || router.hold >= 1)) {
+            return <LimitrValidation>.error("The router's hold must be a quantile between 0 and 1 (Ex. 0.95), or null to hold the most a call can cost");
+        }
         true
+    }
+
+
+    #[static]
+    /// The first entitlement name in a `requests` or `budget` field that no plan in the policy has (null when they all
+    /// are, or when a function picks them, which is checked when it runs).
+    fn unnamed(policy: obj!, spec: unknown) -> str {
+        if (spec == null || typeof spec == 'fn') return null;
+        const names = typeof spec == 'str' ? [spec] : (typeof spec == 'map' ? spec.values() : spec.fields().map((pair: unknown): unknown => pair[1]));
+        for (const name in names) {
+            if (typeof name != 'str') return str(name);
+            let found = false;
+            for (const pair in policy.plans.fields()) {
+                if (pair[1].entitlements?.get(name) != null) found = true;
+            }
+            if (!found) return name;
+        }
+        null
     }
 
 
@@ -191,7 +237,11 @@ Router: {
         if (ai != null) ai.move(updated);
         updated.ai = ai;
         updated.hosts = policy.router?.hosts;
-        updated.gaps = policy.router?.gaps;
+        const learned = policy.router?.input_estimates;
+        if (learned != null) {
+            learned.move(updated);
+            updated.input_estimates = learned;
+        }
         const old = policy.router;
         policy.router = updated;
         updated.move(policy);
@@ -491,17 +541,14 @@ Router: {
         if (!call.exact) {
             // an estimate: correct it by how far this model's estimates have run from what its provider reported
             ctx.data.insert('estimate', call.input);
-            call.input = self.corrected(`${call.provider}/${call.model}`, call.input);
+            call.input = self.corrected(call, call.input);
         }
 
         const asked = ctx.request.model;
-        const hook = self.before;
-        if (hook != null) {
-            const refusal = await hook(call);
-            if (refusal != null) {
-                call.outcome = 'refused';
-                return refusal;
-            }
+        const refusal = await self.before(call);
+        if (refusal != null) {
+            call.outcome = 'refused';
+            return refusal;
         }
         if (ctx.request.model != asked) {
             // the hook sent the call to another model (Ex. a cheaper one): it's priced and reported as that model
@@ -534,41 +581,33 @@ Router: {
     }
 
 
-    /// After a call whose input was estimated: add what the provider reported against the estimate to the model's
-    /// sums (older calls weigh 0.8 each time, so the fit follows a provider that changes).
+    /// After a call whose input was estimated: the model's Estimate learns what the provider reported against it.
     fn learn_gap(call: obj!, estimate: int) {
-        if (estimate == null || call.usage == null) return;
+        if (estimate == null || estimate <= 0 || call.usage == null) return;
         const usage = call.usage;
         const reported: float = (usage.get('input') ?? 0) + (usage.get('cache_read') ?? 0) + (usage.get('cache_write') ?? 0);
         if (reported <= 0) return;
-        if (self.gaps == null) self.gaps = map();
-        const key = `${call.provider}/${call.model}`;
-        const sums = self.gaps.get(key) ?? {'n': 0.0, 'x': 0.0, 'y': 0.0, 'xx': 0.0, 'xy': 0.0};
-        const x: float = estimate;
-        const next = map();
-        for (const (name, value) in sums) next.insert(name, value * 0.8);
-        next.insert('n', next.get('n') + 1);
-        next.insert('x', next.get('x') + x);
-        next.insert('y', next.get('y') + reported);
-        next.insert('xx', next.get('xx') + x * x);
-        next.insert('xy', next.get('xy') + x * reported);
-        self.gaps.insert(key, next);
+        if (self.input_estimates == null) {
+            self.input_estimates = new {} on self;
+        }
+        const key = <Estimate>.key(`${call.provider}/${call.model}`);
+        let learned: Estimate = self.input_estimates.get(key);
+        if (learned == null) {
+            learned = new Estimate { per_basis: true, fit_after: 2 } on self.input_estimates;
+            self.input_estimates.insert(key, learned);
+        }
+        learned.observe(reported, 0, estimate as float, true);
     }
 
 
-    /// An estimate corrected by what the model's earlier calls reported: a fixed part plus a share of the estimate
-    /// (the share kept between 0.5 and 2), or just the average difference until estimates of different sizes are in.
-    fn corrected(key: str!, estimate: int!) -> int {
-        const sums = self.gaps?.get(key);
-        if (sums == null) return estimate;
-        const n: float = sums.get('n');
-        const mx = sums.get('x') / n;
-        const my = sums.get('y') / n;
-        const spread = sums.get('xx') / n - mx * mx;
-        let share = 1.0;
-        if (spread > 1) share = min(2, max(0.5, (sums.get('xy') / n - mx * my) / spread));
-        const fixed = my - share * mx;
-        max(0, Num::round(fixed + share * estimate) as int)
+    /// An estimate corrected by what the model's earlier calls reported (its Estimate's typical value at this basis),
+    /// or as it is when nothing has been learned for the model yet.
+    fn corrected(call: obj!, estimate: int!) -> int {
+        if (estimate <= 0) return estimate;
+        const learned: Estimate = self.input_estimates?.get(<Estimate>.key(`${call.provider}/${call.model}`));
+        const predicted = learned?.predict(estimate as float, 0.5);
+        if (predicted == null) return estimate;
+        Num::round(predicted.get('value')) as int
     }
 
 
@@ -587,8 +626,7 @@ Router: {
         call.settle_cost();
         call.outcome = 'ok';
         self.learn_gap(call, ctx.data.get('estimate'));
-        const hook = self.after;
-        if (hook != null) await hook(call);
+        await self.after(call);
         const event = call.event(self.content);
         if (self.content) event.insert('text', ctx.response.text);
         await <Event>.send(<Router>.EVENT, event);
@@ -604,9 +642,140 @@ Router: {
         if (call.outcome != 'refused') {
             call.outcome = ctx.error?.get('kind') == 'cancelled' ? 'cancelled' : 'error';
         }
-        const hook = self.error;
-        if (hook != null) await hook(call);
+        await self.error(call);
         await <Event>.send(<Router>.EVENT, call.event(self.content));
+    }
+
+
+    /*****************************************************************************
+     * The default hooks: each step runs when its field is set. A policy overrides a step by defining a function of
+     * the same name in its router section (the other steps still run), or a whole hook by defining `before`, `after`
+     * or `error` there.
+     *****************************************************************************/
+
+    /// Before the call: requests, then the budget (cheap refusals first). A refusal gives back what earlier steps took.
+    async fn before(call: obj) -> unknown {
+        const limited = self.limit_requests(call);
+        if (limited != null) return limited;
+        const refused = self.hold_budget(call);
+        if (refused != null) {
+            self.give_back_requests(call);
+            return refused;
+        }
+        null
+    }
+
+    /// After the call: the budget's hold settles at what the call cost.
+    async fn after(call: obj) {
+        self.settle_budget(call);
+    }
+
+    /// After a call that failed, was refused, or was stopped: the budget's hold is given back.
+    async fn error(call: obj) {
+        self.release_budget(call);
+    }
+
+    /// Count the call on the `requests` entitlement: null, or why it's refused.
+    fn limit_requests(call: obj) -> unknown {
+        const entitlement = self.entitlement_for(self.requests, call);
+        if (entitlement == null) return null;
+        const policy = call.policy;
+        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
+        if (policy.allow(call.customer, entitlement, 1)) {
+            call.data.insert('requests', entitlement);
+            return null;
+        }
+        const resets = policy.resets(call.customer, entitlement);
+        if (resets == null) return 'out of requests';
+        const wait = resets - Time::now();
+        {'message': 'too many requests', 'retry_after': max(1, Num::ceil(wait as s) as int), 'kind': 'rate_limit'}
+    }
+
+    /// Give back the request a refused call counted (it was never sent).
+    fn give_back_requests(call: obj) {
+        const entitlement = call.data.remove('requests');
+        if (entitlement != null) call.policy.allow(call.customer, entitlement, -1);
+    }
+
+    /// Cap the call at what's left of the `budget` entitlement and hold room for it: null, or why it's refused.
+    fn hold_budget(call: obj) -> unknown {
+        const entitlement = self.entitlement_for(self.budget, call);
+        if (entitlement == null) return null;
+        const policy = call.policy;
+        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
+        call.data.insert('budget', entitlement);
+        const left = policy.allowance(call.customer, entitlement);
+        if (left == null) return null; // no limit: the entitlement is a gate, with nothing to cap, hold, or meter
+        const credit = policy.limit_obj(call.customer, entitlement)?.credit;
+        const usd_left = policy.credit_exchange(credit, 'usd', left);
+        if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
+        call.cap(call.tokens_for(usd_left));
+
+        const context = self.estimate_context(call);
+        let amount = policy.credit_exchange('usd', credit, call.worst_case());
+        if (self.hold != null) {
+            const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
+            if (predicted != null && predicted > 0) amount = min(amount, predicted);
+        }
+        const hold = policy.reserve(call.customer, entitlement, amount, context);
+        if (hold == null) return 'out of budget';
+        call.data.insert('budget_hold', hold);
+        null
+    }
+
+    /// Settle the budget's hold at what the call cost.
+    fn settle_budget(call: obj) {
+        const entitlement = call.data.remove('budget');
+        if (entitlement == null) return;
+        const policy = call.policy;
+        const credit = policy.limit_obj(call.customer, entitlement)?.credit;
+        const cost = credit != null ? policy.credit_exchange('usd', credit, call.cost ?? 0) ?? 0 : call.cost ?? 0;
+        policy.settle(call.customer, entitlement, call.data.remove('budget_hold'), cost, self.estimate_context(call));
+    }
+
+    /// Give back the budget's hold (the call didn't run to the end).
+    fn release_budget(call: obj) {
+        const entitlement = call.data.remove('budget');
+        const hold = call.data.remove('budget_hold');
+        if (entitlement != null && hold != null) call.policy.release(call.customer, entitlement, hold);
+    }
+
+    /// The entitlement a field names for this call: its value as a name, by model from an object of names, or what
+    /// a function of the call returns. Null when the field isn't set or nothing matches.
+    fn entitlement_for(spec: unknown, call: obj) -> str {
+        if (spec == null) return null;
+        if (typeof spec == 'str') return spec;
+        if (typeof spec == 'fn') return spec(call);
+        const full = `${call.provider}/${call.model}`;
+        let found = null;
+        let best = -1;
+        const pairs = typeof spec == 'map' ? spec.to_list() : spec.fields();
+        for (const pair in pairs) {
+            const pattern = pair[0] as str;
+            let score = -1;
+            if (pattern == full || pattern == call.model) score = 1_000_000;
+            else if (pattern == '*') score = 0;
+            else if (pattern.ends_with('*')) {
+                const start = pattern.substring(0, pattern.len() - 1);
+                if (full.starts_with(start) || call.model.starts_with(start)) score = start.len();
+            }
+            if (score > best) {
+                best = score;
+                found = pair[1];
+            }
+        }
+        found
+    }
+
+    /// What the budget's estimates learn from and predict by: the call's input tokens, model, provider, and feature
+    /// (counts and names only: never the request or answer). One per call.
+    fn estimate_context(call: obj) -> obj {
+        let context = call.data.get('estimate_context');
+        if (context == null) {
+            context = new { input: call.input, model: call.model, provider: call.provider, feature: call.feature } on call;
+            call.data.insert('estimate_context', context);
+        }
+        context
     }
 
 
