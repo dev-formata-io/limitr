@@ -26,7 +26,6 @@
 //   operator  secret EoxwPMRVz0zi04cklY7Y24JJsSqe8hmmjGJvIi1t8J4=  public 3XhNUu77i26n40tw242gwPGkB0e6iyGiwgcqN/7+E9U=
 //
 
-#[type_ignore]
 Limitr Operator: {
     network: {
         key: '3XhNUu77i26n40tw242gwPGkB0e6iyGiwgcqN/7+E9U='
@@ -35,7 +34,6 @@ Limitr Operator: {
     }
 }
 
-#[type_ignore]
 Limitr Weather: {
     /// The work of a route the provider allowed (see <TestNetwork>.work).
     fn work(route: str, customer: str, req: map) -> str { <TestNetwork>.work(self, route, customer, req) }
@@ -65,7 +63,6 @@ Limitr Weather: {
     }
 }
 
-#[type_ignore]
 Limitr Maps: {
     /// The work of a route the provider allowed (see <TestNetwork>.work).
     fn work(route: str, customer: str, req: map) -> str { <TestNetwork>.work(self, route, customer, req) }
@@ -95,7 +92,6 @@ Limitr Maps: {
     }
 }
 
-#[type_ignore]
 Limitr Agent: {
     network: {
         key: 'quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig='
@@ -234,6 +230,8 @@ fn urls_must_be_https_except_on_this_machine() {
     assert_not(<Network>.secure('http://api.acme.example'));
     assert_not(<Network>.secure('http://localhost.evil.example'));
     assert_not(<Network>.secure('ftp://api.acme.example'));
+    assert_not(<Network>.secure('http://localhost:x@evil.example/'), 'user info: the host is evil.example');
+    assert_eq(<Network>.host('http://localhost:x@evil.example/'), 'evil.example');
 
     using world = <TestOperated>.world(self, 'strict', 1);
     const weather = world.weather[0];
@@ -1026,3 +1024,26 @@ fn an_operator_can_require_both_sides_identified() {
     assert_not(<NetworkOperatorService>.schemafy(service));
     assert(<LimitrValidation>.error_message.contains('serves identity too'));
 }
+
+#[test]
+/// A strict claim the operator refuses still settles the adjust it carried (what earlier requests spent short of what
+/// they held): the operator applied it before refusing, so it's never counted twice.
+fn a_refused_claim_settles_its_adjust() {
+    using world = <TestOperated>.world(self, 'strict', 1);
+    const weather = world.weather[0];
+    parse("bulk: { description: 'Many forecasts', path: '/bulk', parameters: [{ name: 'count' }], hold: 0.1 }", weather.network.provider.routes);
+    assert(weather.valid(), <LimitrValidation>.error_message);
+    const agent = world.agent;
+    agent.network.connect('https://api.acme.example', 'agent', 0.12, Time::now() + 1hr);
+    const conn = agent.network.connection('acme_weather');
+    const state = weather.customer(conn.customer).metadata.network;
+    assert_eq(conn.call('bulk', map(('count', 5))), '5 forecasts');
+    assert_eq(Num::round(state.adjust, 9), -0.05, 'held 0.1, spent 0.05');
+    for (const _ in 2) {
+        const refused = conn.call('bulk', map(('count', 1)));   // holds 0.1, and 0.07 is left
+        assert(refused.contains('"refused"') && refused.contains('"spent":0.05') && refused.contains('"remaining":0.07'), refused);
+        assert_eq(state.adjust, 0, 'settled with the refusal');
+        assert_eq(Num::round(<TestOperated>.record(world, conn).spent, 9), 0.05, 'counted once');
+    }
+}
+

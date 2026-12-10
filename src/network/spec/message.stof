@@ -23,7 +23,8 @@
 //
 // Between peers: manifest, voucher, grant, refused, receipt, revoke, cancel. With a state operator (operator.stof):
 // operator (its manifest), budget/budgeted (consumer), and register/registered, find/found, claim/claimed,
-// lease/leased, settle/settled, end/ended (provider). Unknown fields are ignored, so later minor versions can add
+// lease/leased, settle/settled, end/ended (provider), rotate (an operator's new key), identify/identified (identity),
+// and list/listed, unlist/unlisted, search/results (discovery). Unknown fields are ignored, so later minor versions can add
 // fields without breaking earlier peers.
 //
 

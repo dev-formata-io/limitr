@@ -121,18 +121,19 @@ Meter: {
 
 
     /**
-     * Rate of change between the two most recent intervals.
-     * Returns 0 if fewer than 3 entries.
+     * How the rate changed between the two most recent intervals: the latest interval's rate less the one before it
+     * (each interval's rate is its later entry's delta over its length, as in `rate`). 0 with fewer than 3 entries.
      */
     fn acceleration() -> float {
-        if (self.history.len() < 3) return 0;
-        const a = self.history[0];
-        const b = self.history[1];
-        const c = self.history[2];
+        const len = self.history.len();
+        if (len < 3) return 0;
+        const a = self.history[len - 3];
+        const b = self.history[len - 2];
+        const c = self.history[len - 1];
         const dt1 = (b.ts - a.ts).remove_units();
         const dt2 = (c.ts - b.ts).remove_units();
         if (dt1 <= 0 || dt2 <= 0) return 0;
-        (b.delta / dt2) - (a.delta / dt1)
+        (c.delta / dt2) - (b.delta / dt1)
     }
 
 

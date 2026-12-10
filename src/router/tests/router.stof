@@ -26,14 +26,29 @@ seen: []
 fn record(event: map) { self.seen.push_back(event); }
 
 
-#[type_ignore]
 /// No router hooks: every call is allowed, priced, and reported.
 Limitr Open: {
     plans: { free: { default: true, entitlements: {} } }
     router: {}
 }
 
-#[type_ignore]
+/// Records each call's input count as `before` sees it.
+Limitr Counted: {
+    plans: { free: { default: true, entitlements: {} } }
+    inputs: []
+    router: {
+        fn before(call: obj) -> unknown {
+            call.policy.inputs.push_back(call.input);
+            null
+        }
+    }
+}
+
+/// No plans and no hooks: every call is allowed, priced, and reported, with no customers to meter.
+Limitr Plainest: {
+    router: {}
+}
+
 /// Control separate from billing: requests decide before the call, the provider's tokens bill after it.
 Limitr Billed: {
     credits: {
@@ -63,7 +78,6 @@ Limitr Billed: {
     }
 }
 
-#[type_ignore]
 /// A dollar budget: cap each call at what's left (allowance), hold its worst case, settle what it cost.
 Limitr Budget: {
     credits: { dollar: { label: 'Dollar' } }
@@ -86,7 +100,6 @@ Limitr Budget: {
     }
 }
 
-#[type_ignore]
 /// Vendor customers: every provider's calls count on its vendor (here, at most 1,000 calls across customers).
 Limitr Vendored: {
     credits: { request: { label: 'Request' } }
@@ -99,6 +112,43 @@ Limitr Vendored: {
         fn before(call: obj) -> unknown {
             if (!call.policy.allow(call.vendor, 'calls', 1)) return 'the vendor is at its limit';
             null
+        }
+    }
+}
+
+/// A rate limit: two calls a minute, and a refusal that says when the next one can go (`retry_after`, in seconds).
+Limitr Limited: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: { chat: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } }
+        }
+    }
+    router: {
+        fn before(call: obj) -> unknown {
+            if (call.policy.allow(call.customer, 'chat', 1)) return null;
+            const wait = call.policy.resets(call.customer, 'chat') - Time::now();
+            {'message': 'two calls a minute', 'retry_after': Num::ceil(wait as s) as int}
+        }
+    }
+}
+
+/// The same limit, refused as a rate limit (`kind: 'rate_limit'`): a forwarded call gets the provider's 429, which SDKs
+/// retry on their own after `retry-after`, instead of a 403 they leave to the app.
+Limitr RateLimited: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: { chat: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } }
+        }
+    }
+    router: {
+        fn before(call: obj) -> unknown {
+            if (call.policy.allow(call.customer, 'chat', 1)) return null;
+            const wait = call.policy.resets(call.customer, 'chat') - Time::now();
+            {'message': 'two calls a minute', 'retry_after': Num::ceil(wait as s) as int, 'kind': 'rate_limit'}
         }
     }
 }
@@ -184,11 +234,12 @@ async fn budget_caps_holds_and_settles() {
 
     await policy.router.chat(<TestRouting>.request('budget_1'));
     const second = <TestRouting>.sent(policy)[1];
-    // $0.003 left: what the counted input costs at $2 per million comes off it first, the rest buys output at $10
-    const counted = <TestRouting>.events(self, 'budget_1')[1].get('input');
+    // the count is corrected by the first call (the provider reported 1,000 input), and $0.003 is left: what the
+    // counted input costs at $2 per million comes off it first, the rest buys output at $10
+    const counted: float = <TestRouting>.events(self, 'budget_1')[1].get('input');
+    assert_eq(counted, 1000);
     const affordable = Num::floor((0.003 - counted * 2 / 1_000_000) / 10 * 1_000_000);
     assert(Num::abs(second.get('max_tokens') - affordable) <= 1, `capped at ${second.get('max_tokens')}, expected about ${affordable}`);
-    assert(second.get('max_tokens') < 300 && second.get('max_tokens') > 250);
     assert_eq(Num::round(policy.value('budget_1', 'spend'), 9), 0.01);
 
     let refused = null;
@@ -236,10 +287,17 @@ async fn unknown_models() {
 #[test]
 /// With a vendor plan, each provider gets a vendor customer, and hooks control it next to the user.
 async fn vendor_customers_stack_with_users() {
-    using policy = <TestRouting>.policy(self.Vendored, ['vendored_1'], [{'text': 'ok', 'usage': {'input': 10, 'output': 10}}]);
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 10}};
+    using policy = <TestRouting>.policy(self.Vendored, ['vendored_1'], [reply, reply]);
     await policy.router.chat(<TestRouting>.request('vendored_1'));
     assert_eq(policy.value('vendor:anthropic', 'calls'), 1, 'the vendor customer was made and metered');
     assert_eq(<TestRouting>.events(self, 'vendored_1')[0].get('vendor'), 'vendor:anthropic');
+    policy.allow('vendor:anthropic', 'calls', 999);   // the vendor at its limit, across every customer
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('vendored_1')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'the vendor is at its limit');
+    assert_eq(<TestRouting>.sent(policy).len(), 1, "the user's call was never sent");
 }
 
 #[test]
@@ -249,17 +307,102 @@ async fn who_a_call_is_for() {
         {'text': 'a', 'usage': {'input': 1, 'output': 1}},
         {'text': 'b', 'usage': {'input': 1, 'output': 1}},
         {'text': 'c', 'usage': {'input': 1, 'output': 1}},
+        {'text': 'd', 'usage': {'input': 1, 'output': 1}},
     ]);
     policy.router.customer = 'who_default';
     const request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}],
         'options': {'metadata': {'user_id': 'who_metadata'}}};
     await policy.router.chat(request, {'customer': 'who_meta'});
     await policy.router.chat(request);
+    request.insert('options', {'user': 'who_user'});   // OpenAI's user
+    await policy.router.chat(request);
     request.remove('options');
     await policy.router.chat(request);
     assert_eq(<TestRouting>.events(self, 'who_meta').len(), 1);
     assert_eq(<TestRouting>.events(self, 'who_metadata').len(), 1);
+    assert_eq(<TestRouting>.events(self, 'who_user').len(), 1);
     assert_eq(<TestRouting>.events(self, 'who_default').len(), 1);
+}
+
+#[test]
+/// A call that names no one is for the 'default' customer, made on the default plan the first time it's needed, so its
+/// limits apply; a customer a call names is never made.
+async fn a_call_that_names_no_one_is_for_the_default_customer() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Limited, [], [reply, reply]);
+    assert(policy.customer('default') == null, 'not made before a call needs it');
+    const request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    await policy.router.chat(request);
+    await policy.router.chat(request);
+    assert_eq(policy.customer('default')?.plan, 'free');
+    assert_eq(policy.value('default', 'chat'), 2);
+    let refused = null;
+    try { await policy.router.chat(request); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'two calls a minute', 'the default plan\'s limit applies');
+
+    try { await policy.router.chat(<TestRouting>.request('named_nobody')); }
+    catch {}
+    assert(policy.customer('named_nobody') == null, 'a named customer is never made');
+}
+
+#[test]
+/// With no plans, a call that names no one still goes through and is reported for 'default', and no customer is made.
+async fn with_no_plans_a_call_is_reported_for_default() {
+    using policy = <TestRouting>.policy(self.Plainest, [], [{'text': 'ok', 'usage': {'input': 10, 'output': 5}}]);
+    const answer = await policy.router.chat({'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]});
+    assert_eq(answer.get('text'), 'ok');
+    assert(policy.customer('default') == null);
+    assert(<TestRouting>.events(self, 'default').filter((event: map): bool => event.get('outcome') == 'ok').len() > 0);
+}
+
+#[test]
+/// An estimated input count learns from what the provider reports: after a call that used more input than estimated
+/// (Ex. the provider's own framing), the next call's estimate for that model comes out close to what it will use.
+async fn estimates_learn_what_the_provider_reports() {
+    const reply = {'text': 'ok', 'usage': {'input': 25, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Counted, ['counted_1'], [reply, reply, reply]);
+    const request = <TestRouting>.request('counted_1', 'In one sentence: what is a quota?');
+    await policy.router.chat(request);
+    await policy.router.chat(request);
+    await policy.router.chat(request);
+    const first = policy.inputs[0];
+    assert(first < 25, `the plain estimate is under what the provider reports: ${first}`);
+    assert_eq(policy.inputs[1], 25, 'corrected by the first call\'s gap');
+    assert_eq(policy.inputs[2], 25, 'and it holds');
+    assert_eq(policy.router.gaps.len(), 1, 'one entry per model');
+
+    // a policy update keeps what was learned
+    const gaps = policy.router.gaps;
+    const updated = new {};
+    parse("fn before(call: obj) -> unknown { null }", updated);
+    assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
+    assert_eq(policy.router.gaps, gaps);
+}
+
+#[test]
+/// An estimate that's off by a share of its size (Ex. text that tokenizes denser than estimated) as well as a fixed
+/// framing is corrected for prompts of every size once calls of two sizes are in.
+async fn estimates_learn_a_fixed_part_and_a_share() {
+    using policy = <TestRouting>.policy(self.Counted, ['counted_2'], []);
+    let long = 'Summarize:';
+    for (let i = 0; i < 20; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const sizes = ['Hi', 'In one sentence: what is a quota, and how is it different from a limit?', long];
+    const requests = sizes.map((text: str): map => <TestRouting>.request('counted_2', text));
+    const estimates = [];
+    for (const request in requests) estimates.push_back(await policy.router.ai.count(request));
+    // the provider reports 7 tokens of framing plus 1.25 times the estimate
+    const reported = estimates.map((estimate: int): int => Num::round(7 + estimate * 1.25) as int);
+    const script = reported.map((input: int): map => {'text': 'ok', 'usage': {'input': input, 'output': 1}});
+    policy.router.ai.provider('anthropic', {'adapter': 'mock', 'script': script});
+    for (const request in requests) await policy.router.chat(request);
+    assert_eq(policy.inputs[0], estimates[0], 'nothing learned before the first call');
+    // two calls of different sizes are enough to fit both parts: the long prompt comes out within a few percent
+    // (rounding in what's reported is the rest), where adding the average difference alone would miss by far more
+    const off = Num::abs(policy.inputs[2] - reported[2]);
+    assert(off <= reported[2] * 0.03, `the long prompt after two shorter ones: ${policy.inputs[2]}, reported ${reported[2]}`);
+    const average = ((reported[0] - estimates[0]) + (reported[1] - estimates[1])) / 2;
+    assert(Num::abs(estimates[2] + average - reported[2]) > off * 5, 'a fixed offset alone misses by far more');
 }
 
 #[test]
@@ -292,6 +435,57 @@ async fn forwarded_requests_use_the_policy() {
 }
 
 #[test]
+/// A refusal can say when to try again: `retry_after` (seconds) is on the error, and a forwarded call's 403 carries it
+/// as a `retry-after` header, so the app (or its SDK's error) knows when the customer can call again.
+async fn a_refusal_can_say_when_to_try_again() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Limited, ['limited_1'], [reply, reply]);
+    await policy.router.chat(<TestRouting>.request('limited_1'));
+    await policy.router.chat(<TestRouting>.request('limited_1'));
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('limited_1')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('kind'), 'denied');
+    assert_eq(refused?.get('message'), 'two calls a minute');
+    const wait = refused?.get('retry_after');
+    assert(wait != null && wait > 0 && wait <= 60, `a wait within the minute: ${wait}`);
+
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, {'customer': 'limited_1'});
+    assert_eq(answer.get('status'), 403);
+    const header = answer.get('headers').get('retry-after');
+    assert(header != null && (header as int) > 0 && (header as int) <= 60, `retry-after within the minute: ${header}`);
+    assert(answer.get('body').contains('two calls a minute'), answer.get('body'));
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'the refused calls were never sent');
+    const outcomes = <TestRouting>.events(self, 'limited_1').map((event: map): str => event.get('outcome'));
+    assert_eq(outcomes, ['ok', 'ok', 'refused', 'refused']);
+}
+
+#[test]
+/// A refusal with `kind: 'rate_limit'` is still the 'denied' error, but a forwarded call answers it as the provider's
+/// rate limit error: a 429 with `retry-after`, which SDKs retry on their own once the wait is over.
+async fn a_rate_limit_refusal_is_the_providers_429() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.RateLimited, ['rate_limited_1'], [reply, reply]);
+    await policy.router.chat(<TestRouting>.request('rate_limited_1'));
+    await policy.router.chat(<TestRouting>.request('rate_limited_1'));
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('rate_limited_1')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('kind'), 'denied');
+    assert_eq(refused?.get('message'), 'two calls a minute');
+
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, {'customer': 'rate_limited_1'});
+    assert_eq(answer.get('status'), 429);
+    const header = answer.get('headers').get('retry-after');
+    assert(header != null && (header as int) > 0 && (header as int) <= 60, `retry-after within the minute: ${header}`);
+    assert(answer.get('body').contains('two calls a minute'), answer.get('body'));
+    assert(answer.get('body').contains('rate_limit_error'), answer.get('body'));
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'the refused calls were never sent');
+}
+
+#[test]
 /// A policy update brings new router settings and hooks, and keeps the Ai (its providers and their state).
 async fn an_update_takes_the_new_router() {
     using policy = <TestRouting>.policy(self.Open, ['open_4'], [{'text': 'ok', 'usage': {'input': 1, 'output': 1}}]);
@@ -310,9 +504,86 @@ async fn an_update_takes_the_new_router() {
 /// A catalog of another major version is refused.
 fn catalog_versions() {
     using policy = <TestRouting>.policy(self.Open, []);
-    policy.router.catalog = new { version: 2.0.0 } on policy.router;
+    policy.router.catalog = new { version: 1.3.0 } on policy.router;
+    assert(<Router>.check(policy), 'the same major version is read');
+    policy.router.catalog.version = 2.0.0;
     assert_not(<Router>.check(policy));
     assert(<LimitrValidation>.error_message.contains('version 2.0.0'), <LimitrValidation>.error_message);
+}
+
+#[test]
+/// An update that doesn't check out changes nothing: the router and its hooks keep working as they were.
+async fn a_bad_update_changes_nothing() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Billed, ['billed_3'], [reply, reply, reply]);
+    const router = policy.router;
+    using bad = new {};
+    parse("unknown: 'bogus'", bad);
+    assert_not(<Router>.take_update(policy, bad));
+    assert(<LimitrValidation>.error_message.contains('unknown'), <LimitrValidation>.error_message);
+    assert_eq(policy.router, router, 'the same router');
+    await policy.router.chat(<TestRouting>.request('billed_3'));
+    await policy.router.chat(<TestRouting>.request('billed_3'));
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('billed_3')); }
+    catch (error: map) { refused = error; }
+    assert_eq(refused?.get('message'), 'out of requests', 'its before hook still decides');
+}
+
+#[test]
+/// The hosts the app gave for providers (Ex. a proxy's) stay through an update.
+fn the_apps_hosts_stay_through_an_update() {
+    using policy = <TestRouting>.policy(self.Open, []);
+    policy.router.hosts = {'openai': ['llm-proxy.internal']};
+    const updated = new {};
+    parse("unknown: 'refuse'", updated);
+    assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
+    assert_eq(policy.router.hosts_of('openai'), ['llm-proxy.internal']);
+    assert_eq(policy.router.provider_at('llm-proxy.internal'), 'openai');
+}
+
+#[test]
+/// A hook can send a call to another model: it's priced and reported as that model. One the catalog doesn't have is
+/// refused before it's sent.
+async fn a_hook_can_change_the_model() {
+    using policy = <TestRouting>.policy(self.Open, ['open_9'], [{'text': 'ok', 'usage': {'input': 1000, 'output': 1000}}]);
+    const cheaper = new {};
+    parse("fn before(call: obj) -> unknown { call.request.model = 'anthropic/claude-haiku-5-5'; null }", cheaper);
+    assert(<Router>.take_update(policy, cheaper), <LimitrValidation>.error_message);
+    await policy.router.chat(<TestRouting>.request('open_9'));
+    const event = <TestRouting>.events(self, 'open_9')[0];
+    assert_eq(event.get('model'), 'claude-haiku-5-5');
+    assert_eq(Num::round(event.get('cost'), 9), 0.0006, '1,000 input at $0.10 and 1,000 output at $0.50 per million');
+
+    const unknown = new {};
+    parse("fn before(call: obj) -> unknown { call.request.model = 'anthropic/claude-nonexistent'; null }", unknown);
+    assert(<Router>.take_update(policy, unknown), <LimitrValidation>.error_message);
+    let refused = null;
+    try { await policy.router.chat(<TestRouting>.request('open_9')); }
+    catch (error: map) { refused = error; }
+    assert(refused?.get('message').contains("isn't in the catalog"), refused);
+    assert_eq(<TestRouting>.sent(policy).len(), 1, 'the refused call was never sent');
+}
+
+#[test]
+/// Prices and plans are checked when the router loads: unknown_prices and a policy catalog's models need an input and
+/// an output price, and a vendor plan must be one of the policy's.
+fn prices_and_plans_are_checked() {
+    using policy = <TestRouting>.policy(self.Open, []);
+    policy.router.unknown = 'price';
+    policy.router.unknown_prices = new { output: 2 } on policy.router;
+    assert_not(<Router>.check(policy), 'no input price');
+    assert(<LimitrValidation>.error_message.contains('unknown_prices'), <LimitrValidation>.error_message);
+    policy.router.unknown_prices.input = 1;
+    assert(<Router>.check(policy), <LimitrValidation>.error_message);
+    parse("catalog: { providers: { anthropic: { models: { 'claude-x': { prices: { output: 1 } } } } } }", policy.router);
+    assert_not(<Router>.check(policy), 'a catalog model with no input price');
+    assert(<LimitrValidation>.error_message.contains('anthropic/claude-x'), <LimitrValidation>.error_message);
+    policy.router.catalog.providers.anthropic.models.get('claude-x').prices.input = 1;
+    assert(<Router>.check(policy), <LimitrValidation>.error_message);
+    policy.router.vendor_plan = 'vendr';
+    assert_not(<Router>.check(policy), 'a vendor plan the policy does not have');
+    assert(<LimitrValidation>.error_message.contains('vendr'), <LimitrValidation>.error_message);
 }
 
 #[test]
@@ -416,3 +687,46 @@ async fn an_update_during_a_stream() {
     assert_eq(policy.router.retired.len(), 0, 'and is dropped at the next update, its calls done');
 }
 
+
+#[test]
+/// With `unknown: 'reported'`, a provider that reports what each call costs (OpenRouter) has its unlisted models
+/// priced at that cost. Other providers' unlisted models are refused unless there are unknown prices, and a model in
+/// the catalog keeps the catalog's price even when the provider reports one.
+async fn unknown_models_at_the_reported_cost() {
+    using policy = <TestRouting>.policy(self.Open, ['reported_1'], [{'text': 'ok', 'usage': {'input': 1000, 'output': 1000, 'cost': 0.0042}}]);
+    policy.router.ai.provider('openrouter', {'adapter': 'mock', 'script': [
+        {'text': 'a', 'usage': {'input': 1000, 'output': 1000, 'cost': 0.0123}},
+        {'text': 'b', 'usage': {'input': 1000, 'output': 1000, 'cost': 0.0007}},
+    ]});
+    policy.router.unknown = 'reported';
+    assert(<Router>.check(policy), <LimitrValidation>.error_message);
+
+    const routed = <TestRouting>.request('reported_1');
+    routed.insert('model', 'openrouter/meta-llama/llama-5-70b');
+    await policy.router.chat(routed);
+    let events = <TestRouting>.events(self, 'reported_1');
+    assert_eq(events.back().get('cost'), 0.0123);
+    assert_eq(events.back().get('priced_by'), 'reported');
+
+    // Anthropic doesn't report its cost: an unlisted model is refused, and says why
+    const unlisted = <TestRouting>.request('reported_1');
+    unlisted.insert('model', 'anthropic/claude-unreleased');
+    let refused = null;
+    try { await policy.router.chat(unlisted); }
+    catch (error: map) { refused = error; }
+    assert(refused?.get('message').contains("doesn't report what a call costs"), refused);
+
+    // a listed model keeps the catalog's price over a reported one (Sonnet 5.5: $2 and $10 per million)
+    await policy.router.chat(<TestRouting>.request('reported_1'));
+    events = <TestRouting>.events(self, 'reported_1');
+    assert_eq(Num::round(events.back().get('cost'), 9), 0.012);
+    assert_eq(events.back().get('priced_by'), 'catalog');
+
+    // with 'price', a reported cost still goes over the unknown prices
+    policy.router.unknown = 'price';
+    policy.router.unknown_prices = new { input: 1, output: 2 } on policy.router;
+    await policy.router.chat(routed);
+    events = <TestRouting>.events(self, 'reported_1');
+    assert_eq(events.back().get('cost'), 0.0007);
+    assert_eq(events.back().get('priced_by'), 'reported');
+}

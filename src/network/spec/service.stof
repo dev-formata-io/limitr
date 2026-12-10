@@ -16,7 +16,8 @@
 
 //
 // The reference state operator: any policy can be one (policy.network.service), and its network key is the
-// operator's key. It holds budgets (consumers') and vouchers (providers'), and answers the state role's messages.
+// operator's key. It holds budgets (consumers') and vouchers (providers') and answers the state role's messages, and
+// with those roles, identity (statements and key rotation) and discovery (an index of providers' manifests).
 // It's what the tests run against, and a small operator on its own. A hosted operator (Ex. Limitr Cloud) answers the
 // same messages from its own store.
 //
@@ -208,7 +209,7 @@ NetworkOperatorService: {
             return <NetworkResponse>.of(200, json, network.envelope('unlisted', msg.from, none));
         }
         const unknown = self.unidentified(type == 'search' ? 'consumer' : 'provider', msg.from);
-        if (type != 'unlist' && unknown != null) return <NetworkResponse>.of(400, json, self.refuse(msg.from, '', unknown));
+        if (unknown != null) return <NetworkResponse>.of(400, json, self.refuse(msg.from, '', unknown));
         if (type == 'list') {
             const listing: NetworkListing = msg.body;
             if (!<NetworkListing>.schemafy(listing)) return <NetworkResponse>.of(400, json, self.refuse(msg.from, '', <LimitrValidation>.error_message));
@@ -374,6 +375,7 @@ NetworkOperatorService: {
             out.charged = Num::round(charged, 9);
             out.duplicates = duplicates;
         } else if (type == 'end') {
+            rec.ended = true;
             if (rec.expires > now) rec.expires = now;
         }
         rec.answer(budget, out);
@@ -396,6 +398,7 @@ NetworkOperatorService: {
         let rec: NetworkVoucherRecord = self.vouchers.get(req.voucher);
         if (rec != null) {
             if (rec.provider != msg.from || rec.consumer != v.from) return 'this voucher belongs to another key';
+            if (rec.ended) return 'this voucher has ended';
             if (voucher.seq <= rec.seq) return 'a newer voucher was already accepted';
             if (voucher.budget != rec.budget) return 'a voucher keeps its budget';
         }
@@ -477,20 +480,16 @@ NetworkVoucherRecord: {
     obj leases: null;
     int! n: 0;
     list! seen: [];
+    /// Whether a provider ended it (revoked, or cancelled by its consumer): no register brings it back.
+    bool! ended: false;
 
 
     /// Is a request number new (not seen, and not older than the window)?
-    fn fresh(n: int!, window: int!) -> bool {
-        n >= 1 && n > self.n - window && !self.seen.contains(n)
-    }
+    fn fresh(n: int!, window: int!) -> bool { <Network>.fresh_number(self, n, window) }
 
 
     /// Use up a request number.
-    fn use(n: int!, window: int!) {
-        self.seen.push_back(n);
-        if (self.seen.len() > window) self.seen.pop_front();
-        if (n > self.n) self.n = n;
-    }
+    fn use(n: int!, window: int!) { <Network>.use_number(self, n, window) }
 
 
     /// What it can still spend now: its own spend, and its budget's, less what's spent and out on leases.

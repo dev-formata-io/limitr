@@ -387,8 +387,10 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   `text`, `thinking`, `tool_call`, `usage`, `stop`, ...), and breaking out of it closes the call (the hold is
   released). Errors are the AI package's (`kind`, `message`, `status`; a refusal is `kind: 'denied'`).
 - **Who a call is for:** the call's options or the `x-limitr-customer` / `x-limitr-feature` headers, then the
-  request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`. Hooks call the
-  engine for that customer, so create it first (an unknown customer is denied, as for `allow`).
+  request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`, then the `default`
+  customer, made on the default plan the first time a call needs it. So `await (await Limitr.new()).router()`
+  reports every call (its `router-call` event: tokens, cost, outcome) with no policy or customers. Any other customer
+  must exist: hooks call the engine for it, so create it first (an unknown customer is denied, as for `allow`).
 - **Keys:** `keys: { anthropic: process.env.ANTHROPIC_API_KEY }`, or by default the key the SDK's request carries
   (`requestKeys: false` turns that off). Keys are Stof secrets: the policy's hooks use them but can't read them. A
   router key goes only to its provider's hosts (the catalog's, or `hosts: { openai: ['llm-proxy.internal'] }` for a

@@ -26,7 +26,6 @@
 //   stranger  secret SErKz820ZSInmfSAxwBnnBzEV+YbwVqw3fr6MjY5g8Q=  public 4u1k0ceiPMzbEFPlt5Uj/gxaR93jpFeVuYh6tE0OFEE=
 //
 
-#[type_ignore]
 Limitr Provider: {
     /// The work of a route the provider allowed (see <TestNetwork>.work).
     fn work(route: str, customer: str, req: map) -> str { <TestNetwork>.work(self, route, customer, req) }
@@ -90,7 +89,6 @@ Limitr Provider: {
     }
 }
 
-#[type_ignore]
 Limitr Consumer: {
     network: {
         key: 'quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig='
@@ -295,8 +293,10 @@ fn terms_digest_is_the_same_on_both_sides() {
     consumer.network.open(provider.network.provider.manifest(), 'manifest', m);
     // the SHA-256 of the terms text as sent: anyone can compute it, in any language
     assert_eq(sha256(m.body.terms), provider.network.provider.terms_digest());
-    assert_eq(provider.network.provider.terms_digest(), sha256(provider.network.provider.terms_text()));
     assert_eq(provider.network.provider.terms_digest().len(), 64);
+    // and the consumer's voucher agrees to the digest it worked out from the manifest
+    consumer.network.connect('https://api.acme.example', 'agent', 1, Time::now() + 1hr);
+    assert_eq(consumer.network.connection('acme_weather').terms, provider.network.provider.terms_digest());
 }
 
 #[test]
@@ -614,3 +614,121 @@ fn a_provider_must_fit_its_policy() {
     assert(plain.valid());
     assert_null(plain.network);
 }
+
+#[test]
+/// A revoked voucher stays ended: every route refuses it, metered or not, and an update can't bring it back.
+fn an_ended_voucher_stays_ended() {
+    const pair = <TestNetwork>.pair(self);
+    using provider = pair[0];
+    using consumer = pair[1];
+    parse("free: { description: 'Free', path: '/free' }", provider.network.provider.routes);
+    assert(<Network>.load(provider), <LimitrValidation>.error_message);
+    consumer.network.connect('https://api.acme.example', 'agent', 1, Time::now() + 1hr);
+    const conn = consumer.network.connection('acme_weather');
+    const before = conn.call('free');
+    assert_not(before.contains('"refused"'), before);
+    provider.network.provider.revoke(conn.voucher, 'gone');   // the consumer hasn't heard of it yet
+    const after = conn.call('free');
+    assert(after.contains('"refused"') && after.contains('the voucher has ended'), after);
+    const update = <TestNetwork>.refused(() => consumer.network.update('acme_weather', 2, Time::now() + 1hr));
+    assert(update.contains('has ended'), update);
+    assert(conn.call('forecast', map(('city', 'Boston'))).contains('"refused"'), 'still refused after the update');
+}
+
+#[test]
+/// The replay window is by request number, not by arrival: a number that came early is still a replay after later
+/// ones pass it.
+fn a_request_number_is_used_once() {
+    const pair = <TestNetwork>.connected(self, 10);
+    using provider = pair[0];
+    using consumer = pair[1];
+    const sent = [];
+    consumer.network.transport = (request: map): map => {
+        sent.push_back(request);
+        map(('status', 200), ('headers', map()), ('body', ''))
+    };
+    const last = <Network>.WINDOW + 2;
+    for (const i in last) consumer.run_capability('acme_weather_forecast', {'city': 'Boston'});
+    const handle = (n: int): map => provider.network.provider.handle(sent[n - 1]);
+    assert_eq(handle(last - 1).get('status'), 200, 'a number ahead of the others');
+    for (let n = 2; n < last - 1; n++) assert_eq(handle(n).get('status'), 200, `request ${n}`);
+    assert_eq(handle(last).get('status'), 200);
+    const replay = handle(last - 1);
+    assert_eq(replay.get('status'), 401, 'the early number, sent again');
+    assert(replay.get('body').contains('already used'), replay.get('body'));
+}
+
+#[test]
+/// A refused update or reconnect leaves the connection as it was, and a granted reconnect ends the old voucher at the
+/// provider.
+fn a_refused_change_keeps_the_connection() {
+    const pair = <TestNetwork>.connected(self);
+    using provider = pair[0];
+    using consumer = pair[1];
+    const old = consumer.network.connection('acme_weather').voucher;
+
+    provider.credits.forecast.price.amount = 0.02;   // the terms change: the provider refuses the old ones
+    assert(<TestNetwork>.refused(() => consumer.network.update('acme_weather', 5)).contains('terms'));
+    const conn = consumer.network.connection('acme_weather');
+    assert_eq(conn.spend, 1, 'the spend the provider granted');
+    provider.credits.forecast.price.amount = 0.01;
+
+    provider.network.provider.identity = 'required';
+    assert(<TestNetwork>.refused(() => consumer.network.connect('https://api.acme.example', 'agent', 1, Time::now() + 1hr)).len() > 0);
+    const kept = consumer.network.connection('acme_weather');
+    assert(kept != null && kept.link != null, 'the old connection still works');
+    assert_eq(kept.voucher, old);
+    assert(consumer.capability('acme_weather_forecast') != null, 'and its tools');
+    assert(provider.customer('nv_' + old).expires > Time::now(), 'its voucher still runs at the provider');
+
+    provider.network.provider.identity = 'optional';
+    consumer.network.connect('https://api.acme.example', 'agent', 1, Time::now() + 1hr);
+    assert(consumer.network.connection('acme_weather').voucher != old, 'a new voucher');
+    assert(provider.customer('nv_' + old).expires <= Time::now(), 'the old one ended at the provider');
+}
+
+#[test]
+/// A namespaced operator role (Ex. acme.com/audit) is one name in the signed terms, not a path.
+fn namespaced_roles_stay_whole_in_the_terms() {
+    const pair = <TestNetwork>.pair(self);
+    using provider = pair[0];
+    using consumer = pair[1];
+    parse("operators: { audit: { url: 'https://op.example', key: 'k', roles: ['acme.com/audit'] } }", provider.network);
+    assert(<Network>.load(provider), <LimitrValidation>.error_message);
+    using terms = new {};
+    parse(provider.network.provider.terms_text(), terms, 'json');
+    assert_eq(terms.operators.get('acme.com/audit'), 'k', stringify('json', terms.operators));
+}
+
+#[test]
+/// A request's max must be a number of runes: anything else is refused (401), not an error.
+fn a_request_max_is_a_number() {
+    const pair = <TestNetwork>.connected(self);
+    using provider = pair[0];
+    using consumer = pair[1];
+    const conn = consumer.network.connection('acme_weather');
+    for (const bad in [[1], true, map(('a', 1)), -1]) {
+        using signed = new { protocol: <Network>.PROTOCOL, type: 'request', voucher: conn.voucher, n: 10 + index, method: 'GET', path: '/forecast?city=X', body: sha256(''), issued: Time::now() as float };
+        signed.max = bad;
+        const text = stringify('json', signed);
+        const req = map(('method', 'GET'), ('url', 'https://api.acme.example/forecast?city=X'), ('headers', map((<Network>.REQUEST_HEADER, text), (<Network>.SIGNATURE_HEADER, consumer.network.sign('request', text)))), ('body', ''));
+        const answer = provider.network.provider.handle(req);
+        assert_eq(answer.get('status'), 401, `max ${typeof bad}`);
+    }
+}
+
+#[test]
+/// A message has to say when it was issued (and, when it must be current, when it expires): the type's defaults don't
+/// fill them in.
+fn a_message_needs_its_times() {
+    const pair = <TestNetwork>.pair(self);
+    using provider = pair[0];
+    using consumer = pair[1];
+    using unissued = new { protocol: <Network>.PROTOCOL, type: 'manifest', from: provider.network.key, id: 'x', expires: (Time::now() as ms) + 3600000 };
+    const text = stringify('json', unissued);
+    using env = new { message: text, key: provider.network.key, signature: provider.network.sign('manifest', text) };
+    using msg = new {};
+    const why = <TestNetwork>.refused(() => consumer.network.open(stringify('json', env), 'manifest', msg));
+    assert(why.contains('no issued time'), why);
+}
+

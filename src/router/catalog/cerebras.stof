@@ -15,13 +15,26 @@
 //
 
 /*!
- * Cerebras: its API, OpenAI's Chat Completions format. Its models aren't in the catalog yet, so its calls follow the policy's unknown-model setting
- * (`router.unknown`), or the policy's own catalog entries (`router.catalog.providers.cerebras.models`).
+ * Cerebras's models on its Developer tier (pay as you go): USD per million tokens from its pricing page, checked on
+ * `checked`. Context is the paid tiers' (the free tier's is about half).
  */
 
 adapter: 'openai_chat'
 url: 'https://api.cerebras.ai/v1'
 hosts: ['api.cerebras.ai']
 key: 'cerebras'
+source: 'https://www.cerebras.ai/pricing'
+checked: '2026-12-09'
 
-models: {}
+models: {
+    'gpt-oss-120b': {
+        label: 'GPT OSS 120B'
+        context: 131072
+        prices: { input: 0.35, output: 0.75 }
+    }
+    'qwen-3.8-27b': {
+        label: 'Qwen 3.8 27B'
+        context: 128000
+        prices: { input: 0.99, output: 1.49 }
+    }
+}

@@ -15,13 +15,48 @@
 //
 
 /*!
- * Together AI: open models, OpenAI's Chat Completions format. Its models aren't in the catalog yet, so its calls follow the policy's unknown-model setting
- * (`router.unknown`), or the policy's own catalog entries (`router.catalog.providers.together.models`).
+ * Together AI's most used serverless chat models: USD per million tokens from its pricing page and model list, checked
+ * on `checked` (the global prices; its US-only endpoints cost 25% more). Its model IDs have the maker in them (Ex.
+ * 'together/zai-org/GLM-5.3' is Together's 'zai-org/GLM-5.3'). Its other models follow the policy's unknown-model
+ * setting, or the policy's own catalog entries.
  */
 
 adapter: 'openai_chat'
 url: 'https://api.together.xyz/v1'
 hosts: ['api.together.xyz']
 key: 'together'
+source: 'https://www.together.ai/pricing'
+checked: '2026-12-09'
 
-models: {}
+models: {
+    'zai-org/GLM-5.3': {
+        label: 'GLM-5.3'
+        context: 1048575
+        prices: { input: 1.4, output: 4.4, cache_read: 0.26 }
+    }
+    'zai-org/GLM-5.3-Flash': {
+        label: 'GLM-5.3 Flash'
+        context: 1048575
+        prices: { input: 0.15, output: 0.5, cache_read: 0.03 }
+    }
+    'deepseek-ai/DeepSeek-V4.1-Flash': {
+        label: 'DeepSeek V4.1 Flash'
+        context: 1000000
+        prices: { input: 0.3, output: 1.2, cache_read: 0.006 }
+    }
+    'moonshotai/Kimi-K3': {
+        label: 'Kimi K3'
+        context: 1048576
+        prices: { input: 3, output: 15, cache_read: 0.3 }
+    }
+    'moonshotai/Kimi-K3.1-Pro': {
+        label: 'Kimi K3.1 Pro'
+        context: 1048576
+        prices: { input: 2, output: 10, cache_read: 0.2 }
+    }
+    'Qwen/Qwen3.6-Plus': {
+        label: 'Qwen3.6 Plus'
+        context: 1000000
+        prices: { input: 0.5, output: 3 }
+    }
+}

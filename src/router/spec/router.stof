@@ -32,29 +32,39 @@
  * (`catalog`), so it's priced, and its vendor counted, as that provider.
  *
  * The router finds who a call is for (the call's meta `customer`, which the SDK takes from a header or its options,
- * then the request's own metadata, then `customer` here), prices it from the catalog (`catalog` here over the bundled
+ * then the request's own metadata, then `customer` here, then the 'default' customer, made on the default plan the
+ * first time a call needs it), prices it from the catalog (`catalog` here over the bundled
  * one), counts its input, and sends a `router-call` event when it's over, with counts and money only: the request and
- * answer text go on it only with `content: true`. With no hooks, every call is allowed. `before` and `after` or
+ * answer text go on it only with `content: true`. With no hooks, every call of a model the catalog has is allowed (an
+ * unknown model follows `unknown`). `before` and `after` or
  * `error` come in pairs, so a hold made in `before` can always be settled or released.
  */
 Router: {
     #[type_ignore]
     /// Prototype-only constant - reference as <Router>.VERSION. The module's version.
-    ver VERSION: 0.1.0;
+    const ver VERSION: 0.1.0;
     #[type_ignore]
     /// Prototype-only constant - reference as <Router>.EVENT. The event every call sends when it's over.
-    str EVENT: 'router-call';
+    const str EVENT: 'router-call';
     #[type_ignore]
     /// Prototype-only constant - reference as <Router>.UNKNOWN. What to do with a model the catalog doesn't have.
-    list UNKNOWN: ['refuse', 'price'];
+    const list UNKNOWN: ['refuse', 'price', 'reported'];
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.DEFAULT. Who a call is for when nothing (not even `customer`)
+    /// names anyone: made on the policy's default plan the first time a call needs it.
+    const str DEFAULT: 'default';
 
     /// Who a call is for when nothing names anyone.
     str customer: null
     /// The feature a call is for when nothing names one.
     str feature: null
-    /// A model the catalog doesn't have: 'refuse' it (the default), or 'price' it at `unknown_prices`.
+    /// A model the catalog doesn't have: 'refuse' it (the default), 'price' it at `unknown_prices`, or take it when its
+    /// provider reports what each call costs ('reported', Ex. OpenRouter: `reports_cost` in the catalog) and price it
+    /// at that cost (other providers' unknown models are refused, or priced at `unknown_prices` when given). Either
+    /// way, a cost the provider reports is used for an unknown model, over `unknown_prices`.
     str! unknown: 'refuse'
-    /// USD per million tokens for unknown models (`input`, `output`, and optionally the cache prices).
+    /// USD per million tokens for unknown models (`input`, `output`, and optionally the cache prices). With 'reported',
+    /// optional: what hooks see before the call (Ex. to cap `max_tokens`), since the reported cost comes after it.
     obj unknown_prices: null
     /// When set, each provider gets a vendor customer on this plan ('vendor:<provider>', made on its first call),
     /// for limits and analytics across every customer: hooks control it with `call.vendor`.
@@ -77,6 +87,13 @@ Router: {
     int open: 0
 
     #[no-export]
+    /// How estimated input counts compare with what providers report, by 'provider/model': running sums (`n`, `x`,
+    /// `y`, `xx`, `xy`, older calls weighing less) that fit what's reported as a fixed part plus a share of the
+    /// estimate, so both a provider's framing and an estimate that runs high or low with size are corrected. Only
+    /// models whose counts are estimates get one; it's five numbers per model called, and an update keeps it.
+    map gaps: null
+
+    #[no-export]
     /// Routers an update replaced while their calls were open: each finishes its calls under its own hooks, and is
     /// dropped at a later update once they're done.
     list retired: null
@@ -96,25 +113,59 @@ Router: {
 
 
     #[static]
-    /// Check the policy's router: its shape (schema) and its settings.
-    fn check(policy: obj!) -> bool {
+    /// Check the policy's router: its field types and its settings.
+    fn check(policy: obj!) -> bool { <Router>.check_router(policy, policy.router) }
+
+
+    #[static]
+    /// Check `router` as `policy`'s router (its own, or an update to it), typing it as a Router. False, with
+    /// <LimitrValidation>.error_message, when something is off.
+    fn check_router(policy: obj!, candidate: unknown) -> bool {
         <LimitrValidation>.error('');
-        if (policy.router == null) return true;
-        if (typeof policy.router != 'obj') return <LimitrValidation>.error("The policy's router must be an object");
-        const router: Router = policy.router;
-        if (!<Router>.schemafy(router)) {
-            return <LimitrValidation>.error_message != '' ? false : <LimitrValidation>.error("The policy's router is not valid");
+        if (candidate == null) return true;
+        if (typeof candidate != 'obj') return <LimitrValidation>.error("The policy's router must be an object");
+        let router = null;
+        try {
+            const typed: Router = candidate;
+            router = typed;
+        } catch (error) {
+            return <LimitrValidation>.error(`The policy's router has a field of the wrong type: ${error}`);
         }
         if (!<Router>.UNKNOWN.contains(router.unknown)) {
             return <LimitrValidation>.error(`The router's unknown must be one of ${<Router>.UNKNOWN}`);
         }
-        if (router.unknown == 'price' && router.unknown_prices?.output == null) {
-            return <LimitrValidation>.error("The router prices unknown models, so it needs unknown_prices (input, output)");
+        if (router.unknown_prices != null && !<Router>.priced(router.unknown_prices)) {
+            return <LimitrValidation>.error("The router's unknown_prices need input and output");
+        }
+        if (router.unknown == 'price' && !<Router>.priced(router.unknown_prices)) {
+            return <LimitrValidation>.error("The router prices unknown models, so it needs unknown_prices with input and output");
+        }
+        if (router.vendor_plan != null && policy.plan(router.vendor_plan, default = false) == null) {
+            return <LimitrValidation>.error(`The router's vendor_plan '${router.vendor_plan}' isn't a plan in the policy`);
         }
         const catalog = router.catalog;
         if (catalog?.version != null && !<Router>.reads(catalog.version)) {
             const reads = <Router>.bundled().version.major();
             return <LimitrValidation>.error(`The router's catalog is version ${catalog.version}; this router reads ${reads}.x`);
+        }
+        for (const (provider, entry) in catalog?.providers?.fields() ?? []) {
+            for (const (id, model) in entry?.models?.fields() ?? []) {
+                if (!<Router>.priced(model?.prices)) {
+                    return <LimitrValidation>.error(`The router's catalog model '${provider}/${id}' needs prices with input and output`);
+                }
+            }
+        }
+        true
+    }
+
+
+    #[static]
+    /// Whether `prices` has an input and an output price (each a number, or a function of the time).
+    fn priced(prices: unknown) -> bool {
+        if (typeof prices != 'obj' && typeof prices != 'map') return false;
+        for (const kind in ['input', 'output']) {
+            const price = prices.get(kind);
+            if (!['int', 'float', 'fn'].contains(typeof price)) return false;
         }
         true
     }
@@ -127,31 +178,20 @@ Router: {
 
     #[static]
     /// The catalog this router was built with (the module's own).
-    fn bundled() -> obj { <Router>.child(root.LimitrRouter, 'catalog') }
-
-
-    #[static]
-    /**
-     * `parent`'s child object named `name`, or null. The catalog's parts are imported files, and an imported child is
-     * found by a path written out (`parent.providers`), not by a name in a variable (`parent[name]` and `Obj::get` read
-     * fields, and an imported child isn't one until a path names it), so it's found among the children.
-     */
-    fn child(parent: obj, name: str!) -> obj {
-        if (parent == null) return null;
-        for (const found in parent.children()) {
-            if (found.name() == name) return found;
-        }
-        null
-    }
+    fn bundled() -> obj { root.LimitrRouter.bundled }
 
 
     #[static]
     /// Take a new version of the policy's router (Ex. from a published policy): its settings and hooks come from
-    /// `updated`, and the Ai this policy runs calls on stays. Then types and checks it.
+    /// `updated`, and the Ai this policy runs calls on and the hosts the app gave stay. An update that doesn't check
+    /// out changes nothing (false, with <LimitrValidation>.error_message): the router keeps working as it was.
     fn take_update(policy: obj!, updated: obj!) -> bool {
+        if (!<Router>.check_router(policy, updated)) return false;
         const ai = policy.router?.ai;
         if (ai != null) ai.move(updated);
         updated.ai = ai;
+        updated.hosts = policy.router?.hosts;
+        updated.gaps = policy.router?.gaps;
         const old = policy.router;
         policy.router = updated;
         updated.move(policy);
@@ -182,8 +222,7 @@ Router: {
     #[static]
     /// The adapter that speaks each provider API format a request can come in.
     fn format_adapter(format: str!) -> str {
-        const adapters = {'anthropic': 'anthropic', 'openai': 'openai', 'openai_chat': 'openai_chat', 'gemini': 'gemini'};
-        adapters.get(format)
+        ['anthropic', 'openai', 'openai_chat', 'gemini'].contains(format) ? format : null
     }
 
 
@@ -199,7 +238,7 @@ Router: {
     fn entries(provider: str!) -> list {
         const out = [];
         for (const catalog in self.catalogs()) {
-            const found = <Router>.child(<Router>.child(catalog, 'providers'), provider);
+            const found = catalog?.providers?.get(provider);
             if (found != null) out.push_back(found);
         }
         out
@@ -220,23 +259,29 @@ Router: {
     fn names() -> list {
         const out = [];
         for (const catalog in self.catalogs()) {
-            for (const entry in <Router>.child(catalog, 'providers')?.children() ?? []) {
-                if (!out.contains(entry.name())) out.push_back(entry.name());
+            for (const (name, _) in catalog?.providers?.fields() ?? []) {
+                if (!out.contains(name)) out.push_back(name);
             }
         }
         out
     }
 
 
-    /// The catalog's model for `name` on `provider` (the policy's catalog first, then the bundled one), or null. A
-    /// provider marked `free` (Ex. a local model server) prices every model at 0.
+    /// The catalog's model for `name` on `provider` (the policy's catalog first, then the bundled one), by its ID or
+    /// one of its `aliases`, or null. A provider marked `free` (Ex. a local model server) prices every model at 0.
     fn model(provider: str!, name: str!) -> obj {
         for (const entry in self.entries(provider)) {
             const found = entry.models?.get(name);
             if (found != null) return found;
         }
+        // another name a model goes by (its `aliases`, Ex. 'mistral-large-latest'), the policy's catalog first
+        for (const entry in self.entries(provider)) {
+            for (const (id, model) in entry.models?.fields() ?? []) {
+                if (typeof model == 'obj' && (model.aliases?.contains(name) ?? false)) return model;
+            }
+        }
         if (self.field(provider, 'free') == true) {
-            return <Router>.child(<Router>.bundled(), 'free') ?? null;
+            return <Router>.bundled().free;
         }
         null
     }
@@ -276,17 +321,14 @@ Router: {
         const out = map();
         for (const name in self.names()) {
             const provider = map();
-            for (const field in ['adapter', 'url', 'key', 'free', 'source', 'checked']) {
+            for (const field in ['adapter', 'url', 'key', 'free', 'reports_cost', 'source', 'checked']) {
                 const value = self.field(name, field);
                 if (value != null) provider.insert(field, value);
             }
             provider.insert('hosts', self.hosts_of(name));
             const models = map();
-            const entries = self.entries(name);
-            let i = entries.len();
-            while (i > 0) {   // the bundled entry first, so the policy's models go over it
-                i -= 1;
-                for (const (id, model) in entries[i].models?.fields() ?? []) models.insert(id, <Router>.plain_model(model));
+            for (const entry in self.entries(name).reversed()) {   // the bundled entry first, so the policy's models go over it
+                for (const (id, model) in entry.models?.fields() ?? []) models.insert(id, <Router>.plain_model(model));
             }
             provider.insert('models', models);
             out.insert(name, provider);
@@ -369,7 +411,7 @@ Router: {
         if (adapter == null) throw(<Ai>.failure('bad_request', `no provider format '${format}'`));
         const catalog = self.provider_at(host);
         const key = catalog != null && keyed.contains(catalog) ? catalog : carried;
-        const id = Std::sha256(format + '|' + base + '|' + (key ?? '')).substring(0, 12);
+        const id = sha256(format + '|' + base + '|' + (key ?? '')).substring(0, 12);
         const name = `${catalog ?? 'unknown'}-${id}`;
         if (self.ai.providers.get(name) == null) {
             const config = map();
@@ -398,7 +440,7 @@ Router: {
             if (user != null) return user as str;
             if (options.get('user') != null) return options.get('user') as str;
         }
-        self.customer ?? ''
+        self.customer ?? <Router>.DEFAULT
     }
 
 
@@ -429,23 +471,30 @@ Router: {
         call.provider = ctx.provider.get('catalog') ?? ctx.provider.name; // a provider for one key names its catalog's
         call.model = ctx.model;
         call.customer = self.identify(ctx.request);
+        if (call.customer == <Router>.DEFAULT && call.policy.customer(call.customer) == null) {
+            // the default customer is made the first time a call needs it, on the default plan (none: not made)
+            call.policy.create_customer(call.customer, label = 'Default');
+        }
         const meta = ctx.request.meta;
         call.feature = (typeof meta == 'map' ? meta.get('feature') : null) ?? self.feature;
 
-        call.entry = self.model(call.provider, call.model);
-        if (call.entry == null) {
-            if (self.unknown != 'price') {
-                call.outcome = 'refused';
-                return `the model '${call.model}' on '${call.provider}' isn't in the catalog`;
-            }
-            call.entry = new { unknown: true, prices: self.unknown_prices } on call;
+        const unpriced = self.price_entry(call);
+        if (unpriced != null) {
+            call.outcome = 'refused';
+            return unpriced;
         }
         call.vendor = self.vendor(call.provider);
 
         const counted = await self.ai.count(ctx.request, null, true);
         call.input = counted.get('tokens');
         call.exact = counted.get('exact');
+        if (!call.exact) {
+            // an estimate: correct it by how far this model's estimates have run from what its provider reported
+            ctx.data.insert('estimate', call.input);
+            call.input = self.corrected(`${call.provider}/${call.model}`, call.input);
+        }
 
+        const asked = ctx.request.model;
         const hook = self.before;
         if (hook != null) {
             const refusal = await hook(call);
@@ -454,7 +503,78 @@ Router: {
                 return refusal;
             }
         }
+        if (ctx.request.model != asked) {
+            // the hook sent the call to another model (Ex. a cheaper one): it's priced and reported as that model
+            const (provider, model) = self.ai.resolve(ctx.request.model);
+            call.provider = provider.get('catalog') ?? provider.name;
+            call.model = model;
+            const refused = self.price_entry(call);
+            if (refused != null) {
+                call.outcome = 'refused';
+                return refused;
+            }
+        }
         null
+    }
+
+
+    /// Find the catalog entry `call` is priced at (for its provider and model): null, or why the call is refused (a
+    /// model the catalog doesn't have, when unknown models are refused).
+    fn price_entry(call: obj!) -> str {
+        call.entry = self.model(call.provider, call.model);
+        if (call.entry != null) return null;
+        const reported = self.reports_cost(call.provider);
+        const priced = self.unknown == 'price' || (self.unknown == 'reported' && (reported || self.unknown_prices != null));
+        if (!priced) {
+            const why = self.unknown == 'reported' ? `, and '${call.provider}' doesn't report what a call costs` : '';
+            return `the model '${call.model}' on '${call.provider}' isn't in the catalog${why}`;
+        }
+        call.entry = new { unknown: true, reported, prices: self.unknown_prices } on call;
+        null
+    }
+
+
+    /// After a call whose input was estimated: add what the provider reported against the estimate to the model's
+    /// sums (older calls weigh 0.8 each time, so the fit follows a provider that changes).
+    fn learn_gap(call: obj!, estimate: int) {
+        if (estimate == null || call.usage == null) return;
+        const usage = call.usage;
+        const reported: float = (usage.get('input') ?? 0) + (usage.get('cache_read') ?? 0) + (usage.get('cache_write') ?? 0);
+        if (reported <= 0) return;
+        if (self.gaps == null) self.gaps = map();
+        const key = `${call.provider}/${call.model}`;
+        const sums = self.gaps.get(key) ?? {'n': 0.0, 'x': 0.0, 'y': 0.0, 'xx': 0.0, 'xy': 0.0};
+        const x: float = estimate;
+        const next = map();
+        for (const (name, value) in sums) next.insert(name, value * 0.8);
+        next.insert('n', next.get('n') + 1);
+        next.insert('x', next.get('x') + x);
+        next.insert('y', next.get('y') + reported);
+        next.insert('xx', next.get('xx') + x * x);
+        next.insert('xy', next.get('xy') + x * reported);
+        self.gaps.insert(key, next);
+    }
+
+
+    /// An estimate corrected by what the model's earlier calls reported: a fixed part plus a share of the estimate
+    /// (the share kept between 0.5 and 2), or just the average difference until estimates of different sizes are in.
+    fn corrected(key: str!, estimate: int!) -> int {
+        const sums = self.gaps?.get(key);
+        if (sums == null) return estimate;
+        const n: float = sums.get('n');
+        const mx = sums.get('x') / n;
+        const my = sums.get('y') / n;
+        const spread = sums.get('xx') / n - mx * mx;
+        let share = 1.0;
+        if (spread > 1) share = min(2, max(0.5, (sums.get('xy') / n - mx * my) / spread));
+        const fixed = my - share * mx;
+        max(0, Num::round(fixed + share * estimate) as int)
+    }
+
+
+    /// Whether `provider` reports what each call costs, in USD, with its usage (the catalog's `reports_cost`).
+    fn reports_cost(provider: str!) -> bool {
+        self.field(provider, 'reports_cost') == true
     }
 
     #[ai-after]
@@ -464,8 +584,9 @@ Router: {
         const call: RouterCall = ctx.data.get('router');
         if (call == null) return;
         call.usage = <Ai>.plain(ctx.response.usage);
-        call.cost = call.price(call.usage);
+        call.settle_cost();
         call.outcome = 'ok';
+        self.learn_gap(call, ctx.data.get('estimate'));
         const hook = self.after;
         if (hook != null) await hook(call);
         const event = call.event(self.content);

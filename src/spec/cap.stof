@@ -238,10 +238,19 @@ Cap: {
 
 
     /**
+     * This cap's ceiling, in the units of its own credit (`credit`): a credit's stof_units
+     * when the policy has it, otherwise a plain float (runes and exchange currencies).
+     */
+    fn ceiling(policy: Limitr = null) -> float {
+        const credit = policy?.credits.get(self.credit);
+        (self.value as float).to_units(credit?.stof_units ?? 'float')
+    }
+
+
+    /**
      * How much room remains under this cap's ceiling, in units of `credit`.
      */
-    fn remaining(stof_units: str = 'float') -> float {
-        const ceiling = (self.value as float).to_units(stof_units);
-        max(0, ceiling - self.meter_value)
+    fn remaining(policy: Limitr = null) -> float {
+        max(0, self.ceiling(policy) - self.meter_value)
     }
 }

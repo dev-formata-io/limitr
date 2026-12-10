@@ -197,6 +197,7 @@ Estimate: {
     }
 
 
+    #[static]
     /**
      * Standard normal z-score for a quantile (Abramowitz & Stegun 26.2.23, error < 4.5e-4).
      */

@@ -198,9 +198,30 @@ policy: {
 }'''
 
 
+# Two calls a minute; a refusal says when the next one can go (`retry_after`, in seconds), from the meter's next reset.
+LIMITED = '''
+policy: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: { chat: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } } } }
+    router: {
+        fn before(call: obj) -> unknown {
+            if (call.policy.allow(call.customer, 'chat', 1)) return null;
+            const wait = call.policy.resets(call.customer, 'chat') - Time::now();
+            {'message': 'two calls a minute', 'retry_after': Num::ceil(wait as s) as int}
+        }
+    }
+}'''
+
+# The same limit refused as a rate limit (`kind: 'rate_limit'`): the SDK gets the provider's 429, not a 403.
+RATE_LIMITED = LIMITED.replace("as int}", "as int, 'kind': 'rate_limit'}")
+
+# One call a second, refused as a rate limit: an SDK that retries waits out `retry-after` and the call goes through.
+EVERY_SECOND = RATE_LIMITED.replace('value: 2', 'value: 1').replace('reset_inc: 1min', 'reset_inc: 1s')
+
+
 def setup(source, customers, **init):
     """A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`."""
-    policy = Limitr(source)
+    policy = Limitr(source) if source is not None else Limitr()
     policy.doc.allow_private_network()   # the stand-in API is on this machine
     for customer in customers:
         policy.ensure_customer(customer)
@@ -329,10 +350,10 @@ def test_a_refusal_is_each_sdks_permission_error_and_the_provider_is_never_calle
     for adapter, provider, model, limit in [('anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'),
                                             ('openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'),
                                             ('openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens')]:
-        api = FakeAPI(output_tokens=700)
+        api = FakeAPI(input_tokens=10, output_tokens=900)
         _, router, _ = setup(BUDGET, ['acme'], hosts={provider: [api.host]})
         url = base(adapter, api.url)
-        call(adapter, url, router, model, **{limit: 1000})   # $0.002 + $0.007: $0.001 left
+        call(adapter, url, router, model, **{limit: 1000})   # $0.00002 + $0.009: about $0.001 left
         call(adapter, url, router, model, **{limit: 1000})   # capped to what's left
         sent = api.requests[1]['params']
         assert (sent.get('max_tokens') or sent.get('max_output_tokens') or sent.get('max_completion_tokens')) < 100, adapter
@@ -341,6 +362,77 @@ def test_a_refusal_is_each_sdks_permission_error_and_the_provider_is_never_calle
             call(adapter, url, router, model, **{limit: 1000})
         assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
         api.close()
+
+
+@needs_sdks
+def test_a_refusal_can_say_when_to_try_again_and_the_sdks_error_carries_retry_after():
+    for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
+                                     ('openai', 'openai', 'gpt-6.2-sol'),
+                                     ('openai_chat', 'openai', 'gpt-6.2-sol')]:
+        api = FakeAPI()
+        _, router, _ = setup(LIMITED, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model)
+        call(adapter, url, router, model)
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.PermissionDeniedError, match='two calls a minute') as refused:
+            call(adapter, url, router, model)
+        wait = int(refused.value.response.headers.get('retry-after') or 0)
+        assert 0 < wait <= 60, f'{adapter}: retry-after within the minute ({wait})'
+        assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
+        api.close()
+
+
+@needs_sdks
+def test_a_rate_limit_refusal_is_the_sdks_rate_limit_error_with_retry_after():
+    for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
+                                     ('openai', 'openai', 'gpt-6.2-sol'),
+                                     ('openai_chat', 'openai', 'gpt-6.2-sol')]:
+        api = FakeAPI()
+        _, router, _ = setup(RATE_LIMITED, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model)
+        call(adapter, url, router, model)
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.RateLimitError, match='two calls a minute') as refused:
+            call(adapter, url, router, model)
+        wait = int(refused.value.response.headers.get('retry-after') or 0)
+        assert 0 < wait <= 60, f'{adapter}: retry-after within the minute ({wait})'
+        assert len(api.requests) == 2, f'{adapter}: the refused call never reached the provider'
+        api.close()
+
+
+@needs_sdks
+def test_an_sdk_that_retries_waits_out_a_rate_limit_refusal_and_the_call_goes_through():
+    api = FakeAPI()
+    _, router, events = setup(EVERY_SECOND, ['acme'], hosts={'anthropic': [api.host]})
+    client = anthropic.Anthropic(api_key='sk-request', base_url=api.url, http_client=router.http_client(),
+                                 default_headers={'x-limitr-customer': 'acme'}, max_retries=2)
+
+    def ask():
+        return client.messages.create(model='claude-sonnet-5-5', max_tokens=100,
+                                      messages=[{'role': 'user', 'content': 'Hi'}])
+    ask()
+    started = time.time()
+    answer = ask()
+    assert answer.content, answer
+    assert time.time() - started < 5, f'retried within the wait ({time.time() - started:.1f} s)'
+    assert len(api.requests) == 2, 'the refused try never reached the provider'
+    assert [event['outcome'] for event in events] == ['ok', 'refused', 'ok']
+    api.close()
+
+
+@needs_sdks
+def test_with_no_policy_and_no_customer_a_call_through_the_sdk_is_for_the_default_customer():
+    api = FakeAPI()
+    _, router, events = setup(None, [], hosts={'anthropic': [api.host]})
+    client = anthropic.Anthropic(api_key='sk-request', base_url=api.url, http_client=router.http_client(), max_retries=0)
+    message = client.messages.create(model='claude-sonnet-5-5', max_tokens=100,
+                                     messages=[{'role': 'user', 'content': 'Hi'}])
+    assert message.content, message
+    assert [(event['customer'], event['outcome']) for event in events] == [('default', 'ok')]
+    assert events[0]['cost'] > 0, 'priced from the catalog'
+    api.close()
 
 
 @needs_sdks

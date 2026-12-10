@@ -1539,3 +1539,21 @@ Limitr TestCapPolicy: {
         assert_eq(cap.meter_value, 0);
     }
 }
+
+
+#[test]
+/**
+ * A cap's ceiling is in the cap's own credit, not the entitlement's: a $2.50 cap stays $2.50
+ * when the entitlement's credit counts whole units (stof_units 'int').
+ */
+fn a_cap_ceiling_keeps_its_own_units() {
+    using policy = new Limitr {};
+    parse("credits: { seat: { stof_units: 'int', price: { amount: 0.5 } } } plans: { p: { default: true, entitlements: { seats: { limit: { credit: 'seat', value: 1000 } } } } }", policy);
+    assert(policy.valid());
+    policy.create_customer('c');
+    const cap = policy.add_customer_cap('c', 2.5, 'usd');
+    assert(policy.check('c', 'seats', 5)); // $2.50: at the ceiling
+    assert(policy.allow('c', 'seats', 5));
+    assert_eq(cap.meter_value, 2.5);
+    assert_not(policy.allow('c', 'seats', 1));
+}

@@ -53,6 +53,55 @@ ExchangePairTests: {
     }
 
 
+    #[test]
+    /// A currency in the exchange table is a credit without declaring one: 'usd' is always there, and a pair the policy
+    /// adds (euro) works the same. A credit that's neither is still refused.
+    fn test_currencies_are_credits() {
+        using holder = new {};
+        parse(`Limitr policy: {
+            exchange: { euro: { value: 1.16, currency: 'usd' } }
+            plans: { p: { default: true, entitlements: {
+                spend: { limit: { credit: 'usd', value: 0.001 } }
+                euro_spend: { limit: { credit: 'euro', value: 5 } }
+            } } }
+        }`, holder, 'stof');
+        const policy: Limitr = holder.policy;
+        assert(policy.valid(), <LimitrValidation>.error_message);
+        assert_eq(policy.credit('usd')?.label, 'USD');
+        assert_eq(policy.credit('euro')?.unit, 'euro');
+        policy.create_customer('currency_1');
+        assert(policy.allow('currency_1', 'spend', 0.0006));
+        assert_not(policy.allow('currency_1', 'spend', 0.0006), 'over the $0.001 limit');
+        assert(policy.allow('currency_1', 'euro_spend', 5));
+        assert_eq(policy.credit_exchange('euro', 'usd', 5), 5.8);
+        assert(policy.add_customer_cap('currency_1', 10, credit = 'usd').exchangeable, 'a usd cap still counts every credit');
+
+        using other = new {};
+        parse(`Limitr policy: {
+            plans: { p: { default: true, entitlements: { spend: { limit: { credit: 'gbp', value: 1 } } } } }
+        }`, other, 'stof');
+        assert_not(other.policy.valid());
+        assert(<LimitrValidation>.error_message.contains('"gbp"'), <LimitrValidation>.error_message);
+    }
+
+
+    #[test]
+    /// An override can give a customer a limit in a currency the policy never named, even when the policy was never
+    /// validated: the credit is made from the exchange table then. A credit that's neither is still refused.
+    fn test_an_override_can_be_in_a_currency() {
+        using holder = new {};
+        parse(`Limitr policy: { plans: { p: { default: true, entitlements: { extra: {} } } } }`, holder, 'stof');
+        const policy: Limitr = holder.policy;
+        policy.create_customer('override_1');
+        assert_null(policy.credit('usd'), 'not made until something needs it');
+        assert(policy.create_customer_override('override_1', 'extra', credit = 'usd', value = 0.5) != null);
+        assert(policy.credit('usd')?.from_exchange);
+        assert(policy.allow('override_1', 'extra', 0.4));
+        assert_not(policy.allow('override_1', 'extra', 0.4), 'over the $0.50 override');
+        assert_null(policy.create_customer_override('override_1', 'extra', credit = 'gbp', value = 1));
+    }
+
+
     /// A fresh policy for one test (declare it with `using`).
     fn fresh() -> obj {
         const holder = new {};

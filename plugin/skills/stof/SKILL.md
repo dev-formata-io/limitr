@@ -103,6 +103,8 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 - `new { ... }` inside a function creates a child of `self` that lives until dropped: declare temporaries with
   `using` (see 15), or `drop(o)` them.
 - `obj.fields()` is a list of `(name, value)` tuples (no functions).
+- A field and a function can't share a name in one object: either order is a parse error (Ex. a field `catalog`
+  beside `fn catalog()`). A function replacing a function, or a field a field, is fine.
 - Indexing is by key: `x[k]` is `x.get(k)` and `x[k] = v` is `x.set(k, v)`. A map by key (`m['a']`), an object by
   name (`obj['name']`), and a list, tuple, string, blob, prompt, or set by position (`l[1]`). For an entry by
   position, use `at`: `m.at(0)` is the first `(key, value)`, `obj.at(0)` the first `(name, value)`. A `for` loop
@@ -152,9 +154,10 @@ mass `Gt Mt t kg g mg ug ng pg Ton lb oz`; data `bit byte KB MB GB TB PB … KiB
 value compares bare numbers: `Time::now() + 1hr` is in hours, so give a time from JSON its units first
 (`const at: ms = record.expires;`) before comparing.
 
-**Literals:** `'single'`, `"double"`, `` `template ${expr}` ``, `r#"raw"#`, `"""triple"""` (raw multi-line text with
-`${expr}` parts, `\${` for a literal one: the closing `"""`'s indentation is removed from every line, and the line
-breaks after the opening `"""` and before the closing one are dropped), `[list]`,
+**Literals:** `'single'`, `"double"`, `` `template ${expr}` `` (its expressions can hold strings and templates),
+`r#"raw"#`, `"""triple"""` (raw multi-line text with `${expr}` parts, `\${` for a literal one: the closing
+`"""`'s indentation is removed from every line, and the line breaks after the opening `"""` and before the closing
+one are dropped), `[list]`,
 `{'map': 1}`, `{1, 2}` (set), `(1, 'two')` (tuple), `1_000`, `0xFF`, `1e3`, `Infinity`, `-Infinity`, `NaN`,
 `1.2.3-rc.1+build.5` (version).
 
@@ -555,8 +558,9 @@ doc.remove('rate')
 twin = doc.clone()             # a copy that's its own, sealed the same, with the same functions and settings
 ```
 
-A `Doc` is safe to share across threads: calls run one at a time (another thread's call waits its turn), and a running
-call releases the GIL, so other threads go on (Ex. a server in the same process answering the call's `Http.fetch`). A
+A `Doc` is safe to share across threads: a running call releases the GIL, so other threads go on (Ex. a server in the
+same process answering the call's `Http.fetch`), and it lets go of the document while it waits (on the network or a
+timer), so other threads' calls on it run meanwhile. Between waits a call has the document to itself. A
 `doc.lib` function runs with the GIL on the calling thread and can call other documents, but not back into the one that
 called it (that raises). Type stubs ship in the package.
 

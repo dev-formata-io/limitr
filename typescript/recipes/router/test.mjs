@@ -114,6 +114,26 @@ policy: {
     }
 }`;
 
+/** Two calls a minute; a refusal says when the next one can go (`retry_after`, in seconds), from the meter's next reset. */
+const LIMITED = `
+policy: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: { chat: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } } } }
+    router: {
+        fn before(call: obj) -> unknown {
+            if (call.policy.allow(call.customer, 'chat', 1)) return null;
+            const wait = call.policy.resets(call.customer, 'chat') - Time::now();
+            {'message': 'two calls a minute', 'retry_after': Num::ceil(wait as s) as int}
+        }
+    }
+}`;
+
+/** The same limit refused as a rate limit (`kind: 'rate_limit'`): the SDK gets the provider's 429, not a 403. */
+const RATE_LIMITED = LIMITED.replace("as int}", "as int, 'kind': 'rate_limit'}");
+
+/** One call a second, refused as a rate limit: an SDK that retries waits out `retry-after` and the call goes through. */
+const EVERY_SECOND = RATE_LIMITED.replace('value: 2', 'value: 1').replace('reset_inc: 1min', 'reset_inc: 1s');
+
 /** A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`. */
 async function setup(source, customers, init = {}) {
     const policy = await Limitr.new(source);
@@ -253,10 +273,10 @@ await test("a refusal is each SDK's permission error, and the provider is never 
         ['openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'],
         ['openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens'],
     ]) {
-        const api = await fakeAPI({ output: 700 });
+        const api = await fakeAPI({ input: 10, output: 900 });
         const { router } = await setup(BUDGET, ['acme'], { hosts: { [provider]: [api.host] } });
         const url = base(adapter, api.url);
-        await call(adapter, url, router, model, { [limit]: 1000 }); // $0.002 + $0.007: $0.001 left
+        await call(adapter, url, router, model, { [limit]: 1000 }); // $0.00002 + $0.009: about $0.001 left
         await call(adapter, url, router, model, { [limit]: 1000 }); // capped to what's left
         assert.ok(JSON.stringify(api.requests[1].params).match(/"max_(output_|completion_)?tokens":(\d+)/)[2] < 100, `${adapter}: capped`);
         await assert.rejects(call(adapter, url, router, model, { [limit]: 1000 }), (error) => {
@@ -268,6 +288,80 @@ await test("a refusal is each SDK's permission error, and the provider is never 
         assert.equal(api.requests.length, 2, `${adapter}: the refused call never reached the provider`);
         api.close();
     }
+});
+
+await test("a refusal can say when to try again, and the SDK's error carries retry-after", async () => {
+    for (const [adapter, provider, model] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
+        ['openai', 'openai', 'gpt-6.2-sol'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol'],
+    ]) {
+        const api = await fakeAPI();
+        const { router } = await setup(LIMITED, ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        await call(adapter, url, router, model);
+        await call(adapter, url, router, model);
+        await assert.rejects(call(adapter, url, router, model), (error) => {
+            const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+            assert.ok(error instanceof sdk.PermissionDeniedError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /two calls a minute/);
+            const wait = Number(error.headers?.get?.('retry-after') ?? error.headers?.['retry-after']);
+            assert.ok(wait > 0 && wait <= 60, `${adapter}: retry-after within the minute (${wait})`);
+            return true;
+        });
+        assert.equal(api.requests.length, 2, `${adapter}: the refused call never reached the provider`);
+        api.close();
+    }
+});
+
+await test("a rate limit refusal is the SDK's rate limit error, with retry-after", async () => {
+    for (const [adapter, provider, model] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
+        ['openai', 'openai', 'gpt-6.2-sol'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol'],
+    ]) {
+        const api = await fakeAPI();
+        const { router } = await setup(RATE_LIMITED, ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        await call(adapter, url, router, model);
+        await call(adapter, url, router, model);
+        await assert.rejects(call(adapter, url, router, model), (error) => {
+            const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+            assert.ok(error instanceof sdk.RateLimitError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /two calls a minute/);
+            const wait = Number(error.headers?.get?.('retry-after') ?? error.headers?.['retry-after']);
+            assert.ok(wait > 0 && wait <= 60, `${adapter}: retry-after within the minute (${wait})`);
+            return true;
+        });
+        assert.equal(api.requests.length, 2, `${adapter}: the refused call never reached the provider`);
+        api.close();
+    }
+});
+
+await test("an SDK that retries waits out a rate limit refusal, and the call goes through", async () => {
+    const api = await fakeAPI();
+    const { router, events } = await setup(EVERY_SECOND, ['acme'], { hosts: { anthropic: [api.host] } });
+    const client = new Anthropic({ apiKey: 'sk-request', baseURL: api.url, fetch: router.fetch, defaultHeaders: { 'x-limitr-customer': 'acme' }, maxRetries: 2 });
+    const ask = () => client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'Hi' }] });
+    await ask();
+    const started = Date.now();
+    const answer = await ask();
+    assert.ok(answer.content.length > 0, JSON.stringify(answer));
+    assert.ok(Date.now() - started < 5000, `retried within the wait (${Date.now() - started} ms)`);
+    assert.equal(api.requests.length, 2, 'the refused try never reached the provider');
+    assert.deepEqual(events.map((event) => event.outcome), ['ok', 'refused', 'ok']);
+    api.close();
+});
+
+await test("with no policy and no customer, a call through the SDK is for the 'default' customer", async () => {
+    const api = await fakeAPI();
+    const { router, events } = await setup(undefined, [], { hosts: { anthropic: [api.host] } });
+    const client = new Anthropic({ apiKey: 'sk-request', baseURL: api.url, fetch: router.fetch, maxRetries: 0 });
+    const message = await client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'Hi' }] });
+    assert.ok(message.content.length > 0, JSON.stringify(message));
+    assert.deepEqual(events.map((event) => [event.customer, event.outcome]), [['default', 'ok']]);
+    assert.ok(events[0].cost > 0, 'priced from the catalog');
+    api.close();
 });
 
 await test("token counting through the SDK is answered by the router, and the provider isn't called", async () => {

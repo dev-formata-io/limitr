@@ -42,7 +42,7 @@ It prints:
 
 ```text
 valid: (True, '')
-invalid: A credit named "requests" does not exist in this policy
+invalid: A credit named "requests" does not exist in this policy (or its exchange table)
 unknown customer: False
 unknown entitlement: False
 ```

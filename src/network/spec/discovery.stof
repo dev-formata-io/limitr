@@ -15,9 +15,6 @@
 //
 
 //
-// The reference state operator: any policy can be one (policy.network.service), and its network key is the
-
-//
 // The discovery role: an index of providers' signed manifests. A provider lists itself (its manifest, signed by its
 // own key, so an index can't forge or change one) as public or private (to some keys, or to subjects its operator
 // identified); anyone searches with a signed message, so the index knows who's asking and shows private listings

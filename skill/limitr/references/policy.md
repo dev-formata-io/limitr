@@ -32,8 +32,16 @@ Limitr repo. `!` marks a field that can't be null. Number fields typed `float | 
 | `overhead_cost` | float | 0 | Your provider cost per unit, in runes. Must be >= 0. |
 | `pricing_model` | str! | `'flat'` | `flat`, `tiered`, `volume`, or `stairstep`. |
 | `price` | Price | null | Flat price per unit. Must be null for the other models. |
-| `tiers` | list | null | `PriceTier`s for tiered, volume, and stairstep. Sorted and checked by `valid()`. |
+| `tiers` | list | null | `PriceTier`s for tiered, volume, and stairstep. Sorted by `up_to` and checked by `valid()`: exactly one open-ended tier (`up_to` null, last), and no two tiers with the same `up_to`. |
 | `stof_units` | str! | `'float'` | Stof units meters keep (Ex. `'MB'`, `'s'`). `'float'` means no conversion. |
+| `from_exchange` | bool | false | Set on a credit made from the exchange table (below); a cap in it counts every convertible credit. |
+
+A currency in the exchange table (`usd` is always there) is a credit without declaring one: a limit or topup with
+`credit: 'usd'` makes the `usd` credit (label `USD`, unit `usd`) when the policy is checked, and so does a customer
+override in one (`create_customer_override`). Ex. a model budget: `spend: { limit: { credit: 'usd', value: 5 } }`,
+metered with the router's `call.cost` (USD). A policy loaded without validation (`validate: false`) still meters and
+caps `usd` (pricing goes through the exchange pair), but has no `usd` credit entry until one of those makes it, so
+`credit('usd')` is null and events carry no label for it.
 
 Function: `overhead(units: float, context?: obj) -> float`, the provider overhead in runes for `units` (default
 `units * overhead_cost`). Override it in the policy for per-call or changing costs. Pricing helpers (used by the
@@ -73,7 +81,7 @@ A pair says one unit is `value` units of `currency`. Conversions follow pairs un
 (which converts through its price). `valid()` rejects pairs that can't reach runes. At runtime,
 `set_exchange_pair(name, value, currency)` adds or replaces a pair (refused, with nothing changed, if it doesn't reach
 runes) and `remove_exchange_pair(name)` removes one. `get_pair(c)` is the lookup, so a policy can also override it
-for live rates.
+for live rates. Any pair can be a limit's or topup's credit without a `credits` entry (see Credit).
 
 ## Plan
 
@@ -288,9 +296,9 @@ the engine's version with `self.<name><Limitr>(...)`:
 Limitr MyLimitr: {
     list paused: []   // customers to refuse before the engine looks at the call
 
-    fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false) -> bool {
+    fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false, detail: bool = false) -> bool | map {
         if (self.paused.contains(id)) return false;
-        self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force)
+        self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force, detail)
     }
 }
 

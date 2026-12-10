@@ -14,15 +14,14 @@
 // limitations under the License.
 //
 
-package: {
-    name: 'limitr'
-    version: 0.9.0
-    authors: ['CJ Cummings <cj@formata.io>']
-    description: 'Embedded policy engine for usage, seats, and credits.'
-    license: 'Apache-2.0'
-    repository: 'https://github.com/dev-formata-io/limitr'
-    homepage: 'https://docs.stof.dev'
-}
+
+name: 'limitr'
+version: 0.9.0
+authors: ['CJ Cummings <cj@formata.io>']
+description: 'Embedded policy engine for usage, seats, and credits.'
+license: 'Apache-2.0'
+repository: 'https://github.com/dev-formata-io/limitr'
+homepage: 'https://limitr.dev'
 import: ['src/mod.stof', 'src/network/mod.stof', 'src/router/mod.stof']
 
 // What `stof pkg` puts in limitr.pkg (paths are regexes): the engine and this file, not the SDKs.

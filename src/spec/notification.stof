@@ -27,20 +27,21 @@ Notifications: {
         for (const pair in self.fields()) {
             const note = pair[1];
             if (typeof note == 'obj') {
-                note as Notification;
-                if (note.matches(type, event)) {
-                    let func = note.fire;
+                // not cast to Notification: that would replace a note's own type (and its matches and fire)
+                if (?note.matches(type, event) == true) {
+                    // its own fire, or its type's (called on the note either way, so `self` is the note)
+                    const func = note.fire ?? note.prototype()?.fire;
                     if (typeof func == 'fn') {
                         const count = func.params().len();
                         if (count == 2) {
-                            if (func.is_async()) handles.push_back(func(pair[0], event));
-                            else func(pair[0], event);
+                            if (func.is_async()) handles.push_back(note.fire(pair[0], event));
+                            else note.fire(pair[0], event);
                         } else if (count == 1) {
-                            if (func.is_async()) handles.push_back(func(event));
-                            else func(event);
+                            if (func.is_async()) handles.push_back(note.fire(event));
+                            else note.fire(event);
                         } else if (count == 0) {
-                            if (func.is_async()) handles.push_back(func());
-                            else func();
+                            if (func.is_async()) handles.push_back(note.fire());
+                            else note.fire();
                         }
                     } else {
                         handles.push_back(<Event>.send(pair[0], event));
@@ -58,8 +59,8 @@ Notifications: {
  * Notification observer.
  */
 Notification: {
-    /// Matches limitr event?
-    /// Type is either 'meter-limit', 'meter-overage', or 'meter-changed'.
+    /// Does this note fire for a Limitr event? `type` is the event's name (Ex. 'meter-limit', 'meter-overage',
+    /// 'meter-changed', 'meter-governed', 'cap-limit').
     fn matches(type: str, event: obj) -> bool {
         // OVERRIDE THIS
         false

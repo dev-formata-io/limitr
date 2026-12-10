@@ -87,7 +87,6 @@ Limitr policy: {
                 { up_to: 4000, price: { amount: 0.0001 } },
                 { price: { amount: 0.0004 } },
                 { up_to: 8000, price: { amount: 0.0002 } },
-                { price: { amount: 0.0005 } },
             ]
         }
     }
@@ -266,7 +265,6 @@ fn valid_policy() {
     assert_eq(self.policy.credits.tiered_token.tiers.front().up_to, 4000);
     assert_eq(self.policy.credits.tiered_token.tiers.back().up_to, null);
     assert_eq(self.policy.credits.tiered_token.tiers.back().price.amount, 0.0004);
-    //pln(stringify('yaml', self.policy.credits.tiered_token));
 }
 
 #[test]
@@ -479,4 +477,26 @@ fn org_scope_entitlements() {
     assert_not(self.policy.increment('free_user_1', 'seats'));
     assert_not(self.policy.increment('free_user_2', 'seats'));
     assert_not(self.policy.increment('free_org', 'seats'));
+}
+
+#[type]
+/// A notification with a type of its own: it keeps it (and its matches and fire) when Limitr uses it.
+TypedNote: {
+    count: 0
+    fn matches(type: str, event: obj) -> bool { event.entitlement == 'seats' }
+    fn fire(event: obj) { self.count += 1; }
+}
+
+#[test]
+/// A notification with its own type keeps it: Limitr calls its matches and fire, and doesn't cast it to Notification.
+fn notifications_keep_their_own_type() {
+    using policy = new Limitr {};
+    parse("credits: { seat: { label: 'Seat' } } plans: { p: { default: true, entitlements: { seats: { limit: { credit: 'seat', value: 5 } } } } }", policy);
+    assert(policy.valid(), <LimitrValidation>.error_message);
+    const note = new TypedNote {} on policy;
+    policy.set_notification('typed', note);
+    policy.create_customer('typed_note');
+    assert(policy.increment('typed_note', 'seats'));
+    assert(note.instance_of('TypedNote'), 'still a TypedNote');
+    assert(note.count >= 1, 'its fire ran');
 }

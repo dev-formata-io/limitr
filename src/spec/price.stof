@@ -20,7 +20,7 @@ Price: {
     /// Optional ID of this price (open to interpretation).
     str id: null;
 
-    #[schema((target: obj, target_val:float): bool => target_val >= 0 ? true : <LimitrValidation>.error(`Price cannot have a negative amount: ${target.label()}`))]
+    #[schema((target_val: float): bool => target_val >= 0 ? true : <LimitrValidation>.error(`A price can't have a negative amount: ${target_val}`))]
     /// The amount to charge, using Limitr runes (in runes, default 1 rune = 1 usd).
     float! amount: 0;
 }
@@ -28,7 +28,7 @@ Price: {
 
 #[type]
 PriceTier: {
-    /// Upper bound for this tier, exclusive (null = infinity, must be last tier).
+    /// Upper bound for this tier, inclusive (null = infinity, must be last tier).
     float up_to: null;
 
     #[schema((target_val: obj): bool => <Price>.schemafy(target_val))]

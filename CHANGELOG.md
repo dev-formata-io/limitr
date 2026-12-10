@@ -29,11 +29,29 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   them. A key given here goes only to its provider's hosts (the catalog's, or `hosts`), and wins over the one an SDK's
   request carries there; anywhere else, the request's own key is used, for that host only. `router.catalog()` gives
   the catalog as plain data (providers, models, and prices), the policy's entries over the bundled ones.
+- **Input estimates learn from the provider:** where a model's input count is an estimate (Ex. Claude's), the router
+  corrects it by what the provider reported for earlier calls to the model: a fixed part (its framing) plus a share
+  of the estimate, fit from five running sums per model and kept across policy updates. So `call.input`,
+  `call.cap(...)` and `call.worst_case()` have the framing right after a model's first call and are within a few
+  percent after calls of a couple of sizes, and a budget that caps and holds stays within it. `count: 'api'` on a provider still counts
+  exactly from the first call.
+- **Currencies are credits:** a limit or topup can use a currency from the exchange table (`usd` is always there, or
+  a pair the policy adds, Ex. `euro`) as its credit without declaring it: `spend: { limit: { credit: 'usd', value: 5
+  } }`. The credit is made when the policy is checked or an override uses it (label `USD`, `from_exchange: true`),
+  and a cap in it still counts every credit that converts into it, as before.
+- **The `default` customer:** a call that names no customer (no header, option, request metadata, or
+  `router.customer`) is for `default`, made on the policy's default plan the first time a call needs it. So
+  `Limitr.new()` and `limitr.router()`, with no policy and no customers, report every call through a provider's SDK
+  (its `router-call` event: tokens, cost, and outcome). A customer a call names is never made for it.
 - **`policy.router`:** the router's section of a policy. Settings: a default `customer` and `feature`, what to do with
-  a model the catalog doesn't have (`unknown: 'refuse'`, the default, or `'price'` at `unknown_prices`), a
+  a model the catalog doesn't have (`unknown: 'refuse'`, the default, `'price'` at `unknown_prices`, or `'reported'`
+  at the cost its provider reports), a
   `vendor_plan` that gives each provider a vendor customer (`vendor:anthropic`) for limits and analytics across every
   customer, `catalog` entries over the bundled ones (Ex. a negotiated rate), and `content` (off by default). Hooks:
-  `before(call)` returns a reason to refuse, `after(call)` settles, and `error(call)` releases what `before` held;
+  `before(call)` returns a reason to refuse (or `{message, retry_after}`, so the caller learns when to try again: a
+  `retry-after` header on the 403 a provider's SDK gets; add `kind: 'rate_limit'` and it's the provider's 429
+  instead, which SDKs retry on their own after that wait), `after(call)` settles, and `error(call)` releases what
+  `before` held;
   `before` is always followed by one of the other two, even across a policy update: a call that's open when one
   arrives (Ex. a stream) finishes under the hooks it started with. Each hook gets the call: `customer`, `vendor`, `feature`,
   `provider`, `model`, its counted `input`, the catalog `entry`, and after it, `usage` and `cost` in USD, with helpers
@@ -41,7 +59,8 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   allows every call. Limitr Cloud loads, checks, and updates the section like any other part of the policy, and keeps
   each policy's providers across an update.
 - **The `router-call` event:** one per call when it's over, with who, what, tokens, cost in USD, time, and how it
-  ended (`ok`, `refused`, `error`, `cancelled`). It carries no prompt or answer text unless the policy sets
+  ended (`ok`, `refused`, `error`, `cancelled`), and how its cost was found (`priced_by`: `catalog`, `reported`, or
+  `unknown_prices`). It carries no prompt or answer text unless the policy sets
   `router.content: true`.
 - **The model catalog (`src/router/catalog`):** one file per provider with everything about it: its adapter, URL,
   hosts, key name, and models with prices in USD per million tokens (cache reads and writes, long-prompt `tiers`, and
@@ -60,8 +79,15 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   - **DeepSeek:** V4.1 Flash and V4 Pro, at half price outside its peak hours (a price that's a function of the
     time). Its Anthropic-format API is priced as DeepSeek too.
   - **Groq:** GPT OSS 120B and 20B.
-  - **Mistral, Cerebras, Together AI, Fireworks AI, and OpenRouter:** how to reach them (URL, hosts, key), with no
-    models yet: their calls follow the policy's unknown-model setting, or its own catalog entries.
+  - **Mistral:** Mistral Large 4 and Small 4, found by their aliases too (Ex. `mistral-large-latest`).
+  - **Cerebras:** GPT OSS 120B and Qwen 3.8 27B, at its Developer tier prices.
+  - **Together AI and Fireworks AI:** their most used serverless models (GLM 5.3 and 5.3 Flash, DeepSeek V4.1 Flash,
+    Kimi K3 and K3.1 Pro, and Qwen3.6 Plus on Together, MiniMax M3 on Fireworks), with cache reads. Their other
+    models follow the policy's unknown-model setting, or its own catalog entries.
+  - **OpenRouter:** priced by the cost it reports with each call (`reports_cost`), so every model it has works with
+    `unknown: 'reported'` and no catalog entries (with your own provider key on OpenRouter, the figure is only its
+    fee).
+  - **Model aliases:** a model can list `aliases`, other names it's found by (a dated ID, a '-latest').
   - **Ollama, vLLM, and LM Studio** on this machine: no key, and every model free.
 
   The catalog has a version, and a policy whose catalog is another major version than the router reads is refused.
@@ -74,8 +100,8 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
 
 - **Events whose value is a map reach the app as JSON text**, like events whose value is an object (they arrived as
   a JavaScript `Map` or a Python `dict`). The engine's own events are objects, so they're unchanged.
-- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.3` and the Python SDK on `stof>=0.14.3,<0.15`,
-  and the engine is compiled with the stof CLI 0.17.3. The engine and the SDK APIs are unchanged, and every existing
+- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.4` and the Python SDK on `stof>=0.14.4,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.4. The engine and the SDK APIs are unchanged, and every existing
   test passes as before. What the SDKs get from Stof:
   - **Faster decisions:** Stof 0.13's runtime is 2 to 3 times faster on most benchmarks, with collections in about half
     the memory; 2,000 Limitr decisions went from 2.5 s to 1.3 s.
@@ -84,6 +110,12 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   - **Calls side by side (0.14.3):** a Python call lets go of the engine while it waits on the network, so one
     `Limitr` serves model calls from many threads at once (a router's streams don't wait for each other), and calls on
     one engine in either SDK are whole between their waits.
+  - **Waits that wake on events (0.14.4):** a call waiting on the network or a timer sleeps until it's ready, with
+    nothing polling, and JavaScript hands the engine straight to the next waiting call while still giving the event
+    loop a turn at least every 10 ms. 100 streams at once through `router.fetch` (200 chunks each, 10 ms apart) went
+    from 111 s to about 15 s.
+  - **Rate limit refusals (0.14.4):** a `before` refusal with `kind: 'rate_limit'` reaches a provider's SDK as its
+    429, which the SDK retries on its own.
 - **Two Stof changes can affect a policy's own Stof code** (its functions, not its fields), as of Stof 0.13; the
   engine itself needed no change:
   - **Indexing is by key:** `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`, so `m[0]` on a map or an object is
@@ -101,6 +133,58 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   new `router.bstf`); Stof reads the compressed format under the `bstf` name.
 - **The Stof package (`limitr.pkg`, `stof add`) includes the Router module.**
 - **The Python skill says Python 3.9+,** as the package requires (it said 3.8+).
+
+### Fixed
+
+Found in a review of all of Limitr's Stof, each with a test that fails without its fix.
+
+- **Limitr Network:**
+  - A revoked or cancelled voucher stays ended: an update with a higher `seq` can't bring it back, at the provider or
+    at its state operator.
+  - An ended or expired voucher is refused on every route, including routes nothing meters.
+  - The replay window is by request number: a number that came early can't be accepted again once later numbers
+    pass it.
+  - With a strict state operator, the adjust a refused claim carried (what earlier requests spent beyond what they
+    held) is settled with the refusal, not sent again and counted twice, and the refusal's receipt is current.
+  - A refused `connect()` (Ex. a reconnect) or `update()` leaves the connection as it was. A granted reconnect
+    cancels the old voucher at the provider.
+  - A URL with user info (`http://localhost:x@elsewhere.example`) isn't taken as this machine.
+  - A namespaced operator role (`acme.com/audit`) stays one name in the signed terms.
+  - A provider's logic that's only checked (by `valid()`, and by a consumer before it signs a voucher) is sealed with
+    nothing it can reach right after it's parsed (`<Network>.confine`). Unsealed, its functions were found by
+    attribute while it was checked, so Ex. a `#[limitr_valid]` or `#[network-receipt]` function in a provider's logic
+    could run for the consumer, with the consumer's access.
+  - A request whose `max` isn't a number, or a message with no `issued` time, is refused rather than failing.
+- **The engine:**
+  - A call the hard limit refuses takes none of the governor's tokens.
+  - `create_customer_override` copies every field of the current limit it doesn't set (its governor, `minimum`,
+    `grants_apply`, and `hard_trailing` were dropped), and `increment` defaults to 1.
+  - A notification with a type of its own keeps it: its `matches` and `fire` (its own or its type's) are called, and
+    it isn't cast to `Notification`.
+  - A negative price makes `valid()` return false with a message, not throw.
+  - Pricing tiers must each cover their own range: `valid()` refuses more than one open-ended tier (`up_to` null) or
+    two tiers with the same `up_to`, instead of quietly dropping or keeping one. A policy that had them needs them
+    fixed.
+  - A spend cap's ceiling is in its own credit's units: it was read in the units of the entitlement's credit, so Ex. a
+    $2.50 cap on a credit counted in whole units (`stof_units: 'int'`) stopped calls at $2. `Cap.ceiling(policy)` gives
+    it, and `Cap.remaining(policy)` takes the policy in place of the units.
+  - Grants in a credit with no price follow `expires_first`.
+  - A call the governor refuses isn't added to the meter's history: the history is usage, so `rate()`, the EWMA, and
+    `projected_exhaustion` don't count demand that never ran (a client retrying in a loop made the limit look closer
+    than it was). The refused amount is still in the governor event (`governor.requested`).
+  - Margin revenue prices overage through an exchange pair, as events do.
+  - `value(id, entitlement, percent = true)` is null for an entitlement with no limit (Ex. a flag), not an error.
+  - `create_customer` on an existing ID drops its old metadata, and changes its plan the way `set_customer_plan`
+    does. `set_customer_refs` sends `customer-set`.
+  - `acceleration()` compares the two most recent intervals.
+  - An event's object is dropped even when a handler throws, and an event skips a handler whose object was dropped
+    while it was on its way.
+- **The Router:**
+  - A policy update that doesn't check out changes nothing: the router keeps its hooks.
+  - A hook that sends a call to another model has it priced and reported as that model.
+  - `unknown_prices`, and a policy catalog's models, need an input and an output price, and `vendor_plan` must be a
+    plan in the policy.
+  - Hosts the app gave (`set_hosts`) stay through a policy update.
 
 ## 0.8.10
 

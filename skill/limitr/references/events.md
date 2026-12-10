@@ -82,7 +82,7 @@ scoped entitlement), that holder also gets a `customer-set`.
 
 | Event | Payload | From |
 |---|---|---|
-| `customer-set` | the Customer | create, set, plan change, overrides, gives and takes, rules, alt IDs, caps, included topups |
+| `customer-set` | the Customer | create, set, plan change, refs, overrides, gives and takes, rules, alt IDs, caps, included topups |
 | `customer-removed` | the Customer | `delete_customer` |
 | `customer-plan-changed` | `previous_plan`, `new_plan`, `customer` | `set_customer_plan` |
 | `customer-topup-granted` | `customer`, `topup_name`, `plan_name`, `topup` | `apply_customer_topup` |

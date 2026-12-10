@@ -100,7 +100,7 @@ Limitr: {
      * Is this a valid policy?
      */
     fn valid() -> bool {
-        ?<LimitrValidation>.error('');
+        <LimitrValidation>.error('');
         for (const pair in self.credits.fields()) {
             const credit: Credit = pair[1];
             if (!<Credit>.schemafy(credit)) return <LimitrValidation>.error_message != '' ? false : <LimitrValidation>.error(`Credit "${pair[0]}" is not valid`);
@@ -288,7 +288,7 @@ Limitr: {
             // `force` records usage that already happened (Ex. settle()): caps, grants coverage, and the
             // governor can't stop it, and it is metered past a hard limit like a soft one.
             if (!force && value > 0 && credit_name != null) {
-                const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, gate_value, gate_overage, cap_extras, stof_units, true, position);
+                const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, gate_value, gate_overage, cap_extras, true, position);
                 if (denied != null) {
                     if (event) await self.send_cap_limit(denied, caller, entitlement, new {
                         value: meter_value, limit: limit_value, diff: value,
@@ -307,7 +307,7 @@ Limitr: {
                     const diff_position = position + (gate_value - diff);
                     const diff_overage_position = billable + max(0, max(0, gate_overage) - diff_overage);
                     if (diff > 0) { // will be overage even in the case of fully used grants
-                        const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, diff, diff_overage, cap_extras, stof_units, false, diff_position, diff_overage_position);
+                        const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, diff, diff_overage, cap_extras, false, diff_position, diff_overage_position);
                         if (denied != null) {
                             if (event) await self.send_cap_limit(denied, caller, entitlement, new {
                         value: meter_value, limit: limit_value, diff: value,
@@ -320,7 +320,8 @@ Limitr: {
                 }
             }
 
-            // Governor gate: check rate ceiling before hard limit
+            // Governor gate: check rate ceiling before hard limit (its tokens are taken once the call goes through)
+            let governed = 0;
             if (!force && limit != null && limit.mode == 'hard' && limit.governor_enabled && limit.governor_capacity != null) {
                 if (existing_meter == null) existing_meter = new Meter { started: Time::now() } on customer.meters;
                 customer.meters.insert(entitlement, existing_meter);
@@ -333,8 +334,8 @@ Limitr: {
                 existing_meter.refill_governor(limit.governor_capacity as float, limit.governor_refill_rate);
 
                 if (value > 0 && Num::round(value, 9) > Num::round(existing_meter.governor_tokens, 9)) {
-                    // Governor deny — fire new event, record history, return false
-                    existing_meter.push_history(value, limit.ewma_alpha ?? 0.2);
+                    // Governor deny: nothing was used, so the meter's history (its rate and projections) stays as it
+                    // was; the refused demand is in the event
                     if (event) {
                         const event_value = new {
                             meter: new { value: meter_value, limit: limit_value, overhead: overhead_base },
@@ -357,8 +358,7 @@ Limitr: {
                     return detail ? self.decision(false, 'governor', id, entitlement, value, map(('available', Num::round(existing_meter.governor_tokens, 9)))) : false;
                 }
 
-                // Consume tokens
-                if (value > 0) existing_meter.governor_tokens -= value;
+                if (value > 0) governed = value;
             }
 
             // check to see if the new value is valid (bounded by limit). The call's own fit decides its
@@ -516,6 +516,9 @@ Limitr: {
                 }
             }
 
+            // the governor's tokens, like cap room below, only for a call that goes through
+            if (valid && governed > 0) existing_meter.governor_tokens -= governed;
+
             // Cap commit: only now that the entitlement-side outcome is final
             // do we actually advance cap meter_values. A call that the cap
             // gate above already allowed but that failed for an unrelated
@@ -525,7 +528,7 @@ Limitr: {
                 const changed_caps = [];
                 // overhead with no units (Ex. a failed call that still cost) only moves overhead caps
                 const overhead_only = value == 0 && call_overhead != 0 ? call_overhead : null;
-                const crossings = caller.check_and_apply_caps(self, entitlement, credit_name, credit_overhead, value, cap_overage, cap_grant_applied, cap_extras, stof_units, position, changed_caps, force, overhead_only);
+                const crossings = caller.check_and_apply_caps(self, entitlement, credit_name, credit_overhead, value, cap_overage, cap_grant_applied, cap_extras, position, changed_caps, force, overhead_only);
                 await self.send_meter_events(meter_events);
                 if (crossings != null && event) {
                     for (const crossed: Cap in crossings) {
@@ -538,7 +541,7 @@ Limitr: {
                         const notes: Notifications = self.notifications;
                         self.round_event(threshold_event);
                         await notes.handle_event('cap-threshold-crossed', threshold_event);
-                        await <Event>.send_tmp('cap-threshold-crossed', threshold_event);
+                        await <Event>.send('cap-threshold-crossed', threshold_event);   // on scratch: it goes with it
                     }
                 }
 
@@ -650,7 +653,7 @@ Limitr: {
             const cap_extras = self.shared_caps_for(caller);
             for (const ec in ephemeral_caps) cap_extras.push_back(ec);
             if (value > 0 && credit_name != null) {
-                const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, gate_value, gate_overage, cap_extras, stof_units, true, position);
+                const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, gate_value, gate_overage, cap_extras, true, position);
                 if (denied != null) return detail ? self.decision(false, 'cap', id, entitlement, value, self.cap_detail(denied, caller)) : false;
             }
             if (limit != null && limit.grants_apply) {
@@ -661,7 +664,7 @@ Limitr: {
                     const diff_position = position + (gate_value - diff);
                     const diff_overage_position = billable + max(0, max(0, gate_overage) - diff_overage);
                     if (diff > 0) { // will be overage even in the case of fully used grants
-                        const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, diff, diff_overage, cap_extras, stof_units, false, diff_position, diff_overage_position);
+                        const denied: Cap = caller.denying_cap(self, entitlement, credit_name, gate_rate, diff, diff_overage, cap_extras, false, diff_position, diff_overage_position);
                         if (denied != null) return detail ? self.decision(false, 'cap', id, entitlement, value, self.cap_detail(denied, caller)) : false;
                     }
                 }
@@ -946,7 +949,10 @@ Limitr: {
      * Returns null if the entitlement doesn't exist.
      */
     fn value(id: str!, entitlement: str!, percent: bool = false, grants: bool = true) -> float {
-        if (percent) return 100 - self.remaining(id, entitlement, true, grants);
+        if (percent) {
+            const remaining = self.remaining(id, entitlement, true, grants);
+            return remaining != null ? 100 - remaining : null;   // null: no limit to be a percent of (Ex. a flag)
+        }
         const pair = self.customer_entitlement(id, entitlement);
         if (pair != null) {
             const customer = pair[0];
@@ -1141,7 +1147,7 @@ Limitr: {
 
     /**
      * Estimated time until a customer exhausts their entitlement at the current rate of consumption.
-     * Returns a future ms timestamp, or null if there is no consumption history,
+     * Returns how long that is (a duration, from now), or null if there is no consumption history,
      * the rate is zero, or no meter exists yet.
      * Uses the current rate from the meter's ring buffer — meaningful after at least
      * two allow() calls have been made.
@@ -1351,11 +1357,17 @@ Limitr: {
             if (existing != null) {
                 existing.type = type;
                 existing.label = label;
-                existing.plan = plan;
                 existing.refs = refs ?? [];
                 if (meta != null) {
+                    if (existing.metadata != null) existing.remove('metadata');   // the old object goes with its field
                     existing.metadata = meta;
                     meta.move(existing);
+                }
+                if (existing.plan != plan) {
+                    // a plan change does what set_customer_plan does (meters, included topups, its event); refs alone
+                    // ('') decide the plan by themselves
+                    if (plan == '') existing.plan = plan;
+                    else self.set_customer_plan(id, plan);
                 }
                 await <Event>.send('customer-set', existing);
                 return existing;
@@ -1472,7 +1484,7 @@ Limitr: {
                     const entitlement = pair[0];
                     const met: Meter = pair[1];
                     // prev plan must include the entitlement to prevent ancient syncs
-                    if (prev.entitlements.get(entitlement) != null && met.started < now) {
+                    if (prev.entitlements.get(entitlement) != null && met.started != null && met.started < now) {
                         now = met.started;
                     }
                 }
@@ -1503,11 +1515,12 @@ Limitr: {
             sub.update_topup_plan_grants(self, pn);
 
             await <Event>.send('customer-set', sub);
-            await <Event>.send_tmp('customer-plan-changed', new {
+            using payload = new {
                 previous_plan: prev != null ? prev.name : null,
                 new_plan: plan,
                 customer: sub,
-            });
+            };
+            await <Event>.send('customer-plan-changed', payload);
             return true;
         }
         false
@@ -1535,10 +1548,12 @@ Limitr: {
     /**
      * Set customer refs for this customer ID.
      */
-    fn set_customer_refs(id: str!, refs: list!) -> bool {
+    fn set_customer_refs(id: str!, refs: list!, event: bool = true) -> bool {
         const sub = self.customer(id);
-        if (sub != null) sub.refs = refs;
-        sub != null
+        if (sub == null) return false;
+        sub.refs = refs;
+        if (event) await <Event>.send('customer-set', sub);   // refs decide its plan, scope, and shared caps
+        true
     }
 
 
@@ -1592,7 +1607,8 @@ Limitr: {
         customer.sync_rule_caps(self);
         if (event) {
             await <Event>.send('customer-set', customer);
-            await <Event>.send_tmp('customer-rules-set', new { customer, rules: names, previous });
+            using payload = new { customer, rules: names, previous };
+            await <Event>.send('customer-rules-set', payload);
         }
         true
     }
@@ -1680,19 +1696,27 @@ Limitr: {
 
         // Create the limit
         if (reset_inc != null && reset_sch != null) return null; // mutually exclusive
+        // what isn't given copies the current limit: every field of it (Ex. its governor, minimum, and grants_apply)
         const limit = new Limit {
             credit: credit ?? existing_limit?.credit ?? '',
             mode: mode ?? existing_limit?.mode ?? 'hard',
+            hard_trailing: existing_limit?.hard_trailing ?? false,
+            grants_apply: existing_limit?.grants_apply ?? true,
             value: value ?? existing_limit?.value ?? 0,
-            increment: increment ?? existing_limit?.increment ?? 0,
+            increment: increment ?? existing_limit?.increment ?? 1,
+            minimum: existing_limit?.minimum,
             resets: (reset_sch ?? existing_limit?.reset_sch) != null || (resets ?? existing_limit?.resets ?? false), // a schedule means it resets
             reset_inc: reset_inc ?? existing_limit?.reset_inc,
             reset_sch: reset_sch ?? existing_limit?.reset_sch,
             override_expires_on: expires ?? existing_limit?.override_expires_on,
+            governor_enabled: existing_limit?.governor_enabled ?? false,
+            governor_capacity: existing_limit?.governor_capacity,
+            governor_refill_rate: existing_limit?.governor_refill_rate,
+            ewma_alpha: existing_limit?.ewma_alpha ?? 0.2,
         };
 
         // Make sure a credit exists for this override (need to know what we're tracking)
-        if (limit.credit == '' || self.credit(limit.credit) == null) {
+        if (limit.credit == '' || self.credit_or_currency(limit.credit) == null) {
             drop(limit);
             return null;
         }
@@ -1739,12 +1763,13 @@ Limitr: {
         }
         customer.give(entitlement, from.name, expires);
         await <Event>.send('customer-set', customer);
-        await <Event>.send_tmp('customer-entitlement-given', new {
+        using payload = new {
             customer,
             entitlement,
             plan: from.name,
             expires_on: expires,
-        });
+        };
+        await <Event>.send('customer-entitlement-given', payload);
         true
     }
 
@@ -1759,11 +1784,12 @@ Limitr: {
         if (customer == null) return false;
         customer.take(entitlement, expires);
         await <Event>.send('customer-set', customer);
-        await <Event>.send_tmp('customer-entitlement-taken', new {
+        using payload = new {
             customer,
             entitlement,
             expires_on: expires,
-        });
+        };
+        await <Event>.send('customer-entitlement-taken', payload);
         true
     }
 
@@ -1775,10 +1801,11 @@ Limitr: {
         const customer = self.customer(customer_id);
         if (customer == null || !customer.restore(entitlement)) return false;
         await <Event>.send('customer-set', customer);
-        await <Event>.send_tmp('customer-entitlement-restored', new {
+        using payload = new {
             customer,
             entitlement,
-        });
+        };
+        await <Event>.send('customer-entitlement-restored', payload);
         true
     }
 
@@ -1851,12 +1878,13 @@ Limitr: {
                     customer.grants.insert(grant.id, grant);
 
                     // Just the customer-topup-granted event, no customer-set here
-                    await <Event>.send_tmp('customer-topup-granted', new {
+                    using payload = new {
                         customer,
                         topup_name: topup,
                         plan_name: plan.name,
                         topup: top,
-                    });
+                    };
+                    await <Event>.send('customer-topup-granted', payload);
                     return true;
                 }
             }
@@ -1962,8 +1990,10 @@ Limitr: {
         // Infer exchangeable when not explicitly given:
         // - 'rune' (the umbrella/default case) -> true, or the cap would never match anything
         // - a specific named credit -> false, since naming one credit usually means "just this one"
+        // - a currency (a pair in the exchange, Ex. 'usd', even once a limit made it a credit) -> true, like rune
         if (exchangeable == null) {
-            exchangeable = credit == 'rune' || self.credit(credit) == null;
+            const named = self.credit(credit);
+            exchangeable = credit == 'rune' || named == null || named.from_exchange == true;
         }
 
         // An exchangeable cap in a stairstep-priced credit can't be measured: converting other
@@ -1999,7 +2029,8 @@ Limitr: {
         customer.caps.insert(id, cap);
 
         if (events) {
-            await <Event>.send_tmp('customer-cap-added', new { customer, cap });
+            using payload = new { customer, cap };
+            await <Event>.send('customer-cap-added', payload);
             await <Event>.send('customer-set', customer);
         }
         cap
@@ -2041,7 +2072,8 @@ Limitr: {
         cap.last_reset = cap.reset_sch != null ? Time::now() : null;
 
         if (events) {
-            await <Event>.send_tmp('customer-cap-reset', new { customer, cap });
+            using payload = new { customer, cap };
+            await <Event>.send('customer-cap-reset', payload);
             await <Event>.send('customer-set', customer);
         }
         true
@@ -2065,7 +2097,8 @@ Limitr: {
 
         const removed = customer.caps.remove(id, shallow = false);
         if (removed && events) {
-            await <Event>.send_tmp('customer-cap-removed', new { customer, id });
+            using payload = new { customer, id };
+            await <Event>.send('customer-cap-removed', payload);
             await <Event>.send('customer-set', customer);
         }
         removed
@@ -2209,6 +2242,20 @@ Limitr: {
 
 
     /**
+     * The credit named `id`, made from the exchange table when the policy doesn't declare it and `id` is a currency
+     * there (Ex. 'usd'): label 'USD', unit 'usd', `from_exchange`. Null when it's neither (or 'rune').
+     */
+    fn credit_or_currency(id: str!) -> Credit {
+        const declared = self.credit(id);
+        if (declared != null) return declared;
+        if (id == 'rune' || self.exchange.get_pair(id) == null) return null;
+        const made = new Credit { unit: id, label: id.upper(), from_exchange: true } on self.credits;
+        self.credits.insert(id, made);
+        made
+    }
+
+
+    /**
      * Get a credit type for a specific entitlement (that has a limit).
      * ID can be a plan ID or a customer ID.
      */
@@ -2255,7 +2302,10 @@ Limitr: {
         }
 
         if (self.exchange.to_runes(1, name) != null) {
-            if (event) await <Event>.send_tmp('exchange-pair-set', new { name, value, currency, previous_value: old_value, previous_currency: old_currency });
+            if (event) {
+                using payload = new { name, value, currency, previous_value: old_value, previous_currency: old_currency };
+                await <Event>.send('exchange-pair-set', payload);
+            }
             return true;
         }
         if (pair != null) {
@@ -2279,7 +2329,10 @@ Limitr: {
         const value = pair.value;
         const currency = pair.currency;
         if (!self.exchange.remove(name, shallow = false)) return false;
-        if (event) await <Event>.send_tmp('exchange-pair-removed', new { name, value, currency });
+        if (event) {
+            using payload = new { name, value, currency };
+            await <Event>.send('exchange-pair-removed', payload);
+        }
         true
     }
 
@@ -2320,7 +2373,7 @@ Limitr: {
                     let ent_rev = 0;
                     if (current > limit_value) {
                         const overage = (current - limit_value).remove_units();
-                        ent_rev = credit.price_of(overage) ?? 0; // billable units, from the first tier
+                        ent_rev = self.price_units(limit.credit, overage, 0, credit) ?? 0; // billable units (through an exchange pair, when there is one), from the first tier
                     }
                     
                     revenue += ent_rev;
@@ -2422,7 +2475,7 @@ Limitr: {
                     let ent_rev = 0;
                     if (current > limit_value) {
                         const overage = (current - limit_value).remove_units();
-                        ent_rev = credit.price_of(overage) ?? 0; // billable units, from the first tier
+                        ent_rev = self.price_units(credit_name, overage, 0, credit) ?? 0; // billable units (through an exchange pair, when there is one), from the first tier
                     }
                     
                     revenue += ent_rev;
@@ -2452,7 +2505,7 @@ Limitr: {
     /**
      * Set a policy notification observer (overwrites existing if any).
      */
-    fn set_notification(name: str!, note: Notification!) {
+    fn set_notification(name: str!, note: obj!) {
         const old = self.notifications.get(name);
         if (old != null) drop(old);
         note.move(self.notifications);
@@ -2471,7 +2524,7 @@ Limitr: {
             for (const field in tmp.fields()) {
                 const note = field[1];
                 if (typeof note == 'obj') {
-                    self.set_notification(field[0], note as Notification);
+                    self.set_notification(field[0], note);
                 }
             }
         } catch {

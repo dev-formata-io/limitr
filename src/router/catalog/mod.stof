@@ -25,11 +25,13 @@
  *     hosts: ['api.example.com']               // where its key may go, and which requests are priced as it
  *     key: 'example'                           // the key's name (the app gives it: keys: { example: '...' })
  *     free: true                               // (optional) every model costs nothing (Ex. a local server)
+ *     reports_cost: true                       // (optional) its usage says what each call cost, in USD (see router.unknown)
  *     source: 'https://example.com/pricing'    // where the prices come from
  *     checked: '2026-12-07'                    // when they were last checked there
  *     models: {
  *         'example-1': {
  *             label: 'Example 1'
+ *             aliases: ['example-latest']      // (optional) other names it goes by (a dated ID, a '-latest')
  *             context: 1000000                 // the context window, in tokens
  *             max_output: 128000               // (optional) the most output tokens a call can ask for
  *             prices: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }   // USD per million tokens

@@ -31,7 +31,10 @@ Event: {
     async fn send(key: str | list | set, value: unknown = null) {
         let handles = [];
         for (const func in funcs(attributes = key)) {
-            const count = func.params().len();
+            let count = null;
+            try count = func.params().len();
+            catch {}   // its object was dropped since (Ex. a policy replaced while this event was on its way)
+            if (count == null) continue;
             if (count == 1) {
                 if (func.is_async()) handles.push_back(func(value));
                 else func(value);
@@ -55,17 +58,6 @@ Event: {
             }
         }
         await handles;
-    }
-
-
-    #[static]
-    /**
-     * Send a temp obj as a value.
-     * Helper for deleting obj after.
-     */
-    async fn send_tmp(key: str | list | set, value: obj) {
-        await <Event>.send(key, value);
-        drop(value);
     }
 }
 

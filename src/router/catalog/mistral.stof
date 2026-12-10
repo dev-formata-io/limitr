@@ -15,13 +15,29 @@
 //
 
 /*!
- * Mistral: its API, OpenAI's Chat Completions format. Its models aren't in the catalog yet, so its calls follow the policy's unknown-model setting
- * (`router.unknown`), or the policy's own catalog entries (`router.catalog.providers.mistral.models`).
+ * Mistral's current text models with published prices: USD per million tokens from each model's page, checked on
+ * `checked`. A model is found by its ID or an alias (Ex. 'mistral-large'). Mistral Small's cached input isn't
+ * published, so it's priced as input.
  */
 
 adapter: 'openai_chat'
 url: 'https://api.mistral.ai/v1'
 hosts: ['api.mistral.ai']
 key: 'mistral'
+source: 'https://docs.mistral.ai/getting-started/models'
+checked: '2026-12-09'
 
-models: {}
+models: {
+    'mistral-large-4-0': {
+        label: 'Mistral Large 4'
+        aliases: ['mistral-large', 'mistral-large-latest']
+        context: 1000000
+        prices: { input: 0.7, output: 2.1, cache_read: 0.07 }
+    }
+    'mistral-small-4-0-26-03': {
+        label: 'Mistral Small 4'
+        aliases: ['mistral-small-2603', 'mistral-small-latest']
+        context: 256000
+        prices: { input: 0.15, output: 0.6 }
+    }
+}

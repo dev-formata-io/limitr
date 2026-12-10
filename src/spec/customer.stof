@@ -296,26 +296,17 @@ Customer: {
 
                 // Does this grant match this credit exactly?
                 if (grant.credit == credit) {
-                    if (exchange != null && bench != null) {
-                        const strat = exchange.grant_strategy ?? 'expires_first';
-                        if (strat == 'expires_first') {
-                            const lbench = grant.expires_on;
-                            if (best_exact_bench == null || (lbench != null && lbench < best_exact_bench)) {
-                                best_exact = grant;
-                                best_exact_bench = lbench;
-                            }
-                        } else if (strat == 'valuable_first') {
-                            if (best_exact_bench == null || bench > best_exact_bench) {
-                                best_exact = grant;
-                                best_exact_bench = bench;
-                            }
-                        } else if (best_exact_bench == null || bench < best_exact_bench) {
-                            // cheapest first
+                    // grants in this credit are all worth the same per unit, so only their expiry tells them apart:
+                    // 'expires_first' (the default, priced credit or not) takes the soonest, the others the first
+                    const strat = exchange?.grant_strategy ?? 'expires_first';
+                    if (strat == 'expires_first') {
+                        const lbench = grant.expires_on;
+                        if (best_exact == null || (lbench != null && (best_exact_bench == null || lbench < best_exact_bench))) {
                             best_exact = grant;
-                            best_exact_bench = bench;
+                            best_exact_bench = lbench;
                         }
-                    } else {
-                        return grant;
+                    } else if (best_exact == null) {
+                        best_exact = grant;
                     }
                 } else if (bench != null && exchange != null) {
                     // What does the exchange look like?
@@ -649,8 +640,8 @@ Customer: {
      *
      * See cap_consumption for `position` / `overage_position`.
      */
-    fn check_caps(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, extra: list = [], stof_units: str = 'float', non_ignore_grants_only: bool = false, position: float = 0, overage_position: float = null) -> bool {
-        self.denying_cap(policy, entitlement, entitlement_credit, credit_overhead, value, overage, extra, stof_units, non_ignore_grants_only, position, overage_position) == null
+    fn check_caps(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, extra: list = [], non_ignore_grants_only: bool = false, position: float = 0, overage_position: float = null) -> bool {
+        self.denying_cap(policy, entitlement, entitlement_credit, credit_overhead, value, overage, extra, non_ignore_grants_only, position, overage_position) == null
     }
 
 
@@ -658,7 +649,7 @@ Customer: {
      * The first applicable, enforcing cap without room for a proposed change, or null when every cap
      * has room. Same parameters as check_caps (which is this, as a bool).
      */
-    fn denying_cap(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, extra: list = [], stof_units: str = 'float', non_ignore_grants_only: bool = false, position: float = 0, overage_position: float = null) -> Cap {
+    fn denying_cap(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, extra: list = [], non_ignore_grants_only: bool = false, position: float = 0, overage_position: float = null) -> Cap {
         for (const cap: Cap in self.current_caps(extra, policy)) {
             if (non_ignore_grants_only && cap.ignore_grants) continue;
             if (cap.observe_only) continue; // never denies - accumulates only, see check_and_apply_caps
@@ -666,7 +657,7 @@ Customer: {
             const converted = self.cap_consumption(policy, cap, entitlement, entitlement_credit, credit_overhead, value, overage, 0, position, overage_position);
             if (converted == null) continue; // no exchange path - cap not applicable here
 
-            const ceiling = (cap.value as float).to_units(stof_units);
+            const ceiling = cap.ceiling(policy);
             if (!cap.has_room(converted, ceiling)) return cap;
         }
         null
@@ -701,7 +692,7 @@ Customer: {
      * `force` commits usage that already happened (Limitr.allow(force)): caps advance even past their ceiling.
      * `overhead_only` is overhead (runes) charged with no units: only plain overhead caps move.
      */
-    fn check_and_apply_caps(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, grant_applied: float!, extra: list = [], stof_units: str = 'float', position: float = 0, changed: list = null, force: bool = false, overhead_only: float = null) -> list {
+    fn check_and_apply_caps(policy: Limitr!, entitlement: str!, entitlement_credit: str!, credit_overhead: float!, value: float!, overage: float!, grant_applied: float!, extra: list = [], position: float = 0, changed: list = null, force: bool = false, overhead_only: float = null) -> list {
         // Pass 1: roll forward resets, drop expired, and verify - mutate nothing yet.
         const applicable = [];
         for (const cap: Cap in self.current_caps(extra, policy)) {
@@ -714,7 +705,7 @@ Customer: {
             const units = cap.overage_only ? overage : value;
             if (converted < 0 && units <= 0 && !cap.follow_decrements) continue;
 
-            const ceiling = (cap.value as float).to_units(stof_units);
+            const ceiling = cap.ceiling(policy);
             if (!force && !cap.has_room(converted, ceiling)) return null;
             applicable.push_back((cap, converted, ceiling));
         }

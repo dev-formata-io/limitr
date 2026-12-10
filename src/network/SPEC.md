@@ -234,14 +234,16 @@ network: {
 The terms carry the routes, the tools, and the logic as text, so a voucher agrees to exactly that code (changing it
 changes the terms' digest, and the provider refuses an update for terms that have changed). A grant lists the routes
 and tools its plan reaches, by name. `fits()` checks a provider with tools: `logic` parses as untrusted source with a
-function for each tool, and no tool has a route's name.
+function for each tool, and no tool has a route's name. Logic that's only checked is sealed with nothing it can reach
+(`<Network>.confine`) right after it's parsed, so none of its functions is found by attribute (Ex. a `#[limitr_valid]`
+or event function) and run for the host.
 
 ### Trust is the consumer's choice
 
 Per connection, `trust` is `'declarations'` (the default: routes are tools as-is, and none of the provider's code runs)
 or `'logic'` (its own tools run too). It's set with `connect(url, plan, spend, expires, budget?, trust?, may_call?)`
 and changed with `trust(name, trust, may_call?)`, which makes the connection's tools again (no new voucher). With
-`'logic'`, the consumer checks that the logic parses as untrusted source before it signs a voucher.
+`'logic'`, the consumer checks that the logic parses as untrusted source (and confines it) before it signs a voucher.
 
 ### What the consumer builds
 

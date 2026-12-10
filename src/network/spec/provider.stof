@@ -117,7 +117,7 @@ NetworkProvider: {
     #[type_ignore]
     /// Prototype-only constant - reference as <NetworkProvider>.REQUEST_CAP. The ID of the cap a request puts on its
     /// voucher's customer while its work runs (see begin()).
-    str REQUEST_CAP: 'network_request';
+    const str REQUEST_CAP: 'network_request';
 
 
     /// The policy this provider belongs to.
@@ -171,6 +171,7 @@ NetworkProvider: {
         using scratch = new {};
         try parse(self.logic, scratch, 'stof', 'untrusted');
         catch (e, why) return <LimitrValidation>.error(`Network provider logic doesn't parse as untrusted source: ${why}`);
+        <Network>.confine(scratch);
         for (const (name, _) in tools.fields()) {
             if (typeof scratch.get(name) != 'fn') return <LimitrValidation>.error(`Network tool "${name}" has no function "${name}" in the provider's logic`);
         }
@@ -330,6 +331,7 @@ NetworkProvider: {
         if (existing != null) {
             const state = existing.metadata?.network;
             if (state == null || state.key != msg.from) return self.refuse(msg.from, voucher.voucher, 'this voucher belongs to another key');
+            if (state.ended) return self.refuse(msg.from, voucher.voucher, 'this voucher has ended: send a new voucher');
             if (voucher.seq <= state.seq) return self.refuse(msg.from, voucher.voucher, 'a newer voucher was already accepted');
             if (voucher.plan != existing.plan) return self.refuse(msg.from, voucher.voucher, 'a voucher keeps its plan: send a new voucher for another plan');
         }
@@ -469,8 +471,11 @@ NetworkProvider: {
 
         // a valid request is used up whether or not it's allowed
         state.use(signed.n);
+        if (state.ended || (customer.expires != null && customer.expires <= now)) {
+            return <NetworkResponse>.refused(402, route_name, 'the voucher has ended', null);
+        }
         const max = signed.max;
-        if (max != null && (typeof max == 'str' || (max as float) < 0)) return <NetworkResponse>.refused(401, route_name, 'a request\'s max is a number of runes', null);
+        if (max != null && (!['int', 'float'].contains(typeof max) || max < 0)) return <NetworkResponse>.refused(401, route_name, 'a request\'s max is a number of runes', null);
         self.begin(customer, signed.n, route_name, self.routes.get(route_name), max != null ? max as float : null)
     }
 
@@ -504,7 +509,7 @@ NetworkProvider: {
                 let claimed: NetworkStateAnswer = null;
                 try claimed = op.ask('claim', body, 'claimed', answer);
                 catch (e, why) {
-                    if (answer.body?.spent != null) state.take(answer.body); // the operator's figures, with its refusal
+                    self.take_refusal(state, answer);
                     return self.operator_refused(customer, n, route_name, why);
                 }
                 state.adjust = 0;
@@ -654,6 +659,18 @@ NetworkProvider: {
     }
 
 
+    /**
+     * Take the state operator's figures from a refusal, when it sent them. It sends them only for a voucher it knows,
+     * after applying the voucher's adjust, so the adjust is settled too (sent again, it would count twice).
+     */
+    fn take_refusal(state: NetworkVoucherState!, answer: obj!) {
+        if (answer.body?.spent == null) return;
+        state.take(answer.body);
+        state.adjust = 0;
+        if (self.adjusting != null) self.adjusting.remove_first(state.voucher);
+    }
+
+
     /// A request the operator refused (402, with its reason), or couldn't answer (503: the provider fails closed).
     fn operator_refused(customer: Customer!, n: int!, route_name: str!, why: str!) -> map {
         const unreachable = why.starts_with('unreachable');
@@ -674,7 +691,7 @@ NetworkProvider: {
         let leased: NetworkStateAnswer = null;
         try leased = op.ask('lease', body, 'leased', answer);
         catch (e, why) {
-            if (answer.body?.spent != null) state.take(answer.body);
+            self.take_refusal(state, answer);
             return why;
         }
         state.adjust = 0;
@@ -741,8 +758,7 @@ NetworkProvider: {
         const policy = self.policy();
         if (self.adjusting != null && self.adjusting.len() > 0) {
             // strict: what requests cost beyond (or short of) what was held, when no request has carried it since
-            const vouchers = [];
-            for (const voucher in self.adjusting) vouchers.push_back(voucher);
+            const vouchers = copy(self.adjusting);   // the loop takes some out
             for (const voucher in vouchers) {
                 const customer: Customer = policy.customer('nv_' + voucher);
                 const state = customer?.metadata?.network;
@@ -758,12 +774,13 @@ NetworkProvider: {
                     state.adjust = 0;
                     if (found.spent != null) state.take(found);
                     self.adjusting.remove_first(voucher);
-                } catch {} // unreachable: it goes next time
+                } catch {
+                    self.take_refusal(state, answer);   // unreachable (no figures): it goes next time
+                }
             }
         }
         if (self.leased == null || self.leased.len() < 1) return;
-        const vouchers = [];
-        for (const voucher in self.leased) vouchers.push_back(voucher);
+        const vouchers = copy(self.leased);   // the loop takes some out
         for (const voucher in vouchers) {
             const customer: Customer = policy.customer('nv_' + voucher);
             const state = customer?.metadata?.network;
@@ -799,6 +816,7 @@ NetworkProvider: {
         const customer: Customer = policy.customer('nv_' + voucher);
         const state = customer?.metadata?.network;
         if (state == null) return null;
+        state.ended = true;
         policy.set_customer_expires(customer.id, Time::now());
         self.end_at_operator(customer, reason.len() > 0 ? reason : 'revoked');
         using body = new { voucher, reason };
@@ -818,6 +836,7 @@ NetworkProvider: {
         const customer: Customer = <Network>.valid_name(voucher) ? policy.customer('nv_' + voucher) : null;
         const state = customer?.metadata?.network;
         if (state == null || state.key != msg.from) return false;
+        state.ended = true;
         const now: ms = Time::now();
         const ends: ms = customer.expires ?? now;
         policy.set_customer_expires(customer.id, ends < now ? ends : now);
@@ -904,7 +923,7 @@ NetworkProvider: {
         if (network.operators != null && network.operators.fields().len() > 0) {
             raw.operators = new {} on raw;
             for (const (_, op) in network.operators.fields()) {
-                for (const role in op.roles) raw.operators.insert(role, op.key);
+                for (const role in op.roles) raw.operators.set(role, op.key);   // set: a namespaced role (acme.com/audit) isn't a path
             }
         }
         for (const (name, route) in self.routes?.fields() ?? []) {
@@ -1199,6 +1218,9 @@ NetworkVoucherState: {
     /// The latest voucher seq accepted (an older one is refused).
     int! seq: 0;
 
+    /// Whether the voucher ended here (revoked, or cancelled by its consumer): no update brings it back.
+    bool! ended: false;
+
     /// The digest of the terms it agreed to.
     str! terms: '';
 
@@ -1239,17 +1261,11 @@ NetworkVoucherState: {
 
 
     /// Is a request number new (not seen, and not older than the window)?
-    fn fresh(n: int!, window: int = <Network>.WINDOW) -> bool {
-        n >= 1 && n > self.n - window && !self.seen.contains(n)
-    }
+    fn fresh(n: int!, window: int = <Network>.WINDOW) -> bool { <Network>.fresh_number(self, n, window) }
 
 
     /// Use up a request number.
-    fn use(n: int!, window: int = <Network>.WINDOW) {
-        self.seen.push_back(n);
-        if (self.seen.len() > window) self.seen.pop_front();
-        if (n > self.n) self.n = n;
-    }
+    fn use(n: int!, window: int = <Network>.WINDOW) { <Network>.use_number(self, n, window) }
 
 
     /// Take a state operator's figures for this voucher.

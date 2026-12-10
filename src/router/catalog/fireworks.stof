@@ -15,13 +15,48 @@
 //
 
 /*!
- * Fireworks AI: open models, OpenAI's Chat Completions format. Its models aren't in the catalog yet, so its calls follow the policy's unknown-model setting
- * (`router.unknown`), or the policy's own catalog entries (`router.catalog.providers.fireworks.models`).
+ * Fireworks AI's most used serverless text models at Standard processing: USD per million tokens from its pricing
+ * docs, and context from its model list, checked on `checked` (its US-only, Fast, and Priority modes cost more, and
+ * Spot and Flex less). Its model IDs are paths (Ex. 'accounts/fireworks/models/glm-5p3'). Its other models follow
+ * the policy's unknown-model setting, or the policy's own catalog entries (Fireworks prices unlisted models by size).
  */
 
 adapter: 'openai_chat'
 url: 'https://api.fireworks.ai/inference/v1'
 hosts: ['api.fireworks.ai']
 key: 'fireworks'
+source: 'https://docs.fireworks.ai/serverless/pricing'
+checked: '2026-12-09'
 
-models: {}
+models: {
+    'accounts/fireworks/models/glm-5p3': {
+        label: 'GLM 5.3'
+        context: 1048576
+        prices: { input: 1.4, output: 4.4, cache_read: 0.26 }
+    }
+    'accounts/fireworks/models/glm-5p3-flash': {
+        label: 'GLM 5.3 Flash'
+        context: 1048576
+        prices: { input: 0.15, output: 0.5, cache_read: 0.03 }
+    }
+    'accounts/fireworks/models/deepseek-v4p1-flash': {
+        label: 'DeepSeek V4.1 Flash'
+        context: 1048576
+        prices: { input: 0.3, output: 1.2, cache_read: 0.006 }
+    }
+    'accounts/fireworks/models/kimi-k3': {
+        label: 'Kimi K3'
+        context: 1048576
+        prices: { input: 3, output: 15, cache_read: 0.3 }
+    }
+    'accounts/fireworks/models/kimi-k3p1-pro': {
+        label: 'Kimi K3.1 Pro'
+        context: 1048576
+        prices: { input: 2, output: 10, cache_read: 0.2 }
+    }
+    'accounts/fireworks/models/minimax-m3': {
+        label: 'MiniMax M3'
+        context: 512000
+        prices: { input: 0.3, output: 1.2, cache_read: 0.06 }
+    }
+}

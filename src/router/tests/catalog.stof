@@ -25,7 +25,6 @@ seen: []
 #[router-call]
 fn record(event: map) { self.seen.push_back(event); }
 
-#[type_ignore]
 /// No hooks: every call is allowed and priced.
 Limitr Open: {
     plans: { free: { default: true, entitlements: {} } }
@@ -39,7 +38,7 @@ Limitr Open: {
 TestCatalog: {
     #[static]
     /// The bundled catalog's providers (objects, by name).
-    fn providers() -> list { <Router>.child(<Router>.bundled(), 'providers').children() }
+    fn providers() -> list { <Router>.bundled().providers.fields().map((field: unknown): obj => field[1]) }
 
     #[static]
     /// What `usage` costs at `prices` (USD per million tokens), the way a provider bills it.
@@ -119,7 +118,7 @@ fn every_provider_is_complete() {
 
 #[test]
 /// A call to every model in the catalog is priced as its provider bills it: input, cache reads, and output (a free
-/// provider's at nothing, and a provider with no models by the policy's unknown-model setting).
+/// provider's at nothing, and a provider with no models, Ex. OpenRouter, by the policy's unknown-model setting).
 async fn every_model_is_priced() {
     using policy = copy(self.Open);
     assert(<Router>.load(policy), <LimitrValidation>.error_message);
@@ -146,7 +145,7 @@ async fn every_model_is_priced() {
             const event = mine.at(mine.len() - 1);
             assert_eq(event.get('provider'), name);
             assert_eq(event.get('model'), id);
-            const model = models.len() > 0 ? policy.router.model(name, id) : <Router>.child(<Router>.bundled(), 'free');
+            const model = models.len() > 0 ? policy.router.model(name, id) : <Router>.bundled().free;
             const prices = <Router>.plain_model(model).get('prices');   // a function price at its value now
             const expected = Num::round(<TestCatalog>.cost(prices, usage), 9);
             assert_eq(Num::round(event.get('cost'), 9), expected, `${name}/${id}`);
@@ -165,8 +164,10 @@ async fn tiers_price_long_prompts() {
     policy.router.ai.provider('openai', {'adapter': 'mock', 'script': [
         {'text': 'short', 'usage': {'input': 1000, 'output': 500, 'cache_read': 2000, 'cache_write': 1000}},
         {'text': 'long', 'usage': {'input': 300000, 'output': 1000}},
+        {'text': 'cached', 'usage': {'input': 200000, 'output': 1000, 'cache_read': 100000}},
     ]});
     const request = <TestCatalog>.request('openai/gpt-6.2-sol', 'tiered');
+    await policy.router.chat(request);
     await policy.router.chat(request);
     await policy.router.chat(request);
     const events = self.seen.filter((event: map): bool => event.get('customer') == 'tiered');
@@ -174,6 +175,9 @@ async fn tiers_price_long_prompts() {
     assert_eq(Num::round(events[0].get('cost'), 9), 0.0097);
     // over 272K: 300,000 input at $4 and 1,000 output at $15 per million
     assert_eq(Num::round(events[1].get('cost'), 9), 1.215);
+    // cache reads count toward the tier: 200,000 input and 100,000 cached is over 272K
+    // (200,000 at $4, 100,000 cached at $0.20, and 1,000 output at $15 per million)
+    assert_eq(Num::round(events[2].get('cost'), 9), 0.835);
 }
 
 
@@ -226,7 +230,9 @@ fn hosts_route_to_their_provider() {
     const proxied = router.ai.providers.get(router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']));
     assert_eq(proxied.catalog, 'openai', "the app's hosts for a provider");
     assert_eq(proxied.key, 'openai');
-    assert_eq(router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']), router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']), 'made once');
+    const providers = router.ai.providers.len();
+    router.target('openai', 'https://llm-proxy.internal/v1', 'llm-proxy.internal', ['openai']);
+    assert_eq(router.ai.providers.len(), providers, 'made once, then kept');
 }
 
 
@@ -291,6 +297,8 @@ fn deepseek_peak_hours() {
     assert(<DeepSeekHours>.peak(monday + 6 * hour), '06:00');
     assert_not(<DeepSeekHours>.peak(monday + 10 * hour), '10:00');
     assert_not(<DeepSeekHours>.peak(monday + 5 * 24 * hour + 2 * hour), 'Saturday 02:00');
+    assert_eq(<DeepSeekHours>.rate(1.2, monday + 2 * hour), 1.2, 'the full price in peak hours');
+    assert_eq(<DeepSeekHours>.rate(1.2, monday + 12 * hour), 0.6, 'half outside them');
 }
 
 
@@ -308,3 +316,21 @@ fn longer_cache_writes_are_priced_apart() {
     assert_eq(Num::round(anthropic.price({'cache_write': 1000, 'cache_write_1h': 600}), 9), Num::round(expected, 9));
 }
 
+
+
+#[test]
+/// A model is found by its ID or one of its aliases (Ex. Mistral's '-latest' names), the policy's catalog first, and
+/// the plain catalog lists them.
+fn models_are_found_by_alias() {
+    using policy = copy(self.Open);
+    policy.router.catalog = new {} on policy.router;
+    parse("providers: { mistral: { models: { 'mistral-private': { label: 'Private', aliases: ['mistral-small-latest'], context: 1000, prices: { input: 9, output: 9 } } } } }", policy.router.catalog);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    const router = policy.router;
+    assert_eq(router.model('mistral', 'mistral-large-4-0')?.label, 'Mistral Large 4');
+    assert_eq(router.model('mistral', 'mistral-large-latest')?.label, 'Mistral Large 4', 'by its alias');
+    assert_eq(router.model('mistral', 'mistral-small-latest')?.label, 'Private', "the policy's alias first");
+    assert_eq(router.model('mistral', 'mistral-small-2603')?.label, 'Mistral Small 4');
+    assert_eq(router.model('mistral', 'mistral-huge'), null);
+    assert_eq(router.plain_catalog().get('mistral').get('models').get('mistral-large-4-0').get('aliases'), ['mistral-large', 'mistral-large-latest']);
+}

@@ -38,11 +38,14 @@ RouterCall: {
     bool exact: false
     map usage: null
     float cost: 0
+    /// How `cost` was found: 'catalog' (the model's prices), 'reported' (what the provider said the call cost, for a
+    /// model the catalog doesn't have), or 'unknown_prices' (the router's prices for unknown models).
+    str priced_by: null
     map error: null
     str outcome: 'pending'
     map data: map()
-    /// When the call started (ms).
-    float started: 0
+    /// When the call started.
+    ms started: 0
     /// The policy this call runs under (Ex. `call.policy.allow(call.customer, 'chat', 1)`).
     obj policy: null
 
@@ -60,6 +63,22 @@ RouterCall: {
     fn cap(tokens: float) {
         const capped = Num::max(Num::floor(tokens), 1) as int;
         if (capped < self.max_tokens()) self.request.max_tokens = capped;
+    }
+
+
+    /**
+     * Set `cost` (and `priced_by`) from `usage`: a model the catalog doesn't have is priced at what its provider
+     * reported it cost when it did (usage `cost`, USD), else at its prices.
+     */
+    fn settle_cost() {
+        const reported = self.usage?.get('cost');
+        if (self.entry?.unknown == true && reported != null) {
+            self.cost = reported as float;
+            self.priced_by = 'reported';
+            return;
+        }
+        self.cost = self.price(self.usage ?? map());
+        self.priced_by = self.entry?.unknown == true ? 'unknown_prices' : 'catalog';
     }
 
 
@@ -111,7 +130,7 @@ RouterCall: {
         if (self.entry == null) return null;
         let current = self.entry;
         if (self.entry.changes != null) {
-            const today = Time::to_rfc3339(Time::now()).substring(0, 10);
+            const today = Time::now_rfc3339().substring(0, 10);
             for (const change in self.entry.changes) {
                 if (change.from <= today) current = change;
             }
@@ -148,7 +167,7 @@ RouterCall: {
         const out = map(
             ('customer', self.customer), ('vendor', self.vendor), ('feature', self.feature),
             ('provider', self.provider), ('model', self.model), ('input', self.input), ('exact', self.exact),
-            ('usage', self.usage), ('cost', self.cost), ('outcome', self.outcome),
+            ('usage', self.usage), ('cost', self.cost), ('priced_by', self.priced_by), ('outcome', self.outcome),
             ('ms', Time::now() - self.started),
         );
         if (self.error != null) {

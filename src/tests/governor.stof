@@ -54,6 +54,24 @@ Limitr TestGovernorPolicy: {
             }
         }
 
+        // Tight plan: a hard limit under the governor's burst, so the hard limit refuses first.
+        tight: {
+            label: 'Tight'
+            entitlements: {
+                ai_tokens: {
+                    description: 'AI token usage'
+                    limit: {
+                        credit: 'ai_token'
+                        mode: 'hard'
+                        value: 20_000
+                        governor_enabled: true
+                        governor_capacity: 50_000
+                        governor_refill_rate: 0.5
+                    }
+                }
+            }
+        }
+
         // Baseline plan: same hard limit, no governor.
         // Used to confirm the hard limit still works independently.
         baseline: {
@@ -160,9 +178,10 @@ Limitr TestGovernorPolicy: {
         // Meter value unchanged — no consumption on deny
         assert_eq(meter.value, 30_000);
 
-        // History still has the denied delta recorded (demand signal)
-        assert_eq(meter.history.len(), 2);
-        assert_eq(meter.history[1].delta, 25_000);
+        // History is usage only: the refused 25k isn't in it, so the rate and projections don't count it
+        // (a client retrying in a loop would otherwise make the limit look closer than it is)
+        assert_eq(meter.history.len(), 1);
+        assert_eq(meter.history[0].delta, 30_000);
 
         // Hard limit completely untouched
         assert_eq(self.remaining('governed', 'ai_tokens'), 970_000);
@@ -214,9 +233,11 @@ Limitr TestGovernorPolicy: {
     fn test_rate_tracking() {
         const customer = self.create_customer('rate', 'enterprise');
 
-        // Three sequential allows to populate the ring buffer
+        // Three sequential allows to populate the ring buffer (a moment apart: calls in the same ms have no rate)
         assert(self.allow('rate', 'ai_tokens', 1_000));
+        sleep(2ms);
         assert(self.allow('rate', 'ai_tokens', 2_000));
+        sleep(2ms);
         assert(self.allow('rate', 'ai_tokens', 3_000));
 
         const meter: Meter = self.meter_obj('rate', 'ai_tokens');
@@ -232,16 +253,18 @@ Limitr TestGovernorPolicy: {
         assert(self.allow('rate', 'ai_tokens', 1_000));
         assert_eq(meter.history.len(), 3);
 
-        // Acceleration is defined with 3 entries — may be positive or negative
-        // depending on timing, but should not throw
-        const acc = meter.acceleration();
-        assert(typeof acc == 'float' || typeof acc == 'int');
+        // Acceleration: the latest interval's rate less the one before it (known entries, so a known value)
+        const h = meter.history;
+        h[0].ts = 0; h[0].delta = 50;
+        h[1].ts = 1000; h[1].delta = 100;
+        h[2].ts = 2000; h[2].delta = 300;
+        assert_eq(Num::round(meter.acceleration(), 9), 0.2, '300 over 1,000 ms, less 100 over 1,000 ms');
     }
 
 
     #[test]
     /**
-     * projected_exhaustion() returns a future timestamp at current rate.
+     * projected_exhaustion() returns how long until the limit at the current rate (a duration).
      * Returns null when rate is zero (no history).
      */
     fn test_projected_exhaustion() {
@@ -250,6 +273,7 @@ Limitr TestGovernorPolicy: {
         // No history yet — rate is zero — projected_exhaustion should return null
         // Force meter creation with a zero-value allow (boolean entitlement check)
         assert(self.allow('exhaust', 'ai_tokens', 10_000));
+        sleep(2ms);   // a moment later: calls in the same ms have no rate between them
         assert(self.allow('exhaust', 'ai_tokens', 10_000));
 
         const exhaustion = self.projected_exhaustion('exhaust', 'ai_tokens');
@@ -418,11 +442,14 @@ Limitr TestGovernorPolicy: {
         const meter: Meter = self.meter_obj('smoothed', 'ai_tokens');
         assert_eq(meter.history.len(), 1);
 
-        // Second allow — rate() now defined, ewma_rate begins tracking
+        // Second allow — rate() now defined, ewma_rate begins tracking (a moment later: two calls in the same ms have
+        // no rate between them)
+        sleep(2ms);
         assert(self.allow('smoothed', 'ai_tokens', 10_000));
         assert(meter.ewma_rate != null);
 
         // Third allow — ewma_rate is now a running average
+        sleep(2ms);
         assert(self.allow('smoothed', 'ai_tokens', 10_000));
         assert_eq(meter.history.len(), 3);
 
@@ -460,9 +487,35 @@ Limitr TestGovernorPolicy: {
         // Next allow() triggers reset — history and governor state cleared
         assert(self.allow('ewma_reset', 'ai_tokens', 1_000));
 
-        // History cleared, only the post-reset allow present
+        // History cleared, only the post-reset allow present, and no smoothed rate carried over
         assert_eq(meter.history.len(), 1);
         assert_eq(meter.value, 1_000);
+        assert(meter.ewma_rate == null || meter.ewma_rate == 0, `ewma_rate after the reset: ${meter.ewma_rate}`);
+    }
+
+
+    #[test]
+    /// A call the hard limit refuses takes none of the governor's tokens: only a call that goes through does.
+    fn test_refused_call_keeps_governor_tokens() {
+        self.create_customer('governed_refusal', 'tight');
+        assert(self.allow('governed_refusal', 'ai_tokens', 15_000));
+        const meter: Meter = self.meter_obj('governed_refusal', 'ai_tokens');
+        const before = meter.governor_tokens;
+        assert_not(self.allow('governed_refusal', 'ai_tokens', 10_000), 'over the hard limit');
+        assert(meter.governor_tokens >= before, `tokens went from ${before} to ${meter.governor_tokens}`);
+    }
+
+
+    #[test]
+    /// An override that only changes the value keeps the rest of the limit, its governor included.
+    fn test_override_keeps_the_governor() {
+        self.create_customer('governed_override', 'enterprise');
+        const limit = self.create_customer_override('governed_override', 'ai_tokens', value = 2_000_000);
+        assert(limit.governor_enabled);
+        assert_eq(limit.governor_capacity, 50_000);
+        assert_eq(limit.governor_refill_rate, 0.5);
+        assert_eq(limit.increment, 1);
+        assert_not(self.allow('governed_override', 'ai_tokens', 60_000), 'a burst past the governor is still refused');
     }
 
 

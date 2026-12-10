@@ -44,7 +44,10 @@ export interface LimitrRouterInit {
      */
     providers?: Record<string, Record<string, unknown>>;
 
-    /** Who calls are for when a call doesn't say (below the x-limitr-customer header and a call's own options). */
+    /**
+     * Who calls are for when a call doesn't say (below the x-limitr-customer header and a call's own options). With
+     * none here either, calls are for the 'default' customer, made on the default plan the first time it's needed.
+     */
     customer?: string;
 
     /** The feature calls are for when a call doesn't say. */

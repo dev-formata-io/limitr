@@ -17,4 +17,4 @@
 import './call';
 import './router';
 import './api';
-import '../catalog/mod' as self.catalog;
+import '../catalog/mod' as self.bundled;   // not `catalog`: that's the API's catalog() function

@@ -23,7 +23,6 @@
 // Test keys: the same as protocol.stof.
 //
 
-#[type_ignore]
 Limitr Metered: {
     /// The work of a route the provider allowed: it meters with the voucher's customer.
     fn work(route: str, customer: str, req: map) -> str {
@@ -59,7 +58,6 @@ Limitr Metered: {
     }
 }
 
-#[type_ignore]
 Limitr Buyer: {
     network: {
         key: 'quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig='
@@ -102,7 +100,7 @@ TestMetering: {
     }
 
     #[static]
-    /// The receipt event values the buyer got, by listening for one request (the last receipt's cost).
+    /// One request's answer, what it cost the buyer (the change in what its connection has spent), and the total.
     fn cost(buyer: obj!, route: str!, args: map!) -> (str, float, float) {
         const conn = buyer.network.connection('acme_weather');
         const before: float = conn.spent;
@@ -151,9 +149,16 @@ fn the_consumer_can_cap_a_request() {
     assert_eq(under[0], '2 forecasts');
     assert_eq(under[1], 0.02);
 
-    // the max is signed into the request: a provider sees exactly what the consumer allowed
+    // the max is signed into each request: a provider sees exactly what the consumer allowed
+    assert_eq(buyer.network.connection('acme_weather').max, 0.025);
+    const sent = [];
+    buyer.network.transport = (request: map): map => {
+        sent.push_back(request);
+        map(('status', 200), ('headers', map()), ('body', ''))
+    };
+    buyer.network.connection('acme_weather').call('forecast', map(('city', 'Boston')));
     using signed = new {};
-    parse(buyer.network.connection('acme_weather').json(), signed, 'json');
+    parse(sent[0].get('headers').get(<Network>.REQUEST_HEADER), signed, 'json');
     assert_eq(signed.max, 0.025);
 }
 

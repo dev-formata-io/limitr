@@ -15,13 +15,20 @@
 //
 
 /*!
- * OpenRouter: one key for many providers' models, at the providers' prices, OpenAI's Chat Completions format. Its models aren't in the catalog yet, so its calls follow the policy's unknown-model setting
- * (`router.unknown`), or the policy's own catalog entries (`router.catalog.providers.openrouter.models`).
+ * OpenRouter: one key for many providers' models (named 'provider/model', Ex. 'anthropic/claude-sonnet-5.5'), in
+ * OpenAI's Chat Completions format. It lists hundreds of models whose prices change often, so the catalog doesn't
+ * copy them: OpenRouter reports what each call cost (usage `cost`, USD, in every response), and with the router's
+ * `unknown: 'reported'` its models are priced at that. A policy can still list models in its own catalog
+ * (`router.catalog.providers.openrouter.models`), priced at its prices. With your own provider key on OpenRouter
+ * (BYOK), the reported cost is only OpenRouter's fee.
  */
 
 adapter: 'openai_chat'
 url: 'https://openrouter.ai/api/v1'
 hosts: ['openrouter.ai']
 key: 'openrouter'
+reports_cost: true
+source: 'https://openrouter.ai/docs/guides/administration/usage-accounting'
+checked: '2026-12-09'
 
 models: {}

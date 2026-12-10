@@ -59,13 +59,13 @@ models: {
 DeepSeekHours: {
     #[static]
     /// Whether `time` (ms, now by default) is in DeepSeek's peak hours: 01:00-04:00 and 06:00-10:00 UTC, weekdays.
-    fn peak(time: float = null) -> bool {
+    fn peak(time: ms = null) -> bool {
         const at = time ?? Time::now();
         const hour = Time::hour(at);
         Time::day_of_week(at) < 5 && ((hour >= 1 && hour < 4) || (hour >= 6 && hour < 10))
     }
 
     #[static]
-    /// A price now: `peak` in peak hours, else half of it.
-    fn rate(peak: float) -> float { <DeepSeekHours>.peak() ? peak : peak / 2 }
+    /// A price at `time` (now by default, so a call is priced when it ends): `peak` in peak hours, else half of it.
+    fn rate(peak: float, time: ms = null) -> float { <DeepSeekHours>.peak(time) ? peak : peak / 2 }
 }

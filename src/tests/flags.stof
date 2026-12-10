@@ -323,3 +323,15 @@ Limitr TestFlagsPolicy: {
         assert_eq(self.checked.get(outside), ['ai_assistant:off']);
     }
 }
+
+
+#[test]
+/// value(percent = true) is null for an entitlement with no limit to be a percent of (a flag), not an error.
+fn a_flag_has_no_percent() {
+    const policy = self.TestFlagsPolicy;
+    policy.create_customer('percent_flag');
+    assert_null(policy.value('percent_flag', 'on', true));
+    assert_null(policy.value('percent_flag', 'nothing_by_that_name', true));
+    policy.allow('percent_flag', 'api', 25);
+    assert_eq(policy.value('percent_flag', 'api', true), 25);
+}

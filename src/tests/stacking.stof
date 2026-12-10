@@ -332,3 +332,24 @@ Limitr TestStackingPolicy: {
         assert_not(self.allow(id2, 'monthly_burst', 1, false));
     }
 }
+
+
+#[test]
+/// Grants in a credit with no price follow the grant strategy too: 'expires_first' (the default) draws the grant that
+/// expires soonest, not the first one found.
+fn grants_in_an_unpriced_credit_expire_first() {
+    using policy = new Limitr {};
+    parse("credits: { req: { label: 'Request' } } plans: { p: { default: true, entitlements: { calls: { limit: { credit: 'req', value: 5 } } } } }", policy);
+    assert(policy.valid(), <LimitrValidation>.error_message);
+    policy.create_customer('expiring');
+    const customer = policy.customer('expiring');
+    const now = Time::now();
+    for (const (id, lasts) in [('long', 30days), ('short', 1day)]) {
+        const grant = new Grant { id, credit: 'req', value: 10, starting_value: 10, granted_on: now, created_on: now, expires_on: now + lasts } on customer.grants;
+        customer.grants.insert(id, grant);
+    }
+    assert(policy.allow('expiring', 'calls', 8), '3 over the limit, covered by a grant');
+    assert_eq(customer.grants.short.value, 7, 'drawn from the grant that expires first');
+    assert_eq(customer.grants.long.value, 10);
+}
+

@@ -27,7 +27,7 @@ NetworkConnection: {
     /// connection's gate object (outside the toolbox): call() makes a request to one of the provider's routes for this
     /// voucher (or, with may_call, another connection's), and json() reads JSON text as a value. Both run as
     /// themselves (unconfined), and hand back only values.
-    str GATE: "fn call(route: str, args: map = map(), provider?: str) -> str { const conn: NetworkConnection = self.parent(); conn.tool_request(route, args, provider) } fn json(text: str) -> unknown { <Network>.json_value(text) }";
+    const str GATE: "fn call(route: str, args: map = map(), provider?: str) -> str { const conn: NetworkConnection = self.parent(); conn.tool_request(route, args, provider) } fn json(text: str) -> unknown { <Network>.json_value(text) }";
 
     /// The provider's public key: its grants and receipts must be signed by it.
     str! provider: '';
@@ -149,7 +149,12 @@ NetworkConnection: {
      * the link and this policy's tools for the provider. Returns the tools' names. Throws with the reason when the
      * provider refuses (or the grant doesn't match the voucher).
      */
-    fn send_voucher() -> list {
+    fn send_voucher() -> list { self.take_grant(self.post_voucher()) }
+
+
+    /// Sign this connection's voucher and send it to the provider: the provider's grant (an envelope), not yet taken.
+    /// Throws with the provider's reason when it refuses.
+    fn post_voucher() -> str {
         const network = self.network();
         using body = new NetworkVoucher {
             voucher: self.voucher,
@@ -170,7 +175,7 @@ NetworkConnection: {
             ('headers', map(('content-type', 'application/json'))),
             ('body', voucher),
         ));
-        self.take_grant(<Network>.expect(response, 'grant'))
+        <Network>.expect(response, 'grant')
     }
 
 
@@ -180,6 +185,23 @@ NetworkConnection: {
      */
     fn take_grant(envelope: str!) -> list {
         using msg = new {}; // made first, so it's dropped even when open() throws
+        const grant = self.check_grant(envelope, msg);
+        self.customer = grant.customer;
+        self.spend = grant.spend;
+        self.expires = grant.expires;
+        self.remaining = grant.spend - self.spent;
+        self.routes = grant.routes;
+        self.tools = grant.tools;
+
+        if (self.link != null) drop(self.link);
+        self.link = <NetworkLink>.make(self);
+        self.build()
+    }
+
+
+    /// Open the provider's grant (into `msg`) and check it's for this voucher and within it, changing nothing here.
+    /// Throws when it isn't.
+    fn check_grant(envelope: str!, msg: obj!) -> NetworkGrant {
         self.network().open(envelope, 'grant', msg, self.provider);
         const grant: NetworkGrant = msg.body;
         if (grant.voucher != self.voucher || grant.seq != self.seq) throw('the grant is for another voucher');
@@ -191,16 +213,7 @@ NetworkConnection: {
         for (const tool in grant.tools) {
             if (self.offer.tools.get(tool) == null) throw(`the grant reaches tool '${tool}', which the terms don't have`);
         }
-        self.customer = grant.customer;
-        self.spend = grant.spend;
-        self.expires = grant.expires;
-        self.remaining = grant.spend - self.spent;
-        self.routes = grant.routes;
-        self.tools = grant.tools;
-
-        if (self.link != null) drop(self.link);
-        self.link = <NetworkLink>.make(self);
-        self.build()
+        grant
     }
 
 
@@ -461,7 +474,8 @@ NetworkConnection: {
         const policy = self.policy();
         const names = [];
         for (const (cap_name, cap) in policy.capabilities.fields()) {
-            if (cap.connection == self.name) names.push_back(cap_name);
+            const ours = cap.instance_of('NetworkCapability') || cap.instance_of('NetworkToolCapability');
+            if (ours && cap.connection == self.name) names.push_back(cap_name);
         }
         for (const cap_name in names) drop(policy.capabilities.get(cap_name));
     }
@@ -491,7 +505,7 @@ NetworkLink: {
     #[type_ignore]
     /// Prototype-only constant - reference as <NetworkLink>.FETCH. The link's one function, parsed into each link
     /// (a function has to be inside the sealed part to run confined).
-    str FETCH: "fn fetch(method: str, path: str, body: str, headers: map) -> map { const resp = await Http::fetch(self.url + path, method.lower(), body.len() > 0 ? body : null, headers, timeout = self.timeout, max = self.max); if (resp.get('error') != null) return map(('status', 0), ('headers', map()), ('body', str(resp.get('error')))); map(('status', resp.get('status')), ('headers', resp.get('headers') ?? map()), ('body', Http::text(resp))) }";
+    const str FETCH: "fn fetch(method: str, path: str, body: str, headers: map) -> map { const resp = await Http::fetch(self.url + path, method.lower(), body.len() > 0 ? body : null, headers, timeout = self.timeout, max = self.max); if (resp.get('error') != null) return map(('status', 0), ('headers', map()), ('body', str(resp.get('error')))); map(('status', resp.get('status')), ('headers', resp.get('headers') ?? map()), ('body', Http::text(resp))) }";
 
     /// The provider's URL.
     str! url: '';
@@ -527,7 +541,7 @@ NetworkCapability: {
 
     #[run]
     fn network_call() {
-        const policy = self.parent().parent();
+        const policy = <LimitrValidation>.get_policy(self);
         self.set_result(policy.network.connection(self.connection).call(self.route, <Network>.plain(self.input)));
     }
 }
@@ -548,7 +562,7 @@ NetworkToolCapability: {
 
     #[run]
     fn network_tool() {
-        const policy = self.parent().parent();
+        const policy = <LimitrValidation>.get_policy(self);
         self.set_result(policy.network.connection(self.connection).run_tool(self.tool, <Network>.plain(self.input)));
     }
 }

@@ -163,3 +163,16 @@ Limitr TestMarginsPolicy: {
         assert_eq(meter.value, 2_300_000); // read-only - allow() performs the reset
     }
 }
+
+#[test]
+/// Margin revenue prices overage through an exchange pair, as events do: a credit priced only by its pair still earns.
+fn margins_price_through_exchange_pairs() {
+    using policy = new Limitr {};
+    parse("credits: { pair_tok: { description: 'A token priced by its pair' } } plans: { paired: { default: true, entitlements: { tokens: { limit: { credit: 'pair_tok', mode: 'soft', value: 10 } } } } }", policy);
+    assert(policy.valid(), <LimitrValidation>.error_message);
+    assert(policy.set_exchange_pair('pair_tok', 0.01, 'usd'));
+    policy.create_customer('paired_1', 'paired');
+    assert(policy.allow('paired_1', 'tokens', 110));
+    using breakdown = policy.customer_local_margin_breakdown('paired_1');
+    assert_eq(Num::round(breakdown.get('revenue'), 9), 1, '100 over the limit at $0.01');
+}

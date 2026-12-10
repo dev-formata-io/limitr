@@ -30,9 +30,12 @@ Credit: {
     /// Human-facing label for this credit.
     str! label: 'Credit';
 
-    /// Is this credit overage only (true)?
-    /// If false, treat overage as an indefinite quantity.
+    /// Informational: whether usage of this credit resets (the engine doesn't read it; a limit's own resets decide).
     bool resets: false;
+
+    /// A currency from the exchange table (Ex. 'usd'), made a credit by the limit or topup that uses it: a cap in it
+    /// still counts every credit that converts into it, as a cap in a currency does.
+    bool from_exchange: false;
 
 
     #[schema((target: obj, target_val: float): bool => {
@@ -58,7 +61,7 @@ Credit: {
      *             fn overhead(units: float, context?: obj) -> float {
      *                 const rate = self.rates.get(context?.model ?? '');
      *                 if (rate == null) return units * self.overhead_cost;
-     *                 (context.input * rate.input) + (context.output * rate.output)
+     *                 ((context.input ?? 0) * rate.input) + ((context.output ?? 0) * rate.output)
      *             }
      *         }
      *     }
@@ -188,13 +191,7 @@ Credit: {
         if (self.pricing_model == 'flat') return quantity * self.price.amount;
         if (self.pricing_model == 'tiered') {
             // walk the bands directly (exact slices, no large-total subtraction)
-            if (quantity < 0) {
-                // locals on purpose: Stof binds earlier params before evaluating later args,
-                // so `self.price_of(-quantity, offset + quantity)` would see the new quantity
-                const refund_qty = 0 - quantity;
-                const refund_from = offset + quantity;
-                return 0 - self.price_of(refund_qty, refund_from);
-            }
+            if (quantity < 0) return 0 - self.price_of(-quantity, offset + quantity);   // a refund: the units it gives back
             let total = 0;
             let cur = offset;
             const end = offset + quantity;

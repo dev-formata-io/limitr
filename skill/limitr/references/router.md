@@ -14,13 +14,14 @@ Limitr policy: {
     router: {
         customer: null          // who a call is for when nothing names anyone
         feature: null           // the feature, likewise
-        unknown: 'refuse'       // a model the catalog doesn't have: 'refuse' it, or 'price' it at unknown_prices
+        unknown: 'refuse'       // a model the catalog doesn't have: 'refuse' it, 'price' it at unknown_prices, or
+                                // 'reported': price it at what its provider says it cost (Ex. OpenRouter)
         unknown_prices: null    // USD per million tokens: { input, output, cache_read?, cache_write? }
         vendor_plan: null       // a plan for vendor customers ('vendor:<provider>'), made on a provider's first call
         content: false          // put the request and answer text on router-call events
         catalog: null           // catalog entries over the bundled ones (same shape, below)
 
-        fn before(call: obj) -> unknown { ... }   // a reason (str) refuses the call; null lets it go
+        fn before(call: obj) -> unknown { ... }   // a reason (str or {message, retry_after}) refuses the call; null lets it go
         fn after(call: obj) { ... }               // after a call that worked
         fn error(call: obj) { ... }               // after a call that failed, was refused, or was stopped
     }
@@ -30,12 +31,19 @@ Limitr policy: {
 Every field is optional, and so is the section: with no hooks, every call (of a model the catalog has) is allowed,
 priced, and reported. `before` is always followed by `after` or `error`, so a hold made in `before` can always be
 settled or released. A refusal from `before` reaches the caller as the AI package's `denied` error (through a
-provider's SDK, the provider's 403).
+provider's SDK, the provider's 403). A refusal can say when to try again: return `{message, retry_after}` (seconds),
+and `retry_after` is on the `denied` error and a `retry-after` header on the 403 (the SDK's error carries it). SDKs
+don't retry a 403 on their own, so the app decides whether to wait (Ex. a budget that resets next month). Add
+`kind: 'rate_limit'` and the SDK gets the provider's rate limit error instead (a 429 with `retry-after`), which SDKs
+retry on their own once the wait is over (Ex. a per-minute limit). The error is `denied` either way.
 
 **Who a call is for:** the call's meta `customer` (from the SDK: a call's own options or the `x-limitr-customer`
-header), then the request's own metadata (Anthropic's `metadata.user_id`, OpenAI's `user`), then `router.customer`.
-The feature is the meta `feature` (the `x-limitr-feature` header), then `router.feature`. Customers must exist, as
-for any engine call; hooks that call the engine on an unknown customer get its usual denial.
+header), then the request's own metadata (Anthropic's `metadata.user_id`, OpenAI's `user`), then `router.customer`,
+then the `default` customer. The feature is the meta `feature` (the `x-limitr-feature` header), then
+`router.feature`. The `default` customer is made on the policy's default plan the first time a call needs it (with no
+plans it isn't made, and calls are still reported for `default`), so an empty policy reports every call with no setup.
+Any other customer must exist, as for any engine call; hooks that call the engine on an unknown customer get its usual
+denial.
 
 The engine loads and checks the section with the module (`#[limitr_valid]`, `#[limitr_policy_updated]`), so a policy
 published by Limitr Cloud with a changed `router` takes effect on the next call, and keeps the providers the SDK set.
@@ -51,11 +59,12 @@ Each hook gets the call:
 | `vendor` | before | The provider's vendor customer (`vendor:anthropic`) with a `vendor_plan`, else null. |
 | `provider`, `model` | before | The catalog's provider and the model ID (Ex. `'anthropic'`, `'claude-sonnet-5-5'`). |
 | `entry` | before | The catalog's model (`prices`, `context`, `max_output`, `tiers`), or a stand-in for an unknown model. |
-| `input`, `exact` | before | The counted input tokens, and whether the count is exact (Claude's is an estimate). |
+| `input`, `exact` | before | The counted input tokens, and whether the count is exact (Claude's is an estimate, corrected by what earlier calls to the model reported). |
 | `request` | before | The request in the common format (`messages`, `system`, `max_tokens`, `meta`, ...). |
 | `policy` | before | The policy, for engine calls: `call.policy.allow(call.customer, 'chat', 1)`. |
 | `data` | before | A map for the hooks' own values (Ex. a hold from `reserve`). |
 | `usage`, `cost` | after | Tokens by kind (`input`, `output`, `cache_read`, `cache_write`, ...) and their price in USD. |
+| `priced_by` | after | How `cost` was found: `catalog`, `reported` (the provider's own figure, for a model the catalog doesn't have), or `unknown_prices`. |
 | `error` | error | The AI package's error (`kind`, `message`, ...). |
 | `outcome` | after/error | `ok`, `refused`, `error`, or `cancelled` (a stream stopped early). |
 
@@ -89,7 +98,13 @@ router: {
 ```
 
 A dollar budget: cap the call at what's left (`allowance`), hold its worst case, settle what it cost, release on an
-error.
+error. The cap and the hold use the input count made before the call, an estimate unless the model's vocabulary is
+loaded. The router corrects estimates by what the provider reported on earlier calls to the same model: it fits a
+fixed part (the provider's framing) plus a share of the estimate (text that tokenizes denser or lighter than
+estimated), from five running sums per model kept across policy updates. After a model's first call the framing is
+right, and after calls of a couple of sizes the estimate is within a few percent; until then, spend can end slightly
+over. A provider's `count: 'api'` (Ex. `providers: {
+anthropic: { count: 'api' } }` on the router) counts exactly from the first call, for one more request per call.
 
 ```stof
 router: {
@@ -125,24 +140,50 @@ router: {
 }
 ```
 
+A rate limit that says when to try again: a request credit that resets every minute, and a refusal with the time
+until its next reset (`resets`, in ms). `kind: 'rate_limit'` makes it the provider's 429, so an SDK waits and retries.
+
+```stof
+plans: {
+    free: {
+        default: true
+        entitlements: { chat: { limit: { credit: 'request', value: 60, resets: true, reset_inc: 1min } } }
+    }
+}
+router: {
+    fn before(call: obj) -> unknown {
+        if (call.policy.allow(call.customer, 'chat', 1)) return null;
+        const wait = call.policy.resets(call.customer, 'chat') - Time::now();
+        {'message': 'too many requests', 'retry_after': Num::ceil(wait as s) as int, 'kind': 'rate_limit'}
+    }
+}
+```
+
 More designs (stacking, a credit per model) are in `patterns.md`; in a router they go in these hooks.
 
 ## The catalog
 
-The bundled catalog (`src/router/catalog`, one file per provider; its `mod.stof` shows the shape) lists each
-provider: `adapter` (the AI package adapter for its API), `url`, `hosts` (where its key may go, and which requests
-are priced as it), `key` (the key's name), `free` (every model costs nothing, Ex. a local server), `source` and
-`checked` (where and when its prices were checked), and `models`. Each model has `label`, `context`, `max_output`
-(optional), `prices` in USD per million tokens (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`),
-optional `tiers` (`{ above, prices }`: higher prices for a prompt over `above` tokens), and optional `changes`
-(`{ from: 'YYYY-MM-DD', prices, tiers }`: announced prices that apply from their date, UTC). A price can be a function
-of the call instead of a number (`fn input(call: obj) -> float { ... }`), for one that changes: DeepSeek's are, by
-its peak hours. `router.catalog()` in the SDKs shows a function's value now, and lists it in the model's `dynamic`.
+The bundled catalog (`src/router/catalog`, one file per provider; its `mod.stof` shows the shape) lists each provider:
+`adapter` (the AI package adapter for its API), `url`, `hosts` (where its key may go, and which requests are priced as
+it), `key` (the key's name), `free` (every model costs nothing, Ex. a local server), `reports_cost` (its usage says
+what each call cost, in USD: OpenRouter's does), `source` and `checked` (where and when its prices were checked), and
+`models`. Each model has `label`, `aliases` (optional), `context`, `max_output` (optional), `prices` in USD per
+million tokens (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), optional `tiers` (`{ above, prices
+}`: higher prices for a prompt over `above` tokens), and optional `changes` (`{ from: 'YYYY-MM-DD', prices, tiers }`:
+announced prices that apply from their date, UTC). A price can be a function of the call instead of a number (`fn
+input(call: obj) -> float { ... }`), for one that changes: DeepSeek's are, by its peak hours. `router.catalog()` in
+the SDKs shows a function's value now, and lists it in the model's `dynamic`.
 
-It has Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, and Groq with models and prices; Mistral, Cerebras, Together
-AI, Fireworks AI, and OpenRouter with how to reach them but no models yet; and Ollama, vLLM, and LM Studio on the
-local machine, free. A model the catalog doesn't have follows `unknown`. Known gaps: GPT-6's input counts are
-estimates (its tokenizer isn't public), DeepSeek's off-peak price doesn't know Chinese public holidays, and xAI's prices over 200K tokens aren't published.
+It has Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, Groq, Mistral, Cerebras, Together AI, and Fireworks AI with
+models and prices (for Together and Fireworks, their most used models); OpenRouter, priced by the cost it reports; and
+Ollama, vLLM, and LM Studio on the local machine, free. A model can list `aliases`, other names it's found by (Ex.
+Mistral's 'mistral-large-latest'). A model the catalog doesn't have follows `unknown`. With `unknown: 'reported'`, a
+provider that reports each call's cost (`reports_cost`) has its unlisted models priced at that figure: every
+OpenRouter model works with no catalog entry (with your own provider key on OpenRouter, BYOK, the figure is only
+OpenRouter's fee). Other providers' unlisted models are then refused, unless `unknown_prices` are set. Either way, a
+reported cost goes over `unknown_prices`; a model in the catalog keeps the catalog's price. Known gaps: GPT-6's input
+counts are estimates (its tokenizer isn't public), DeepSeek's off-peak price doesn't know Chinese public holidays, and
+xAI's prices over 200K tokens aren't published.
 
 A policy's `router.catalog` has the same shape and comes first, field by field (Ex. a negotiated price, a private
 model, or a provider of your own with its `adapter`, `url`, and `hosts`):
@@ -175,7 +216,8 @@ Sent when each call is over (after `after` or `error`), as `router-call`:
 
 ```json
 { "customer": "acme", "vendor": null, "feature": "chat", "provider": "anthropic", "model": "claude-sonnet-5-5",
-  "input": 12, "exact": false, "usage": { "input": 12, "output": 40 }, "cost": 0.000424, "outcome": "ok", "ms": 812 }
+  "input": 12, "exact": false, "usage": { "input": 12, "output": 40 }, "cost": 0.000424, "priced_by": "catalog",
+  "outcome": "ok", "ms": 812 }
 ```
 
 A failed or refused call adds `error` (`kind`, `message`). With `router.content: true`, it also carries `messages`,

@@ -98,6 +98,8 @@ Limitr TestLifecyclePolicy: {
 
     // customer id -> list of previous_plan values seen on customer-plan-changed
     map plan_changes: map();
+    /// When set (a list), the IDs of customers sent in customer-set events, in order.
+    list customer_sets: null;
 
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -111,6 +113,13 @@ Limitr TestLifecyclePolicy: {
             if (pair[1].topup == topup) out.push_back(pair[1]);
         }
         out
+    }
+
+
+    #[customer-set]
+    fn record_customer_set(customer: obj) {
+        if (self.customer_sets == null || customer.parent()?.parent() != self) return; // only this test policy
+        self.customer_sets.push_back(customer.id);
     }
 
 
@@ -347,7 +356,7 @@ fn api_plan_trial_period() {
     const plan = root.policy.plans.paid;
     assert_eq(root.policy.plan_trial_period('paid'), null);
 
-    plan.trial_period = 7days; // no await between set and restore - safe with async tests
+    plan.trial_period = 7days; // set and restored around two calls: tests run side by side, so others may see it
     const by_plan = root.policy.plan_trial_period('paid');
     const by_customer = root.policy.plan_trial_period('cj');
     plan.trial_period = null;
@@ -367,5 +376,27 @@ fn api_trial_needs_subscription() {
     const message = <LimitrValidation>.error_message;
     assert(message.contains('no "subscription" entitlement'));
     assert(message.contains('free'));
-    assert(<LimitrValidation>.valid_plan_trial_period(root.policy.plans.paid, 14days) || !root.policy.plans.paid.entitlements.get('subscription'));
+    const subscribed = root.TestPlans.TestPlansPolicy.plans.at(0)[1];   // a plan with a subscription
+    assert(subscribed.entitlements.get('subscription') != null);
+    assert(<LimitrValidation>.valid_plan_trial_period(subscribed, 14days), <LimitrValidation>.error_message);
+}
+
+#[test]
+/// create_customer on an existing ID replaces its metadata (the old object goes with it) and changes its plan the
+/// way set_customer_plan does (its event included). set_customer_refs sends customer-set.
+fn creating_an_existing_customer_updates_it() {
+    const policy = self.TestLifecyclePolicy;
+    policy.create_customer('again', 'solo', metadata = 'first: 1');
+    const old_meta = policy.customer('again').metadata;
+    policy.create_customer('again', 'plus', metadata = 'second: 2');
+    const customer = policy.customer('again');
+    assert_eq(customer.metadata.second, 2);
+    assert_not(Obj::exists(old_meta), 'the old metadata was dropped');
+    assert_eq(customer.plan, 'plus');
+    assert_eq(policy.plan_changes.get('again'), ['solo'], 'the plan change sent its event');
+    policy.customer_sets = [];
+    assert(policy.set_customer_refs('again', ['some_org']));
+    assert_eq(customer.refs, ['some_org']);
+    assert_eq(policy.customer_sets.filter((id: str): bool => id == 'again').len(), 1, 'customer-set for the refs');
+    policy.customer_sets = null;
 }

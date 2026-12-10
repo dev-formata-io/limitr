@@ -21,7 +21,6 @@
 // wire format changed: update PROTOCOL.md with it.
 //
 
-#[type_ignore]
 Vectors: {
     consumer_secret: "a47o0A9U6j7LYo/7XUvHLr+wNc8lPWPi79Pn3FPCaxI="
     consumer_public: "quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig="

@@ -27,7 +27,6 @@
 //   consumer  secret a47o0A9U6j7LYo/7XUvHLr+wNc8lPWPi79Pn3FPCaxI=  public quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig=
 //
 
-#[type_ignore]
 Limitr Weather: {
     credits: {
         forecast: { label: 'Forecast', unit: 'forecast', price: { amount: 0.01 } }
@@ -90,7 +89,6 @@ Limitr Weather: {
     }
 }
 
-#[type_ignore]
 Limitr Maps: {
     credits: {
         lookup: { label: 'Lookup', unit: 'lookup', price: { amount: 0.05 } }
@@ -112,7 +110,6 @@ Limitr Maps: {
     }
 }
 
-#[type_ignore]
 Limitr Agent: {
     network: {
         key: 'quMqUnOWtAeYIIxUlcMBO7HdUb5GASQMJFUZTQCFXig='
@@ -470,4 +467,16 @@ fn cancel_removes_the_toolbox() {
     assert_null(agent.capability('acme_weather_compare'));
     assert_null(agent.capability('acme_weather_forecast'));
     assert_null(agent.network.connection('acme_weather'));
+}
+
+#[test]
+fn logic_that_is_only_looked_at_is_confined() {
+    // a provider's logic can mark its functions with any attribute: while it's checked (valid(), or before a voucher
+    // is signed), none of them may be found by funcs() and run for the host, unsealed
+    using scratch = new {};
+    parse('#[limitr_valid] fn veto(policy: obj) -> bool { false } fn tool(input: map) -> unknown { 1 }', scratch, 'stof', 'untrusted');
+    assert(funcs(attributes = 'limitr_valid').any((f: fn): bool => f.obj() == scratch), 'found before it is sealed');
+    <Network>.confine(scratch);
+    assert_not(funcs(attributes = 'limitr_valid').any((f: fn): bool => f.obj() == scratch));
+    assert_eq(typeof scratch.get('tool'), 'fn', 'its tools can still be looked at');
 }

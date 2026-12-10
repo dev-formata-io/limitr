@@ -447,3 +447,26 @@ Limitr TestPricingPolicy: {
         assert_eq(grant.value, 0);
     }
 }
+
+#[test]
+/// A negative price is a validation error (false, with a message), not a thrown error.
+fn a_negative_price_is_not_valid() {
+    using policy = new Limitr {};
+    parse("credits: { tok: { price: { amount: -1 } } } plans: { p: { default: true, entitlements: { e: { limit: { credit: 'tok', value: 1 } } } } }", policy);
+    assert_not(policy.valid());
+    assert(<LimitrValidation>.error_message.contains('negative'), <LimitrValidation>.error_message);
+}
+
+
+#[test]
+fn tiers_must_each_cover_their_own_range() {
+    using open = new Limitr {};
+    parse("credits: { tok: { pricing_model: 'tiered', tiers: [{ up_to: 10, price: { amount: 1 } }, { price: { amount: 0.5 } }, { price: { amount: 0.4 } }] } } plans: { p: { default: true, entitlements: { e: { limit: { credit: 'tok', value: 1 } } } } }", open);
+    assert_not(open.valid());
+    assert(<LimitrValidation>.error_message.contains('open-ended'), <LimitrValidation>.error_message);
+
+    using same = new Limitr {};
+    parse("credits: { tok: { pricing_model: 'volume', tiers: [{ up_to: 10, price: { amount: 1 } }, { up_to: 10, price: { amount: 0.8 } }, { price: { amount: 0.5 } }] } } plans: { p: { default: true, entitlements: { e: { limit: { credit: 'tok', value: 1 } } } } }", same);
+    assert_not(same.valid());
+    assert(<LimitrValidation>.error_message.contains('up_to 10'), <LimitrValidation>.error_message);
+}

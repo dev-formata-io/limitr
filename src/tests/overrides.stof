@@ -25,9 +25,9 @@ Limitr TestGuardedLimitr: {
     /// Entitlements this policy refuses before the engine looks at them.
     list blocked: ['beta'];
 
-    fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false) -> bool {
+    fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false, detail: bool = false) -> bool | map {
         if (self.blocked.contains(entitlement)) return false;
-        self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force)
+        self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force, detail)
     }
 }
 
@@ -63,9 +63,9 @@ OverrideTests: {
             credits: { req: {} }
             plans: { p: { default: true, entitlements: { api: { limit: { credit: 'req', mode: 'hard', value: 1 } } } } }
 
-            fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false) -> bool {
+            fn allow(id: str!, entitlement: str!, value: float | str = 0, event: bool | str | obj = true, cap: Cap | map = null, overhead?: float, force: bool = false, detail: bool = false) -> bool | map {
                 self.calls += 1;
-                self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force)
+                self.allow<Limitr>(id, entitlement, value, event, cap, overhead, force, detail)
             }
         }`, holder, 'stof');
         const policy: Limitr = holder.policy;

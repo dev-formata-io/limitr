@@ -182,7 +182,7 @@ SyncTests: {
      * Capabilities written in the policy are named after their field, and a tool result is always text.
      */
     fn test_policy_capabilities_and_text_results() {
-        const holder = new {};
+        using holder = new {};
         parse(`Limitr policy: {
             credits: { tok: {} }
             plans: { p: { default: true, entitlements: { a: {} } } }
@@ -206,7 +206,6 @@ SyncTests: {
         using result = new {};
         parse(policy.claude_tool_use('{ "type": "tool_use", "id": "toolu_3", "name": "quote", "input": { "tokens": 1234567 } }'), result, 'json');
         assert_eq(result.content, '24.69');
-        drop(holder);
     }
 
 

@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "Formata, Inc.", email = "info@limitr.dev" }]
-dependencies = ["stof>=0.14.3,<0.15", "websockets>=13"]
+dependencies = ["stof>=0.14.4,<0.15", "websockets>=13"]
 keywords = ["usage-based-billing", "usage-based-pricing", "entitlements", "metering", "feature-flags", "rate-limiting", "llm", "ai-agents", "credits"]
 classifiers = [
     "Programming Language :: Python :: 3",

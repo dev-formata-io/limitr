@@ -31,7 +31,8 @@
 // Core roles: 'state' (voucher and budget state: spend, replay, expiry), 'revoke' (pushes revokes and cancels),
 // 'identity' (identity statements, key rotation), 'payment' (clearing between parties), 'discovery' (an index of
 // manifests). Extension roles are namespaced ('<domain>/<role>', Ex. 'acme.com/audit'); anything that doesn't know one
-// ignores it. This module builds 'state'; the others are contracts (see SPEC.md).
+// ignores it. The reference operator (service.stof) serves 'state', 'identity', and 'discovery'; 'revoke' and 'payment'
+// are contracts (see SPEC.md).
 //
 
 #[type]

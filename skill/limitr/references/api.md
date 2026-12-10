@@ -69,7 +69,7 @@ These meter nothing and show the current period (0 after a pending reset).
 | `create_customer(id, plan = '', type = 'user', label = 'User', refs?, alts?, metadata?)` | Customer | Creates meters and included topup grants. An existing ID is updated. Null if no plan resolves, or the ID contains a period. |
 | `set_customer(stof, event = true)` | Customer | Replace a customer from its Stof/JSON (Ex. loaded from your database). |
 | `customer(id)` / `customer_metadata(id)` / `customer_refs(id)` | | |
-| `set_customer_refs(id, refs)` | bool | |
+| `set_customer_refs(id, refs, event = true)` | bool | Sends `customer-set` (refs decide the plan, scope, and shared caps). |
 | `set_customer_period(id, start?, end?, event = true)` | bool | The billing period `'period'` schedules follow. `end` defaults to one plan period after `start`; no dates: the plan's calendar period. `billing_period(customer)` returns `[start, end]`. |
 | `set_customer_plan(id, plan, overwrite_meters = false)` | bool | Keeps meters unless `overwrite_meters`; kept meters move to the new plan's credit. Moves included topup balances by the new plan's `plan_change`. |
 | `delete_customer(id)` | bool | |
@@ -105,7 +105,7 @@ These meter nothing and show the current period (0 after a pending reset).
 | `plan_for(customer_id, default = true)` / `default_plan()` | Plan | |
 | `set_plan(id, stof)` / `delete_plan(id)` | Plan / bool | Add or replace a plan from Stof. |
 | `plan_period(id)` / `plan_trial_period(id)` / `plan_sub_entitlement_name(id)` | | |
-| `set_notification(name, note)` | | |
+| `set_notification(name, note)` | | `note` has `matches(type, event)` and `fire`, its own or from a type of its own (it's never cast). |
 | `capability(name)` / `set_capability(cap)` / `run_capability(name, args = map(), customer_id?)` | | |
 | `run_capability_json(name, args = map(), customer_id?)` | str | `{ "result": ... }` as JSON, for SDKs (objects come back as data). |
 | `customer_local_margin_breakdown(customer_id)` | map | Revenue, cost (recorded overhead), and margin this period. |
