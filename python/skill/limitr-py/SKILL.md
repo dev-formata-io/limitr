@@ -5,8 +5,8 @@ description: >
   customers, gate calls with allow/check, feature flags and rollouts, give or take a customer's features, reserve
   and settle LLM calls, predict output tokens before a call, handle events, persist customer state, connect to
   Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), route model calls
-  through the policy with Limitr Router (limitr.router(): router.http_client() for a provider's SDK, or router.chat
-  and router.stream), and govern calls made with the Anthropic Python SDK. Use for code that imports limitr or calls Limitr(...) / Limitr.cloud, and for
+  through the policy with Limitr Router (limitr.router(): router.http_client() for a provider's SDK, router.chat
+  and router.stream, router.run for agents, router.listen), and govern calls made with the Anthropic Python SDK. Use for code that imports limitr or calls Limitr(...) / Limitr.cloud, and for
   integrating usage limits, credits, or pricing into a Python app (FastAPI, Flask, Django, workers, agents). Load the
   limitr skill for policy semantics and the stof skill for Stof syntax.
 ---
@@ -240,7 +240,7 @@ def billing(name, event):
 limitr.add_handler('billing', billing)
 ```
 
-- Handlers receive `(name, value)`; objects arrive as dicts (unlike TypeScript's JSON strings). All handlers get every
+- Handlers receive `(name, value)`; objects arrive as dicts (as TypeScript's arrive as plain objects). All handlers get every
   event. `remove_handler(name)` and `clear_handlers()` manage them.
 - Handlers run during the engine call that sent the event, on that thread: keep them quick, and don't call the same
   Limitr instance from one (queue the work instead). A coroutine handler is scheduled on the running event loop.
@@ -315,6 +315,32 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
   closes the call (the hold is released). Errors raise `LimitrRouterError` (a `ValueError`, from `limitr`): `kind`
   (`'denied'` for a refusal), its message, `status`, `retry`, `retry_after` (seconds, when it says), and a refusal's
   `reason`.
+- **Tools** come from three places: the policy's `tools` section (`#[tool]` functions, at any depth), its
+  capabilities (each a tool unless `tool: false`), and the app. Any of them can name an `entitlement`, a feature
+  gate (nothing is counted): a customer without it isn't offered the tool, and a call after it's gone is refused with
+  why. See the limitr skill's `references/router.md` ("Tools and agents").
+- **A provider SDK's tools:** `router.tools(customer='acme', format='anthropic')` gives the policy's tools the
+  customer may use in the SDK's format (`'anthropic'`, `'openai'` for Responses, `'openai_chat'`, `'gemini'`,
+  `'common'`); add them to the request beside your own. `router.run_tools(answer, customer=..., format=...)` runs the
+  policy's calls in the SDK's answer (its object as it is, or a dict) and returns the results in that format; calls
+  to your own tools are left for you. Each call sends a `router-tool` event.
+- **`router.chat`'s tools:** `'policy_tools': True` (or a list of names) offers the policy's; your own go in
+  `'tools'`. `run_tools(answer)` runs the policy's calls in `chat`'s answer; append the answer's `message` and
+  `{'role': 'tool', 'content': [...]}` with every result, and call again.
+- **`router.run(request, customer=None, feature=None, meta=None)`** is that loop done for you (an agent): it offers
+  the policy's tools (by default; `'policy_tools': False` or a list of names), and `'tools'` adds a dict of tools
+  written in Python, `{'weather': {'description', 'schema', 'entitlement'?, 'run': lambda args: ...}}`. Each turn is a
+  call under the policy. It returns `{text, messages, usage, turns, tool_calls, stop, error, model}`, with `stop` as
+  in TypeScript (`'end'`, `'denied'` when the policy refused a turn, a limit, ...); a refusal ends the run instead of
+  raising. A tool that raises gives the model the error. For now, a Python tool can't call back into the same policy
+  during the run. The request's `'limits': {'turns', 'tool_calls', 'time'}` (time in ms).
+- **`router.listen(port=0, host='127.0.0.1', upstream=None)`** starts a server on this machine, on a thread of its
+  own, for clients you can't give `http_client()`, such as the Claude Agent SDK (Claude Code runs as a process of its
+  own): `ClaudeAgentOptions(env={'ANTHROPIC_BASE_URL': server.url, 'ANTHROPIC_CUSTOM_HEADERS': 'x-limitr-customer:
+  acme', ...})`. Each request goes through the router as an SDK's do, then to `upstream` (by default by its path, as
+  in TypeScript). `close()` stops it, or use it in a `with`. For the agent's tool calls, the
+  `python/recipes/claude-agent-sdk` recipe's `governed(policy, customer, options, tokens=None)` for Claude Code's
+  own tools, and `policy_tools(router, customer)` for the policy's (an in-process MCP server).
 - **Request meta:** `x-limitr-meta` (a JSON object, Ex. `json.dumps({'max_cost': 0.02, 'tags': ['search']})` in the
   SDK's `default_headers`), or `meta=` in `chat`/`stream`, only tightens what the policy allows: `max_cost` (USD)
   caps the output so the call costs no more, `fallback: False` keeps it on its own model, `tags` go on its event.

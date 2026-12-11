@@ -5,9 +5,10 @@ import http from 'node:http';
 
 /**
  * A stand-in provider API: Anthropic Messages, OpenAI Responses and Chat Completions (whole or streamed), and Gemini
- * generateContent, each answering `text` with the usage given. Records each request (path, key, and body).
+ * generateContent, each answering `text` with the usage given. Records each request (path, key, and body). With
+ * `toolArgs`, an Anthropic request that offers tools and has no tool result yet calls its first tool with them instead.
  */
-export function fakeAPI({ input = 1000, output = 100, text = 'Hello there', fail = null } = {}) {
+export function fakeAPI({ input = 1000, output = 100, text = 'Hello there', fail = null, toolArgs = null } = {}) {
     const requests = [];
     const words = text.split(/(?<= )/);
     const server = http.createServer((req, res) => {
@@ -26,6 +27,10 @@ export function fakeAPI({ input = 1000, output = 100, text = 'Hello there', fail
                 const usage = { input_tokens: input, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
                 const message = { id: 'msg_1', type: 'message', role: 'assistant', model: params.model, content: [{ type: 'text', text }],
                     stop_reason: 'end_turn', stop_sequence: null, usage };
+                const answered = (params.messages ?? []).some((m) => Array.isArray(m.content) && m.content.some((part) => part.type === 'tool_result'));
+                if (toolArgs && params.tools?.length && !answered && !params.stream) {
+                    return json({ ...message, content: [{ type: 'tool_use', id: 'toolu_1', name: params.tools[0].name, input: toolArgs }], stop_reason: 'tool_use' });
+                }
                 if (!params.stream) return json(message);
                 sse();
                 send('message_start', { type: 'message_start', message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } });

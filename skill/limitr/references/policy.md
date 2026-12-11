@@ -17,6 +17,7 @@ Limitr repo. `!` marks a field that can't be null. Number fields typed `float | 
 | `customers` | obj | `{}` | Customer ID -> `Customer` (engine state). |
 | `alt_customer_ids` | obj | `{}` | Alt ID -> customer ID (engine state). |
 | `capabilities` | obj | `{}` | Capability name -> `Capability`. |
+| `tools` | obj | `{}` | Tools for models: every `#[tool]` function in it, at any depth (see `router.md`, "Tools and agents"). |
 | `estimates` | obj | `{}` | `<entitlement>.<segment>` -> `Estimate` (policy-wide). |
 | `estimate_min_samples` | int | 5 | A customer's own estimate is used from this many samples. |
 | `hold_ttl` | ms | `10min` | How long an unsettled reservation holds room. |
@@ -286,7 +287,10 @@ notifications: {
 
 Named, access-controlled functions in the policy, for the host app, other services, and AI tools: `name`,
 `description`, `version`, `parameters` (list of `{ name, description, schema_type, required }`), `input`, `output`,
-`result`, and optional `plans` / `customers` access filters. `#[run]` functions read `self.input` and write
+`result`, and optional `plans` / `customers` access filters. `tool` (default true) makes it a tool models can call
+through the Limitr Router; false keeps it for the app. `entitlement` names a feature gate: a customer without it
+can't run it (the app's `run_capability` for that customer returns null) or see it as a tool, and nothing is counted
+(a capability that should meter or charge calls the engine itself). `#[run]` functions read `self.input` and write
 `self.output`; they can call any engine function on `root.policy`, host functions, and `Http::fetch` for hosts the
 app allows (Ex. load provider rates into credits). Steps run in order (`#[run(N)]` numbers, then definition order).
 Make each `#[run]` step a plain `fn` and `await` async work inside it (`await self.load_rates()`): an `async fn` step

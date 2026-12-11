@@ -18,3 +18,9 @@ import './call';
 import './router';
 import './api';
 import '../catalog/mod' as self.bundled;   // not `catalog`: that's the API's catalog() function
+
+/// Tools the host runs (see Router.run): the AI package runs a tool with an `mcp` object as `mcp.run(tool, args)`,
+/// which gives the host the arguments whole (its tools aren't Stof functions with parameters to fill).
+host_tools: {
+    async fn run(tool: map, args: map) -> unknown { await LimitrTools::run(tool.get('host'), tool.get('name'), args) }
+}

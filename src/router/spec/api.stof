@@ -99,6 +99,19 @@ async fn chat(request: map!, meta: map = null) -> map {
     catch (error: map) { return {'error': error}; }
 }
 
+/// The policy's tools `customer` may use (null: the router's customer, or the default one), in a provider's tool
+/// format ('anthropic', 'openai', 'openai_chat', 'gemini', or 'common'): `{tools}`, or `{error}`.
+fn tools(customer: str = null, format: str = 'common') -> map {
+    try { return {'tools': self.router().tools_for(customer, format)}; }
+    catch (error) { return {'error': typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)}; }
+}
+
+/// Run the policy's tool calls in a provider's answer for `customer`: `{results}` in that format, or `{error}`.
+async fn run_tools(answer: map!, customer: str = null, format: str = 'common') -> map {
+    try { return {'results': await self.router().run_tools(answer, customer, format)}; }
+    catch (error) { return {'error': typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)}; }
+}
+
 /// Open a streamed call in the common format: `{call}` to read with `next` and stop with `close`, or `{error}`.
 async fn stream(request: map!, meta: map = null) -> map {
     try { return {'call': await self.router().stream(request, meta)}; }
@@ -113,6 +126,19 @@ async fn next(call: unknown) -> map {
 
 /// Stop a streamed call early.
 async fn close(call: unknown) -> bool { await self.router().close(call) }
+
+/// A request run as an agent (see Router.run), with `tools` the host runs (`name`, `description`, `schema`), each
+/// called as the host's `LimitrTools.run(id, name, args)`: `{run}` (`text`, `messages`, `usage`, `turns`,
+/// `tool_calls`, `stop`, and `error` when it stopped on one), or `{error}` when it couldn't start.
+async fn run(request: map!, meta: map = null, tools: list = null, id: str = null) -> map {
+    try {
+        const run = await self.router().run(request, meta, tools, id);
+        const out = map();
+        for (const field in ['text', 'messages', 'usage', 'turns', 'tool_calls', 'stop', 'error', 'model']) out.insert(field, run.get(field));
+        return {'run': out};
+    }
+    catch (error: map) { return {'error': error}; }
+}
 
 /// A request in a provider's own format (`format`: 'anthropic', 'openai', 'openai_chat', or 'gemini'), answered in
 /// that format: `status`, `headers`, and `body`, or `stream` to read with `forward_next`. The SDK that sent it retries

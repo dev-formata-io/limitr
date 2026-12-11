@@ -51,8 +51,10 @@ and `output`.
  * Copy this file into your app and change TOOLS and TOKENS to your policy's entitlements. It uses only the
  * Agent SDK's own options, hooks, and messages, so `query()` stays exactly as you use it today.
  */
-import type { HookCallback, Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { Limitr, LimitrDecision } from '@formata/limitr';
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import type { HookCallback, McpSdkServerConfigWithInstance, Options, SdkMcpToolDefinition, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { Limitr, LimitrDecision, LimitrRouter } from '@formata/limitr';
+import { z } from 'zod';
 
 /** The entitlement that decides each tool. Tools not listed here run as the SDK decides. */
 export const TOOLS: Record<string, string> = {
@@ -82,9 +84,10 @@ export function why(d: LimitrDecision): string {
 /**
  * Options for one governed run. Tools the customer can't use are hidden from the model, every listed tool call
  * is decided by the policy (and counted when allowed), and the run stops before the next model request once the
- * customer has no tokens left. Your own options and hooks are kept.
+ * customer has no tokens left. Your own options and hooks are kept. With `tokens` null, nothing stops the run here:
+ * for model calls the Limitr Router decides (Ex. through `router.listen`), so they're refused there instead.
  */
-export async function governed(policy: Limitr, customer: string, options: Options = {}): Promise<Options> {
+export async function governed(policy: Limitr, customer: string, options: Options = {}, tokens: string | null = TOKENS): Promise<Options> {
     const features = (await policy.features(customer)) ?? [];
     const hidden = Object.entries(TOOLS).filter(([, ent]) => !features.includes(ent)).map(([tool]) => tool);
 
@@ -107,7 +110,7 @@ export async function governed(policy: Limitr, customer: string, options: Option
 
     // After each batch of tool calls, before the next model request: stop the run if no tokens are left.
     const postToolBatch: HookCallback = async () => {
-        const d = await policy.check(customer, TOKENS, 1, undefined, undefined, true);
+        const d = await policy.check(customer, tokens!, 1, undefined, undefined, true);
         return d.allowed ? {} : { continue: false, stopReason: why(d) };
     };
 
@@ -117,7 +120,7 @@ export async function governed(policy: Limitr, customer: string, options: Option
         hooks: {
             ...options.hooks,
             PreToolUse: [...(options.hooks?.PreToolUse ?? []), { hooks: [preToolUse] }],
-            PostToolBatch: [...(options.hooks?.PostToolBatch ?? []), { hooks: [postToolBatch] }],
+            ...(tokens ? { PostToolBatch: [...(options.hooks?.PostToolBatch ?? []), { hooks: [postToolBatch] }] } : {}),
         },
     };
 }
@@ -146,6 +149,33 @@ export async function* metered(policy: Limitr, customer: string, run: AsyncItera
         }
         yield msg;
     }
+}
+
+
+/**
+ * The policy's tools a customer may use (its `tools` section and capabilities, as their entitlements allow), as
+ * Agent SDK tools: each call runs in the policy through the Limitr Router (`router.runTools`), with its entitlement
+ * checked and its `router-tool` event. A policy tool the customer can't use by the time it's called is an error the
+ * model reads.
+ */
+export async function policyToolDefinitions(router: LimitrRouter, customer: string): Promise<SdkMcpToolDefinition<any>[]> {
+    const defs = await router.tools({ customer });
+    return defs.map((def) => {
+        const schema = z.fromJSONSchema(def.schema ?? { type: 'object', properties: {} }) as z.ZodObject<any>;
+        return tool(def.name, def.description ?? '', schema.shape ?? {}, async (args) => {
+            const [result] = await router.runTools({ tool_calls: [{ id: def.name, name: def.name, args }] }, { customer });
+            return { content: [{ type: 'text' as const, text: String(result?.content ?? '') }], isError: result?.error === true };
+        });
+    });
+}
+
+
+/**
+ * The policy's tools as an in-process MCP server for the Agent SDK: `mcpServers: { limitr: await policyTools(router,
+ * customer) }`. The model sees each as `mcp__limitr__<name>` (or your `name`).
+ */
+export async function policyTools(router: LimitrRouter, customer: string, name: string = 'limitr'): Promise<McpSdkServerConfigWithInstance> {
+    return createSdkMcpServer({ name, tools: await policyToolDefinitions(router, customer) });
 }
 ```
 
@@ -193,6 +223,17 @@ async function runAgent(customer: string, prompt: string) {
   the `Query` that `query()` returned (keep a reference to it) and return `{}`.
 - **A spend backstop**: `maxBudgetUsd` in the options caps the run by the SDK's own cost estimate (a client-side
   estimate, not billing data). The policy stays the source of truth.
+- **With the Limitr Router**: let the router decide the model calls instead of `metered` and `TOKENS`: start
+  `router.listen()` and give the options `env: { ...process.env, ANTHROPIC_BASE_URL: server.url,
+  ANTHROPIC_CUSTOM_HEADERS: 'x-limitr-customer: acme' }`, so each model call is priced, budgeted, and refused before it
+  reaches Anthropic, as any router call is (see the limitr skill's `references/router.md`). Keep the hooks for the
+  tools: `governed(policy, customer, options, null)` (null: no token check, the router has it). The recipe's
+  `live-router.mjs` checks it live.
+- **The policy's tools**: `mcpServers: { limitr: await policyTools(router, customer) }` gives the agent the policy's
+  tools the customer may use (its `tools` section and capabilities) as an in-process MCP server, `mcp__limitr__<name>`.
+  Each call runs in the policy through `router.runTools`: gated by its entitlement and reported as a `router-tool`
+  event. `policyToolDefinitions(router, customer)` gives the tool definitions alone. The recipe needs `zod` (a peer of
+  the Agent SDK).
 - **Observe only**: drop the hooks, keep `metered`, and make the entitlements `observe`: usage is recorded and
   analyzed in Limitr Cloud, and nothing is refused.
 

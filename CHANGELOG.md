@@ -51,12 +51,36 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   for 0.8 keeps working: an event's hidden `toString()` gives its JSON, so `JSON.parse(value as string)` (and the
   `typeof value === 'string'` check) still read it, and `value` is typed `any`, so `value as string` still compiles.
   That bridge is deprecated and goes at 1.0; drop the `JSON.parse` when you upgrade.
+- **Request copies keep their functions where they are:** the router copied a request (with meta, or a fallback)
+  deeply, which copied the functions in its tools onto the router, so it offered them on every later call. It copies
+  only the request's own fields now.
 - **Router errors you can act on:** `router.chat` and `router.stream` throw a `LimitrRouterError` (TypeScript and
   Python; in Python it's a `ValueError`) with the AI package's error whole: `kind` (`'denied'` for a refusal),
   `message`, `status`, `retry`, `retryAfter` / `retry_after`, and a refusal's `reason`. Before, the error was a string
   with the engine's call chain in it.
-- **A Router tutorial** in both SDKs (`tutorial/router`): eight short programs, from a first call to your own models,
-  each with a spot to paste a key, and run in CI against a stand-in API.
+- **Agents under the policy: `router.run`** (TypeScript and Python) runs a request as an agent: it calls the model,
+  runs the tools it asks for, sends the results back, and repeats until the model is done, with each turn a call under
+  the policy. The tools are written in the app's own language (`tools: { weather: { description, schema, run } }`),
+  and the run comes back with its text, conversation, usage over every call, turns, tool calls, and why it stopped
+  (`'denied'` when the policy refused a turn, which ends the run instead of throwing).
+- **Tools from the policy, the app, or a request, in every way in:** a policy's `tools` section holds `#[tool]`
+  functions (at any depth, so tools can be parsed into it), and a capability is a tool too unless it says
+  `tool: false`. Any tool can name an `entitlement`: a feature gate (nothing is counted) that decides who's offered it
+  and refuses a call once it's gone. `router.run` offers the policy's tools beside the app's own (`policy_tools` to
+  narrow or turn them off), `router.chat` and `router.stream` offer them when asked, and `router.tools` /
+  `router.runTools` (`run_tools`) put them in a request made with any provider's SDK: the tools in its format
+  (Anthropic, OpenAI Responses and Chat, Gemini), and the results of the calls the model makes. Each tool call sends
+  a `router-tool` event. Tool names must be unique, and a tool naming an unknown entitlement is refused when the
+  router loads. A capability's `entitlement` gates the app's `run_capability` for a customer too. The Claude Agent
+  SDK recipe's `policyTools` / `policy_tools` give an agent the policy's tools as an in-process MCP server.
+- **`router.listen`** (TypeScript on Node, and Python) starts a server on the app's machine for clients that can't
+  take `router.fetch`, Ex. the Claude Agent SDK, which runs Claude Code as a process of its own: point its
+  `ANTHROPIC_BASE_URL` at the server and name the customer in `ANTHROPIC_CUSTOM_HEADERS`, and each of the agent's model
+  calls goes through the router. The Claude Agent SDK recipe's `governed` takes `tokens: null` to leave model calls to
+  the router, and `live-router.mjs` checks the pair live.
+- **A Router tutorial** in both SDKs (`tutorial/router`): eleven short chapters, from a first call to your own models,
+  tools, agents, and the Claude Agent SDK, each with a spot to paste a key, and run in CI against a stand-in API (the
+  Agent SDK chapter, which needs Claude Code, has a live check instead).
 - **A live catalog from Limitr Cloud:** a `router-catalog` record over the Cloud connection (the SDKs now accept it)
   gives the router a catalog read between the policy's `router.catalog` and the bundled one, so prices and models
   change without a release (`LimitrRouter.set_catalog`). It's checked first (one that doesn't is logged, and the one

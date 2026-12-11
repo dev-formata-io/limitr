@@ -50,6 +50,9 @@ Router: {
     #[type_ignore]
     /// Prototype-only constant - reference as <Router>.EVENT. The event every call sends when it's over.
     const str EVENT: 'router-call';
+
+    /// Prototype-only constant - reference as <Router>.TOOL_EVENT. The event every tool call through the router sends.
+    const str TOOL_EVENT: 'router-tool';
     #[type_ignore]
     /// Prototype-only constant - reference as <Router>.UNKNOWN. What to do with a model the catalog doesn't have.
     const list UNKNOWN: ['refuse', 'price', 'reported'];
@@ -186,7 +189,28 @@ Router: {
 
     #[static]
     /// Check the policy's router: its field types and its settings.
-    fn check(policy: obj!) -> bool { <Router>.check_router(policy, policy.router) }
+    fn check(policy: obj!) -> bool { <Router>.check_router(policy, policy.router) && <Router>.check_tools(policy) }
+
+
+    #[static]
+    /// Check the policy's tools: each name used once (across its `tools`, at any depth, and its capabilities), and
+    /// each entitlement a tool names one that some plan has. False, with <LimitrValidation>.error_message, otherwise.
+    fn check_tools(policy: obj!) -> bool {
+        const seen = map();
+        for (const tool in <Router>.tool_defs(policy)) {
+            const name = tool.get('name');
+            const where = tool.get('source') == 'capability' ? `the capability '${name}'` : `the tool '${name}' in tools`;
+            if (seen.get(name) != null) {
+                return <LimitrValidation>.error(`The policy has two tools named '${name}' (${seen.get(name)} and ${where}): tool names must be unique`);
+            }
+            seen.insert(name, where);
+            const entitlement = tool.get('entitlement');
+            if (entitlement != null && <Router>.unnamed(policy, entitlement) != null) {
+                return <LimitrValidation>.error(`${where} names the entitlement '${entitlement}', which isn't in any of the policy's plans`);
+            }
+        }
+        true
+    }
 
 
     #[static]
@@ -645,6 +669,29 @@ Router: {
             }
         }
         null
+    }
+
+
+    #[ai-approve]
+    /// A tool with an entitlement is a feature gate: a call is refused when the customer no longer has it (Ex. their
+    /// plan changed during the run), and the model gets why as the tool's error result. Nothing is counted: a tool
+    /// that should meter or charge does so itself.
+    async fn router_approve(ctx: obj, call: obj) -> unknown {
+        const tool = <Ai>.find_tool(ctx.request.tools, call.name);
+        const entitlement = tool?.get('entitlement');
+        if (entitlement == null) return null;
+        const customer = <Router>.meta_customer(ctx.request.meta) ?? self.customer ?? <Router>.DEFAULT;
+        <Router>.tool_refusal(self.policy(), customer, entitlement as str, call.name)
+    }
+
+
+    #[ai-result]
+    /// After each tool call a run makes: its 'router-tool' event.
+    async fn router_result(ctx: obj, call: obj) {
+        const tool = <Ai>.find_tool(ctx.request.tools, call.name);
+        const customer = <Router>.meta_customer(ctx.request.meta) ?? self.customer ?? <Router>.DEFAULT;
+        const outcome = call.get('refused') == true ? 'refused' : (call.error ? 'error' : 'ok');
+        await <Router>.tool_event(customer, call.name, tool, outcome, call.time, call.error ? call.content : null);
     }
 
 
@@ -1283,10 +1330,337 @@ Router: {
         }
     }
 
+    /**
+     * A request run as an agent (the AI package's `agent`): the model is called, the tools it asks for run, their
+     * results go back, and it repeats until the model is done or a limit is reached (`limits`: `turns`,
+     * `tool_calls`, `time`). Every turn is a call under the policy, with its own hooks and event. `host_tools` are
+     * tools the host runs (`name`, `description`, `schema`), each called through `LimitrTools::run(id, name, args)`;
+     * the request's own `tools` (AI package tool maps) run as they are. Returns the run as a map (`text`, `messages`,
+     * `usage`, `turns`, `tool_calls`, `stop`, `error`, `model`). A refusal stops the run (`stop: 'denied'`), with everything so far.
+     */
+    async fn run(request: map!, meta: map = null, host_tools: list = null, id: str = null) -> map {
+        const req = self.offer_tools(self.with_fallback(<Router>.with_meta(request, meta)), host_tools, id, true);
+        await self.ai.agent(req, self)
+    }
+
     /// A request in the common format (a map), with `meta` (Ex. `customer`, `feature`) over its own: the response,
-    /// as a map. Errors are thrown as the AI package's error maps (a refusal is the kind 'denied').
+    /// as a map. Errors are thrown as the AI package's error maps (a refusal is the kind 'denied'). The policy's tools
+    /// are offered when the request asks (`policy_tools: true`, or a list of names); their calls are the caller's to
+    /// run (Ex. with `run_tools`).
     async fn chat(request: map!, meta: map = null) -> map {
-        await self.ai.chat(self.with_fallback(<Router>.with_meta(request, meta)), self)
+        await self.ai.chat(self.offer_tools(self.with_fallback(<Router>.with_meta(request, meta)), null, null, false), self)
+    }
+
+
+    /*****************************************************************************
+     * Tools: the policy's (#[tool] functions under its `tools`, and its capabilities), the host's, and a request's.
+     *****************************************************************************/
+
+    /// The request with the tools `customer` may use: the request's own, then the host's (`host_tools`, run through
+    /// `LimitrTools::run(id, name, args)`), then the policy's, unless a tool of the same name is already offered. The
+    /// policy's are offered when `request.policy_tools` asks (true, or a list of names), or by default when
+    /// `policy_default` (a run). A tool with an `entitlement` the customer doesn't have isn't offered. The customer
+    /// goes in the request's meta, for the tool hooks.
+    fn offer_tools(request: map!, host_tools: list = null, id: str = null, policy_default: bool = false) -> map {
+        const asked = request.get('policy_tools') ?? policy_default;
+        const has_tools = request.get('tools') != null || (host_tools != null && host_tools.len() > 0);
+        if (asked == false && !has_tools) return request;
+        const policy = self.policy();
+        const customer = self.tool_customer(request);
+        const out = <Router>.shallow(request);
+        out.remove('policy_tools');
+        const meta = map();
+        for (const (key, value) in request.get('meta') ?? map()) meta.insert(key, value);
+        meta.insert('customer', customer);
+        out.insert('meta', meta);
+
+        const tools = [];
+        const names = map();   // the names offered so far
+        for (const tool in request.get('tools') ?? []) {
+            if (typeof tool == 'map' && !<Router>.sees(policy, tool, customer)) continue;
+            tools.push_back(tool);
+            names.insert(typeof tool == 'map' ? tool.get('name') : tool.name, true);
+        }
+        for (const tool in host_tools ?? []) {
+            const entitlement = tool.get('entitlement');
+            const host = {
+                'name': tool.get('name'),
+                'description': tool.get('description') ?? '',
+                'schema': tool.get('schema') ?? {'type': 'object', 'properties': map()},
+                'mcp': root.LimitrRouter.host_tools,   // run as `mcp.run(tool, args)`, with the arguments whole
+                'host': id,
+                'source': 'host',
+            };
+            if (entitlement != null) host.insert('entitlement', entitlement);
+            if (!<Router>.sees(policy, host, customer)) continue;
+            tools.push_back(host);
+            names.insert(host.get('name'), true);
+        }
+        if (asked != false) {
+            for (const tool in self.policy_tools(customer)) {
+                if (names.get(tool.get('name')) != null) continue;   // the caller's own tool of that name wins
+                if (typeof asked == 'list' && !(asked as list).contains(tool.get('name'))) continue;
+                tools.push_back(tool);
+            }
+        }
+        out.insert('tools', tools);
+        out
+    }
+
+    /// Who a request is for, for its tools: its meta's customer, its own metadata, the router's, or the default
+    /// customer (made on the default plan the first time it's needed, as for a call).
+    fn tool_customer(request: map!) -> str {
+        const named = <Router>.meta_customer(request.get('meta'));
+        if (named != null) return named;
+        const metadata = request.get('metadata');
+        if (typeof metadata == 'map' && metadata.get('user_id') != null) return metadata.get('user_id') as str;
+        if (request.get('user') != null) return request.get('user') as str;
+        const customer = self.customer ?? <Router>.DEFAULT;
+        const policy = self.policy();
+        if (customer == <Router>.DEFAULT && policy.customer(customer) == null) policy.create_customer(customer, label = 'Default');
+        customer
+    }
+
+    #[static]
+    /// The customer a request's meta names, or null.
+    fn meta_customer(meta: unknown) -> str {
+        if (typeof meta != 'map') return null;
+        const named = (meta as map).get('customer');
+        named == null ? null : named as str
+    }
+
+    /// The policy's tools `customer` may use (all of them, with no customer), as AI package tool maps: each
+    /// #[tool] function under the policy's `tools` (at any depth), and each capability that's a tool, whose plans,
+    /// customers, and entitlement let the customer see it.
+    fn policy_tools(customer: str = null) -> list {
+        const policy = self.policy();
+        const out = [];
+        for (const tool in <Router>.tool_defs(policy)) {
+            if (customer == null || <Router>.sees(policy, tool, customer)) out.push_back(tool);
+        }
+        out
+    }
+
+    #[static]
+    /// Every tool the policy defines, as tool maps with their `source` ('policy' or 'capability') and `entitlement`.
+    fn tool_defs(policy: obj!) -> list {
+        const out = [];
+        const section = policy.get('tools');
+        if (typeof section == 'obj') <Router>.collect_tools(section as obj, out);
+        const capabilities = policy.get('capabilities');
+        if (typeof capabilities == 'obj') {
+            for (const pair in capabilities.fields()) {
+                const cp = policy.capability(pair[0]);
+                if (cp == null || cp.get('tool') == false) continue;
+                const properties = map();
+                const required = [];
+                for (const param in cp.parameters) {
+                    properties.insert(param.name, {'type': param.schema_type, 'description': param.description});
+                    if (param.required) required.push_back(param.name);
+                }
+                const tool = {
+                    'name': cp.name,
+                    'description': cp.description,
+                    'schema': {'type': 'object', 'properties': properties, 'required': required},
+                    'mcp': <Router>.capability_server(policy),   // runs the capability with the arguments whole
+                    'capability': cp.name,
+                    'source': 'capability',
+                };
+                if (cp.get('entitlement') != null) tool.insert('entitlement', cp.get('entitlement'));
+                out.push_back(tool);
+            }
+        }
+        out
+    }
+
+    #[static]
+    /// The #[tool] functions on `obj` and on its objects, at any depth.
+    fn collect_tools(container: obj!, out: list) {
+        for (const func in container.funcs('tool')) {
+            const tool = <Ai>.tool(func);
+            const config = func.attributes().get('tool');
+            const entitlement = typeof config == 'map' ? (config as map).get('entitlement') : null;
+            if (entitlement != null) tool.insert('entitlement', entitlement);
+            tool.insert('source', 'policy');
+            out.push_back(tool);
+        }
+        for (const pair in container.fields()) {
+            if (typeof pair[1] == 'obj') <Router>.collect_tools(pair[1] as obj, out);
+        }
+    }
+
+    #[static]
+    /// The object a policy's capability tools run on (`run(tool, args)`), made once on the policy.
+    fn capability_server(policy: obj!) -> obj {
+        const existing = policy.get('router_capability_server');
+        if (typeof existing == 'obj') return existing as obj;
+        const server = new RouterCapabilityServer {} on policy;   // its parent is the policy (no field: a request copy mustn't reach it)
+        policy.router_capability_server = server;
+        server
+    }
+
+    #[static]
+    /// Whether `customer` may see `tool`: its entitlement (if it names one) is among the customer's features, and a
+    /// capability's plans and customers let the customer use it.
+    fn sees(policy: obj!, tool: map!, customer: str!) -> bool {
+        const entitlement = tool.get('entitlement');
+        if (entitlement != null) {
+            const features = policy.features(customer);
+            if (features == null || !features.contains(entitlement)) return false;
+        }
+        const capability = tool.get('capability');
+        if (capability != null) {
+            const cp = policy.capability(capability);
+            const plan = policy.plan_for(customer);
+            if (cp == null || !cp.access(plan == null ? null : plan.name, customer)) return false;
+        }
+        true
+    }
+
+    #[static]
+    /// Whether `customer` may call a tool gated by `entitlement` (a feature gate: nothing is counted): null when it
+    /// may, or why not (for the model).
+    fn tool_refusal(policy: obj!, customer: str!, entitlement: str!, tool: str!) -> str {
+        if (policy.allow(customer, entitlement, 0, false)) return null;
+        `the tool '${tool}' needs '${entitlement}', which this customer doesn't have`
+    }
+
+    #[static]
+    /// Send a tool call's 'router-tool' event (`source` null for a tool that wasn't offered).
+    async fn tool_event(customer: str, name: str, tool: map, outcome: str, ms: unknown, error: str = null) {
+        const event = map(
+            ('customer', customer), ('tool', name), ('source', tool == null ? null : (tool.get('source') ?? 'request')),
+            ('entitlement', tool?.get('entitlement')), ('outcome', outcome), ('ms', ms)
+        );
+        if (error != null) event.insert('error', error);
+        await <Event>.send(<Router>.TOOL_EVENT, event);
+    }
+
+    /// The policy's tools for `customer` in a provider's tool format, for a request made with that provider's SDK:
+    /// 'anthropic', 'openai' (Responses), 'openai_chat', 'gemini', or 'common' (the router's own).
+    fn tools_for(customer: str = null, format: str = 'common') -> list {
+        const tools = self.policy_tools(customer ?? self.tool_customer(map()));
+        if (format == 'gemini') {
+            const declarations = [];
+            for (const tool in tools) declarations.push_back({'name': tool.get('name'), 'description': tool.get('description'), 'parameters': tool.get('schema')});
+            return declarations.len() > 0 ? [{'functionDeclarations': declarations}] : [];
+        }
+        const out = [];
+        for (const tool in tools) {
+            const name = tool.get('name');
+            const description = tool.get('description');
+            const schema = tool.get('schema');
+            if (format == 'anthropic') out.push_back({'name': name, 'description': description, 'input_schema': schema});
+            else if (format == 'openai_chat') out.push_back({'type': 'function', 'function': {'name': name, 'description': description, 'parameters': schema}});
+            else if (format == 'openai') out.push_back({'type': 'function', 'name': name, 'description': description, 'parameters': schema});
+            else if (format == 'common') out.push_back({'name': name, 'description': description, 'schema': schema});
+            else throw(`unknown tool format '${format}': use 'anthropic', 'openai', 'openai_chat', 'gemini', or 'common'`);
+        }
+        out
+    }
+
+    /// Run the policy's tool calls in a provider's answer (`format` as in `tools_for`) for `customer`: each through
+    /// its entitlement (a feature gate), with its 'router-tool' event. Returns their results in that format, to
+    /// add to the conversation: Anthropic `tool_result` blocks (for the next user message, beside your own), OpenAI
+    /// Chat `tool` messages, Responses `function_call_output` items, Gemini `functionResponse` parts, or the router's
+    /// own `tool_result` parts. A policy tool the customer can't use (Ex. their plan changed) is refused, with why;
+    /// calls to tools that aren't the policy's are left for the caller.
+    async fn run_tools(answer: map!, customer: str = null, format: str = 'common') -> list {
+        if (customer == null) customer = self.tool_customer(map());   // the router's customer, or the default one
+        const policy = self.policy();
+        const tools = <Router>.tool_defs(policy);
+        const out = [];
+        for (const call in <Router>.tool_calls_in(answer, format)) {
+            const name = call.get('name');
+            const tool = <Ai>.find_tool(tools, name);
+            if (tool == null) continue;
+            const started = Time::now();
+            let content = '';
+            let error = false;
+            let outcome = 'ok';
+            const entitlement = tool.get('entitlement');
+            let refusal = entitlement != null ? <Router>.tool_refusal(policy, customer, entitlement as str, name) : null;
+            if (refusal == null && !<Router>.sees(policy, tool, customer)) refusal = `the tool '${name}' isn't available to this customer`;
+            if (refusal != null) {
+                content = refusal;
+                error = true;
+                outcome = 'refused';
+            } else {
+                try {
+                    content = self.ai.cap(<Ai>.result_text(await <Ai>.invoke(tool, call.get('args') ?? map())));
+                } catch (e, message) {
+                    content = self.ai.cap(<Ai>.reason(message));
+                    error = true;
+                    outcome = 'error';
+                }
+            }
+            await <Router>.tool_event(customer, name, tool, outcome, Time::now() - started, error ? content : null);
+            out.push_back(<Router>.tool_result(format, call, content, error));
+        }
+        out
+    }
+
+    #[static]
+    /// The tool calls in a provider's answer, as `{id, name, args}`.
+    fn tool_calls_in(answer: map!, format: str) -> list {
+        const out = [];
+        if (format == 'anthropic') {
+            const content = answer.get('content') ?? [];
+            for (const block in content) {
+                if (block.get('type') == 'tool_use') out.push_back({'id': block.get('id'), 'name': block.get('name'), 'args': block.get('input') ?? map()});
+            }
+        } else if (format == 'openai_chat') {
+            const message = answer.get('choices')?.at(0)?.get('message') ?? answer;
+            for (const call in message.get('tool_calls') ?? []) {
+                const fn_part = call.get('function') ?? map();
+                out.push_back({'id': call.get('id'), 'name': fn_part.get('name'), 'args': <Router>.json_args(fn_part.get('arguments'))});
+            }
+        } else if (format == 'openai') {
+            for (const item in answer.get('output') ?? []) {
+                if (item.get('type') == 'function_call') out.push_back({'id': item.get('call_id'), 'name': item.get('name'), 'args': <Router>.json_args(item.get('arguments'))});
+            }
+        } else if (format == 'gemini') {
+            const parts = answer.get('candidates')?.at(0)?.get('content')?.get('parts') ?? answer.get('parts') ?? [];
+            for (const part in parts) {
+                const call = part.get('functionCall');
+                if (call != null) out.push_back({'id': call.get('id'), 'name': call.get('name'), 'args': call.get('args') ?? map()});
+            }
+        } else if (format == 'common') {
+            for (const call in answer.get('tool_calls') ?? []) out.push_back({'id': call.get('id'), 'name': call.get('name'), 'args': call.get('args') ?? map()});
+        } else {
+            throw(`unknown tool format '${format}': use 'anthropic', 'openai', 'openai_chat', 'gemini', or 'common'`);
+        }
+        out
+    }
+
+    #[static]
+    /// A tool call's arguments from JSON text (an empty map when there are none).
+    fn json_args(text: unknown) -> map {
+        if (typeof text == 'map') return text as map;
+        if (text == null || text == '') return map();
+        using holder = new {};
+        parse(text as str, holder, 'json');
+        const args = map();
+        for (const pair in holder.fields()) args.insert(pair[0], <Ai>.plain(pair[1]));
+        args
+    }
+
+    #[static]
+    /// One tool result in a provider's format.
+    fn tool_result(format: str, call: map, content: str, error: bool) -> map {
+        if (format == 'anthropic') {
+            const block = {'type': 'tool_result', 'tool_use_id': call.get('id'), 'content': content};
+            if (error) block.insert('is_error', true);
+            return block;
+        }
+        if (format == 'openai_chat') return {'role': 'tool', 'tool_call_id': call.get('id'), 'content': content};
+        if (format == 'openai') return {'type': 'function_call_output', 'call_id': call.get('id'), 'output': content};
+        if (format == 'gemini') {
+            const response = {'name': call.get('name'), 'response': error ? {'error': content} : {'result': content}};
+            if (call.get('id') != null) response.insert('id', call.get('id'));
+            return {'functionResponse': response};
+        }
+        {'type': 'tool_result', 'id': call.get('id'), 'name': call.get('name'), 'content': content, 'error': error}
     }
 
     /// The request with the models after its own in a listed `models` as its fallback, when it has none of its own
@@ -1296,14 +1670,14 @@ Router: {
         const model = (request.get('model') ?? '') as str;
         const fallback = self.fallback_after(model, <Router>.provider_of(model));
         if (fallback == null) return request;
-        const out = copy(request);
+        const out = <Router>.shallow(request);
         out.insert('fallback', fallback);
         out
     }
 
     /// Open a streamed call (common format): read it with `next`, stop it early with `close`.
     async fn stream(request: map!, meta: map = null) -> obj {
-        const owned = <Ai>.owned(self.with_fallback(<Router>.with_meta(request, meta)));
+        const owned = <Ai>.owned(self.offer_tools(self.with_fallback(<Router>.with_meta(request, meta)), null, null, false));
         try {
             const call = await self.ai.stream(owned, self);
             call.router_request = owned;
@@ -1342,8 +1716,31 @@ Router: {
         const merged = map();
         for (const (key, value) in request.get('meta') ?? map()) merged.insert(key, value);
         for (const (key, value) in meta) merged.insert(key, value);
-        const out = copy(request);
+        const out = <Router>.shallow(request);
         out.insert('meta', merged);
         out
+    }
+
+    #[static]
+    /// A new map with `request`'s fields (the same values): a deep copy would copy the functions in its tools onto
+    /// whatever object makes it (Ex. the router, which would then offer them as its own tools).
+    fn shallow(request: map!) -> map {
+        const out = map();
+        for (const (key, value) in request) out.insert(key, value);
+        out
+    }
+}
+
+
+#[type]
+/**
+ * Runs a policy's capabilities as tools (the AI package's `mcp` duck type: `run(tool, args)`, with the arguments
+ * whole). Which customer may see a capability, and its entitlement, are checked before it's offered and when it's
+ * called, so it runs here as the policy's own.
+ */
+RouterCapabilityServer: {
+    fn run(tool: map, args: unknown) -> unknown {
+        const values = typeof args == 'map' ? args as map : map();
+        self.parent().run_capability(tool.get('capability'), values)
     }
 }

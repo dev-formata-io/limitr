@@ -5,8 +5,8 @@ description: >
   customers, gate calls with allow/check, feature flags and rollouts, give or take a customer's features, reserve
   and settle LLM calls, predict output tokens before a call, handle events, persist customer state, and connect to
   Limitr Cloud, load the Limitr Network module (limitr.network(), see the limitr-network skill), route model calls
-  through the policy with Limitr Router (limitr.router(): router.fetch for a provider's SDK, or router.chat and
-  router.stream), and govern agents
+  through the policy with Limitr Router (limitr.router(): router.fetch for a provider's SDK, router.chat and
+  router.stream, router.run for agents, router.listen), and govern agents
   built on the Claude Agent SDK (references/claude-agent-sdk.md) or calls made with the Claude Messages API
   (references/claude-messages.md). Use for code that imports @formata/limitr or calls
   Limitr.new / Limitr.cloud, and for integrating usage limits, credits, or pricing into a Node, Deno, Bun, or browser
@@ -388,6 +388,38 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   `text`, `thinking`, `tool_call`, `usage`, `stop`, ...), and breaking out of it closes the call (the hold is
   released). Errors are a `LimitrRouterError` (exported): `kind` (`'denied'` for a refusal), `message`, `status`,
   `retry`, `retryAfter` (seconds, when it says), and a refusal's `reason`.
+- **Tools** come from three places: the policy's `tools` section (`#[tool]` functions, at any depth), its
+  capabilities (each a tool unless `tool: false`), and the app. Any of them can name an `entitlement`, a feature
+  gate (nothing is counted): a customer without it isn't offered the tool, and a call after it's gone is refused with
+  why. See the limitr skill's `references/router.md` ("Tools and agents").
+- **A provider SDK's tools:** `await router.tools({ customer, format: 'anthropic' })` gives the policy's tools the
+  customer may use in the SDK's format (`'anthropic'`, `'openai'` for Responses, `'openai_chat'`, `'gemini'`,
+  `'common'`); spread them into the request beside your own. `await router.runTools(answer, { customer, format })`
+  runs the policy's calls in the SDK's answer and returns the results in that format (Anthropic `tool_result` blocks
+  for the next user message, OpenAI Chat `tool` messages, ...); calls to your own tools are left for you. Each call
+  sends a `router-tool` event (`customer`, `tool`, `source`, `entitlement`, `outcome`, `ms`, `error`).
+- **`router.chat`'s tools:** `policy_tools: true` (or a list of names) offers the policy's; your own go in `tools`
+  (`[{ name, description, schema }]`). `chat`'s `tool_calls` (`{ id, name, args }`) are what the model asked for:
+  `runTools(answer)` runs the policy's; add the answer's `message` and `{ role: 'tool', content: [...] }` with every
+  result, and call again.
+- **`router.run(request, { customer, feature, meta })`** is that loop done for you (an agent): it offers the policy's
+  tools (by default; `policy_tools: false` or a list of names), and `tools` adds an object of tools written in
+  JavaScript, `{ weather: { description, schema, entitlement?, run: async (args) => ... } }`. It calls the model, runs
+  the tools it asks for, sends the results back, and repeats until the model is done. Each turn is a call under the
+  policy. It resolves to a `LimitrRun`: `text`, `messages`, `usage` (over every call), `turns`, `tool_calls`, `stop`
+  (`'end'`; `'denied'` when the policy refused a turn, with `error`; `'turns'`, `'tool_calls'`, `'time'` for a limit;
+  `'max_tokens'`; `'error'`), `error`, and `model`. A refusal ends the run instead of throwing, with everything so far
+  (go on with `messages: run.messages`). A tool that throws gives the model the error, and the run goes on. Your tool
+  with a policy tool's name wins. The request's `limits: { turns, tool_calls, time }` (time in ms; 10 turns and 50
+  tool calls by default).
+- **`router.listen({ port, host, upstream })`** (Node) starts a server on this machine for clients that can't take
+  `router.fetch`, such as the Claude Agent SDK (Claude Code runs as a process of its own): set its
+  `ANTHROPIC_BASE_URL` to the server's `url`, and `ANTHROPIC_CUSTOM_HEADERS: 'x-limitr-customer: acme'` says who the
+  calls are for. Each request goes through the router as `router.fetch`'s do, then to `upstream` (by default by its
+  path: Anthropic for `/v1/messages`, OpenAI for `/v1/chat/completions` and `/v1/responses`, Gemini for `/v1beta/`).
+  It listens on `127.0.0.1` and a free port by default; `await server.close()` stops it. For the agent's tool calls,
+  `references/claude-agent-sdk.md`'s `governed(policy, customer, options, null)` (null: the router decides model
+  calls) for Claude Code's own tools, and `policyTools(router, customer)` for the policy's (an in-process MCP server).
 - **Who a call is for:** the call's options or the `x-limitr-customer` / `x-limitr-feature` headers, then the
   request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`, then the `default`
   customer, made on the default plan the first time a call needs it. So `await (await Limitr.new()).router()`

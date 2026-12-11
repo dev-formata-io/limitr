@@ -1,7 +1,7 @@
 // Tests for the recipe (limitr-agent.ts), against the real engine and the hooks' real input shapes. Run: npm test
 import assert from 'node:assert/strict';
 import { Limitr } from '@formata/limitr';
-import { governed, metered, why, TOKENS } from './limitr-agent.ts';
+import { governed, metered, policyToolDefinitions, policyTools, why, TOKENS } from './limitr-agent.ts';
 
 const policy = await Limitr.new(`
 policy: {
@@ -60,6 +60,14 @@ await test('your own hooks and options are kept, ours are added after', async ()
     assert.equal(opts.hooks.PostToolBatch.length, 1);
 });
 
+await test('with tokens null (the router decides model calls), only the tool hooks are added', async () => {
+    const mine = async () => ({});
+    const opts = await governed(policy, 'ada', { hooks: { PostToolBatch: [{ hooks: [mine] }] } }, null);
+    assert.equal(opts.hooks.PreToolUse.length, 1);
+    assert.deepEqual(opts.hooks.PostToolBatch, [{ hooks: [mine] }], 'yours are kept, no stop hook added');
+    assert.ok(opts.disallowedTools.includes('WebSearch'), 'tools are still hidden');
+});
+
 await test('a tool call is counted, then denied with the reason at the limit', async () => {
     await policy.ensureCustomer('cy', 'starter');
     const hook = hookOf(await governed(policy, 'cy'), 'PreToolUse');
@@ -106,6 +114,39 @@ await test('usage past a hard limit is still recorded, and the run stops before 
     const res = await stop(batch, undefined, signal);
     assert.equal(res.continue, false);
     assert.equal(res.stopReason, 'agent_tokens limit reached');
+});
+
+await test('the policy\'s tools as Agent SDK tools: run in the policy, gated by entitlement', async () => {
+    const tooled = await Limitr.new(`
+    policy: {
+        plans: { free: { default: true }, pro: { entitlements: { refunds: {} } } }
+        tools: {
+            #[tool({'description': 'Look up an order'})]
+            fn order(id: int) -> str { \`order \${id}: shipped\` }
+            #[tool({'description': 'Refund an order', 'entitlement': 'refunds'})]
+            fn refund(id: int) -> str { \`refunded \${id}\` }
+        }
+    }`);
+    await tooled.ensureCustomer('ann');
+    const router = await tooled.router();
+    const events = [];
+    tooled.addHandler('t', (name, event) => { if (name === 'router-tool') events.push(`${event.tool} ${event.outcome}`); });
+    const defs = await policyToolDefinitions(router, 'ann');
+    assert.deepEqual(defs.map((d) => d.name), ['order'], 'free lacks refunds');
+    assert.ok(defs[0].inputSchema.id.safeParse(3).success && !defs[0].inputSchema.id.safeParse('x').success, 'the JSON schema as zod');
+    assert.deepEqual(await defs[0].handler({ id: 3 }, {}), { content: [{ type: 'text', text: 'order 3: shipped' }], isError: false });
+    await tooled.setCustomerPlan('ann', 'pro');
+    const pro = await policyToolDefinitions(router, 'ann');
+    const refund = pro.find((d) => d.name === 'refund');
+    assert.ok(refund, 'pro sees refund');
+    await tooled.setCustomerPlan('ann', 'free');
+    const refused = await refund.handler({ id: 4 }, {});
+    assert.equal(refused.isError, true, 'a plan changed since: refused when it is called');
+    assert.match(refused.content[0].text, /needs 'refunds'/);
+    assert.deepEqual(events, ['order ok', 'refund refused']);
+    const server = await policyTools(router, 'ann');
+    assert.equal(server.type, 'sdk');
+    assert.equal(server.name, 'limitr');
 });
 
 await test('why() words every reason', async () => {

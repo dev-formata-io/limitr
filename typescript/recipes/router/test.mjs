@@ -688,6 +688,185 @@ await test("event handlers get plain objects, and code written for JSON text sti
     assert.ok(!JSON.stringify(event).includes('toString'), 'and not in its JSON');
 });
 
+await test('router.run: an agent loop where every turn is under the policy, with tools written in JavaScript', async () => {
+    const AGENT = `policy: {
+        credits: { request: { label: 'Request' } }
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } } } } }
+        router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    }`;
+    // the model: asks for the weather tool, then answers with what it gave back
+    async function* mine(call) {
+        const results = call.request.messages.flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((p) => p.type === 'tool_result');
+        if (results.length === 0) {
+            yield { type: 'tool_call', id: 't1', name: 'weather', args: { city: 'Boston' } };
+            yield { type: 'usage', usage: { input: 10, output: 5 } };
+            yield { type: 'stop', stop: 'tool_use' };
+            return;
+        }
+        yield { type: 'text', text: `The weather: ${results[0].content}` };
+        yield { type: 'usage', usage: { input: 30, output: 8 } };
+        yield { type: 'stop', stop: 'end' };
+    }
+    const { policy, router, events } = await setup(AGENT, ['acme'], { providers: { mine }, customer: 'acme' });
+    const asked = [];
+    const request = (run) => ({
+        model: 'mine/v1',
+        messages: [{ role: 'user', content: 'What is the weather in Boston?' }],
+        tools: {
+            weather: {
+                description: 'The weather in a city',
+                schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+                run,
+            },
+        },
+    });
+    const run = await router.run(request(async ({ city }) => { asked.push(city); return `Sunny in ${city}`; }));
+    assert.equal(run.text, 'The weather: Sunny in Boston');
+    assert.deepEqual(asked, ['Boston'], 'the tool ran with the arguments the model gave');
+    assert.equal(run.stop, 'end');
+    assert.equal(run.turns, 2);
+    assert.equal(run.tool_calls, 1);
+    assert.ok(run.messages.length >= 3, 'the whole conversation, to store or continue');
+    assert.equal(await policy.value('acme', 'calls'), 2, 'each turn counted');
+    assert.deepEqual(events.map((event) => event.outcome), ['ok', 'ok'], 'and reported');
+
+    // a tool that throws: the model gets the error to act on, and the run goes on (on the same router)
+    const failed = await router.run(request(() => { throw new Error('the weather service is down'); }));
+    assert.match(failed.text, /the weather service is down/);
+    assert.equal(failed.stop, 'end');
+});
+
+const TOOLED = `policy: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: { calls: {} } }
+        pro: { entitlements: { calls: {}, refunds: {} } }
+    }
+    router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    tools: {
+        orders: {
+            #[tool({'description': 'Look up an order'})]
+            fn order(id: int) -> str { \`order \${id}: shipped\` }
+        }
+    }
+    capabilities: {
+        lookup: {
+            description: 'Look up a word'
+            parameters: [{ name: 'word', description: 'The word' }]
+            #[run]
+            fn find() { self.set_result(\`a definition of \${self.input.word}\`); }
+        }
+    }
+}`;
+
+await test('router.run: the policy\'s tools, a request\'s, and JavaScript ones in one run, each gated by its entitlement', async () => {
+    const seen = [];
+    // the model: asks for one tool from each source (and a gated one it wasn't offered), then answers with the results
+    async function* mine(call) {
+        seen.push(call.request.tools.map((tool) => tool.name));
+        const results = call.request.messages.flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((p) => p.type === 'tool_result');
+        if (results.length === 0) {
+            yield { type: 'tool_call', id: 't1', name: 'order', args: { id: 7 } };
+            yield { type: 'tool_call', id: 't2', name: 'lookup', args: { word: 'stof' } };
+            yield { type: 'tool_call', id: 't3', name: 'weather', args: { city: 'Boston' } };
+            yield { type: 'tool_call', id: 't4', name: 'refund', args: { id: 7 } };
+            yield { type: 'stop', stop: 'tool_use' };
+            return;
+        }
+        yield { type: 'text', text: results.map((r) => r.content).join(' | ') };
+        yield { type: 'stop', stop: 'end' };
+    }
+    const { policy, router } = await setup(TOOLED, ['acme'], { providers: { mine }, customer: 'acme' });
+    const tools = [];
+    policy.addHandler('tools', (name, event) => { if (name === 'router-tool') tools.push(`${event.tool} ${event.source} ${event.outcome}`); });
+    const run = await router.run({
+        model: 'mine/v1',
+        messages: [{ role: 'user', content: 'Order 7, the word stof, the weather, and a refund' }],
+        tools: {
+            weather: { description: 'The weather', schema: { type: 'object', properties: { city: { type: 'string' } } }, run: ({ city }) => `Sunny in ${city}` },
+            refund: { description: 'Refund an order', entitlement: 'refunds', run: () => 'refunded' },
+        },
+    });
+    assert.deepEqual(seen[0].sort(), ['lookup', 'order', 'weather'], 'refund is gated by an entitlement acme lacks');
+    assert.equal(run.text, `order 7: shipped | a definition of stof | Sunny in Boston | there's no tool named 'refund'`);
+    assert.deepEqual(tools.sort(), ['lookup capability ok', 'order policy ok', 'refund null error', 'weather host ok'],
+        'a router-tool event for each call (they run at once, in any order), the one not offered included');
+
+    await policy.setCustomerPlan('acme', 'pro');
+    seen.length = 0;
+    const offered = await router.run({ model: 'mine/v1', messages: [{ role: 'user', content: 'Hi' }], policy_tools: ['order'],
+        tools: { refund: { description: 'Refund an order', entitlement: 'refunds', run: () => 'refunded' } } });
+    assert.deepEqual(seen[0].sort(), ['order', 'refund'], 'pro has refunds; policy_tools narrows the policy\'s');
+    assert.match(offered.text, /refunded/);
+});
+
+await test('router.tools and router.runTools: the policy\'s tools in a request made with the Anthropic SDK', async () => {
+    const api = await fakeAPI({ input: 10, output: 5, toolArgs: { id: 9 } });
+    const { policy, router } = await setup(TOOLED, ['acme'], { hosts: { anthropic: [api.host] } });
+    const events = [];
+    policy.addHandler('tools', (name, event) => { if (name === 'router-tool') events.push([event.customer, event.tool, event.outcome]); });
+    try {
+        const client = new Anthropic({ apiKey: 'sk-request', baseURL: api.url, fetch: router.fetch, maxRetries: 0 });
+        const tools = await router.tools({ customer: 'acme', format: 'anthropic' });
+        assert.deepEqual(tools.map((tool) => tool.name), ['order', 'lookup']);
+        assert.equal(tools[0].input_schema.properties.id.type, 'integer');
+        const mine = { name: 'my_tool', description: 'mine', input_schema: { type: 'object', properties: {} } };
+        const messages = [{ role: 'user', content: 'Where is order 9?' }];
+        const message = await client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 100, messages, tools: [...tools, mine] }, { headers: { 'x-limitr-customer': 'acme' } });
+        assert.equal(message.content[0].type, 'tool_use');
+        assert.equal(api.requests[0].params.tools.length, 3, 'the request carried the policy\'s tools and mine');
+        const results = await router.runTools(message, { customer: 'acme', format: 'anthropic' });
+        assert.deepEqual(results, [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'order 9: shipped' }]);
+        assert.deepEqual(events, [['acme', 'order', 'ok']]);
+        // the next turn: the results go back, and the conversation goes on through the router
+        messages.push({ role: 'assistant', content: message.content }, { role: 'user', content: results });
+        const answer = await client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 100, messages, tools }, { headers: { 'x-limitr-customer': 'acme' } });
+        assert.equal(answer.content[0].text, 'Hello there');
+        // an OpenAI Chat answer, and the common format by default
+        const chat = { choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{"word":"x"}' } }] } }] };
+        assert.deepEqual(await router.runTools(chat, { customer: 'acme', format: 'openai_chat' }), [{ role: 'tool', tool_call_id: 'c1', content: 'a definition of x' }]);
+        assert.equal((await router.tools({ customer: 'acme' }))[0].schema.type, 'object');
+        await assert.rejects(router.tools({ customer: 'acme', format: 'nope' }), /unknown tool format/);
+    } finally {
+        api.close();
+    }
+});
+
+await test('router.listen: a client pointed at the local server goes through the router, whole and streamed, refusals included', async () => {
+    const api = await fakeAPI({ input: 10, output: 5 });
+    const LISTENED = `policy: {
+        credits: { request: { label: 'Request' } }
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } } } }
+        router: { requests: 'calls' }
+    }`;
+    const { router, events } = await setup(LISTENED, ['acme'], { hosts: { anthropic: [api.host] } });
+    const server = await router.listen({ upstream: api.url });
+    try {
+        assert.match(server.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+        // as Claude Code would be: its base URL at the server, the customer in a custom header (no router.fetch)
+        const client = new Anthropic({ apiKey: 'sk-request', baseURL: server.url, defaultHeaders: { 'x-limitr-customer': 'acme' }, maxRetries: 0 });
+        const message = await client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }] });
+        assert.equal(message.content[0].text, 'Hello there');
+        let text = '';
+        for await (const event of await client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }], stream: true })) {
+            if (event.type === 'content_block_delta') text += event.delta.text;
+        }
+        assert.equal(text, 'Hello there');
+        assert.deepEqual(events.map((event) => [event.customer, event.provider, event.outcome]), [['acme', 'anthropic', 'ok'], ['acme', 'anthropic', 'ok']], 'priced as the upstream, for the header customer');
+        assert.ok(events[0].cost > 0);
+        assert.equal(api.requests[0].key, 'sk-request', "the client's own key went on to the provider");
+        await assert.rejects(client.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }] }), (error) => {
+            assert.ok(error instanceof Anthropic.RateLimitError, `a ${error?.constructor?.name}`);
+            assert.match(error.message, /too many requests/);
+            return true;
+        });
+        assert.equal(api.requests.length, 2, 'the refused call never reached the provider');
+    } finally {
+        await server.close();
+        api.close();
+    }
+});
+
 await test('two routers on one policy keep their own defaults', async () => {
     const api = await fakeAPI();
     const policy = await Limitr.new(OPEN);

@@ -120,6 +120,87 @@ function answered(answer: unknown, key: string): unknown {
 }
 
 
+/**
+ * A tool for `router.run`, written in your own language: the model sees its name (its key in `tools`),
+ * `description`, and `schema` (a JSON schema for its arguments), and when it asks for the tool, `run` gets the
+ * arguments as a plain object. What it returns goes back to the model (a string as it is, anything else as JSON); what
+ * it throws goes back as an error the model can act on. It can be async.
+ */
+export interface LimitrTool {
+    description?: string;
+    schema?: Record<string, unknown>;
+    /** An entitlement the customer must have (a feature gate): without it, the tool isn't offered, or a call is refused. */
+    entitlement?: string;
+    run: (args: any) => unknown;
+}
+
+
+/** A provider's tool format, for `router.tools` and `router.runTools`: the router's own is 'common'. */
+export type LimitrToolFormat = 'anthropic' | 'openai' | 'openai_chat' | 'gemini' | 'common';
+
+
+/** `router.tools` and `router.runTools` options. */
+export interface LimitrToolOptions {
+    /** Who the tools are for (by default, the router's customer, or the default one). */
+    customer?: string;
+    /** The provider's tool format: 'anthropic', 'openai' (Responses), 'openai_chat', 'gemini', or 'common' (the default). */
+    format?: LimitrToolFormat;
+}
+
+
+/** An agent run's result (`router.run`). */
+export interface LimitrRun {
+    /** The last answer's text. */
+    text: string;
+    /** The whole conversation: the request's messages, then each answer and its tool results (to store, or continue with). */
+    messages: Record<string, unknown>[];
+    /** Tokens over every turn. */
+    usage: Record<string, number>;
+    /** How many model calls and tool calls it made. */
+    turns: number;
+    tool_calls: number;
+    /** Why it stopped: 'end', 'max_tokens', 'turns', 'tool_calls', 'time', 'denied' (the policy refused a turn), 'cancelled', or 'error'. */
+    stop: string;
+    /** The error, when it stopped on one (a refusal included: `kind: 'denied'`). */
+    error?: Record<string, unknown> | null;
+    /** The model the next turn would start with. */
+    model?: string;
+}
+
+
+/** `router.listen` options. */
+export interface LimitrListenOptions {
+    /** The port (0, the default, for any free one). */
+    port?: number;
+    /** The address to listen on: this machine only by default ('127.0.0.1'). */
+    host?: string;
+    /**
+     * Where requests go after the router, as an SDK's base URL without the version (Ex. 'https://api.groq.com/openai').
+     * By default, by the request's path: Anthropic for /v1/messages, OpenAI for /v1/chat/completions and /v1/responses,
+     * Gemini for /v1beta/models.
+     */
+    upstream?: string;
+}
+
+
+/** A running `router.listen` server. */
+export interface LimitrServer {
+    /** Its address, for a client's base URL (Ex. ANTHROPIC_BASE_URL). */
+    url: string;
+    port: number;
+    /** Stop it. */
+    close(): Promise<void>;
+}
+
+
+/** Headers a local server doesn't pass on: they're about the connection to it, not the request. */
+const HOP_HEADERS = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'transfer-encoding', 'keep-alive']);
+
+
+/** Each running `router.run`'s tools, by its id, for the document's LimitrTools.run to call. */
+const TOOL_RUNS = new Map<string, Record<string, LimitrTool>>();
+
+
 /** Who one call is for, over the router's defaults. */
 export interface LimitrRouteOptions {
     customer?: string;
@@ -183,7 +264,7 @@ export class LimitrRouter {
      * the kind 'denied', with its `reason` and, when it says, `retryAfter`).
      */
     async chat(request: Record<string, unknown>, options: LimitrRouteOptions = {}): Promise<Record<string, unknown>> {
-        const response = answered(await this.run('LimitrRouter.chat', [request, this.meta(options)]), 'response');
+        const response = answered(await this.invoke('LimitrRouter.chat', [request, this.meta(options)]), 'response');
         return toPlain(response) as Record<string, unknown>;
     }
 
@@ -194,13 +275,13 @@ export class LimitrRouter {
      * LimitrRouterError, as `chat` does.
      */
     async *stream(request: Record<string, unknown>, options: LimitrRouteOptions = {}): AsyncGenerator<Record<string, unknown>, void, undefined> {
-        const call = answered(await this.run('LimitrRouter.stream', [request, this.meta(options)]), 'call');
+        const call = answered(await this.invoke('LimitrRouter.stream', [request, this.meta(options)]), 'call');
         let done = false;
         try {
             for (;;) {
                 let event: unknown;
                 try {
-                    event = answered(await this.run('LimitrRouter.next', [call]), 'event');
+                    event = answered(await this.invoke('LimitrRouter.next', [call]), 'event');
                 } catch (error) {
                     done = true;   // the call is over: it failed
                     throw error;
@@ -209,8 +290,133 @@ export class LimitrRouter {
                 yield toPlain(event) as Record<string, unknown>;
             }
         } finally {
-            if (!done) await this.run('LimitrRouter.close', [call]).catch(() => {});
+            if (!done) await this.invoke('LimitrRouter.close', [call]).catch(() => {});
         }
+    }
+
+
+    /**
+     * A local server for clients you can't hand `router.fetch` to (Ex. the Claude Agent SDK, which runs Claude Code as
+     * a process of its own): point the client's base URL at the server's `url`, and each request goes through the
+     * router exactly as `router.fetch`'s do, then on to its provider (`upstream`). Say who calls are for with an
+     * `x-limitr-customer` header (Claude Code: `ANTHROPIC_CUSTOM_HEADERS="x-limitr-customer: acme"`), or the router's
+     * `customer`. It listens on this machine only, unless `host` says otherwise. Node.
+     *
+     *     const server = await router.listen();
+     *     // ANTHROPIC_BASE_URL=server.url for Claude Code; server.close() when done
+     */
+    async listen(options: LimitrListenOptions = {}): Promise<LimitrServer> {
+        const spec = 'node:http';   // not a literal: browser bundles don't pull Node's http in
+        const http: any = await import(/* @vite-ignore */ /* webpackIgnore: true */ spec);
+        const host = options.host ?? '127.0.0.1';
+        const server = http.createServer(async (req: any, res: any) => {
+            try {
+                const chunks: Uint8Array[] = [];
+                for await (const chunk of req) chunks.push(chunk as Uint8Array);
+                const body = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.length, 0));
+                let at = 0;
+                for (const chunk of chunks) { body.set(chunk, at); at += chunk.length; }
+                const path = req.url ?? '/';
+                const upstream = (options.upstream ?? LimitrRouter.upstream(path)).replace(/\/$/, '');
+                const headers = new Headers();
+                for (const [name, value] of Object.entries(req.headers as Record<string, string | string[] | undefined>)) {
+                    if (value == null || HOP_HEADERS.has(name)) continue;
+                    headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+                }
+                const response = await this.fetch(upstream + path, {
+                    method: req.method, headers, body: body.length > 0 ? body : undefined,
+                });
+                const out: Record<string, string> = {};
+                response.headers.forEach((value, name) => { if (!HOP_HEADERS.has(name) && name !== 'content-encoding') out[name] = value; });
+                res.writeHead(response.status, out);
+                if (response.body) for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) res.write(chunk);
+                res.end();
+            } catch (error) {
+                if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `limitr router: ${error instanceof Error ? error.message : String(error)}` } }));
+            }
+        });
+        await new Promise<void>((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(options.port ?? 0, host, () => resolve());
+        });
+        const port = (server.address() as { port: number }).port;
+        return {
+            url: `http://${host.includes(':') ? `[${host}]` : host}:${port}`,
+            port,
+            close: () => new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
+        };
+    }
+
+
+    /** The provider a local server's request goes to, by its path. */
+    private static upstream(path: string): string {
+        if (path.startsWith('/v1beta/')) return 'https://generativelanguage.googleapis.com';
+        if (/^\/v1\/(chat\/completions|responses|completions|embeddings)/.test(path)) return 'https://api.openai.com';
+        return 'https://api.anthropic.com';
+    }
+
+
+    /**
+     * A request run as an agent: the model is called, the tools it asks for run, their results go back, and it
+     * repeats until the model is done or a limit is reached (`limits: { turns, tool_calls, time }`). Every turn is a
+     * call under the policy (counted, capped, priced, and reported like any other), so a refusal stops the run with
+     * everything so far (`stop: 'denied'`). The policy's own tools (its `tools` section and capabilities) are offered
+     * to the customers their entitlements allow (`policy_tools: false` turns them off, or a list of names narrows
+     * them), and `tools` can add an object of tools written in your own language (see LimitrTool), by name:
+     *
+     *     const run = await router.run({
+     *         model: 'anthropic/claude-sonnet-5-5',
+     *         messages: [{ role: 'user', content: 'What is the weather in Boston?' }],
+     *         tools: { weather: { description: 'The weather in a city', schema: { type: 'object', properties: { city: { type: 'string' } } }, run: ({ city }) => `Sunny in ${city}` } },
+     *     }, { customer: 'acme' });
+     *
+     * Throws a LimitrRouterError only when the run can't start.
+     */
+    async run(request: Record<string, unknown> & { tools?: Record<string, LimitrTool> | unknown[] }, options: LimitrRouteOptions = {}): Promise<LimitrRun> {
+        const { tools, ...rest } = request;
+        const own = tools != null && typeof tools === 'object' && !Array.isArray(tools) ? tools as Record<string, LimitrTool> : null;
+        const body: Record<string, unknown> = own ? rest : request;
+        const id = globalThis.crypto.randomUUID();
+        const specs = own ? Object.entries(own).map(([name, tool]) => new Map<string, unknown>([
+            ['name', name], ['description', tool.description ?? ''], ['schema', tool.schema ?? { type: 'object', properties: {} }],
+            ...(tool.entitlement != null ? [['entitlement', tool.entitlement] as [string, unknown]] : []),
+        ])) : [];
+        if (own) TOOL_RUNS.set(id, own);
+        try {
+            const run = answered(await this.invoke('LimitrRouter.run', [body, this.meta(options), specs, id]), 'run');
+            return toPlain(run) as LimitrRun;
+        } finally {
+            TOOL_RUNS.delete(id);
+        }
+    }
+
+
+    /**
+     * The policy's tools a customer may use (its `tools` section and its capabilities, as their entitlements allow),
+     * in a provider's tool format, to add to a request you make with that provider's SDK. Run what the model asks for
+     * with `runTools`.
+     *
+     *     const tools = await router.tools({ customer: 'acme', format: 'anthropic' });
+     *     const message = await anthropic.messages.create({ model, max_tokens, messages, tools: [...myTools, ...tools] });
+     */
+    async tools(options: LimitrToolOptions = {}): Promise<any[]> {   // any: each goes in an SDK's typed `tools` as it is
+        const customer = options.customer ?? this.init.customer ?? null;
+        return toPlain(answered(await this.invoke('LimitrRouter.tools', [customer, options.format ?? 'common']), 'tools')) as any[];
+    }
+
+
+    /**
+     * Run the policy's tool calls in a provider's answer (Ex. an Anthropic message, an OpenAI completion or response,
+     * a Gemini response, or `router.chat`'s), and get their results in that provider's format, to add to the
+     * conversation: Anthropic `tool_result` blocks (put them in the next user message, beside your own), OpenAI Chat
+     * `tool` messages, Responses `function_call_output` items, Gemini `functionResponse` parts, or the router's own
+     * `tool_result` parts. Calls to your own tools are left for you; a policy tool the customer can't use is refused,
+     * with why.
+     */
+    async runTools(answer: unknown, options: LimitrToolOptions = {}): Promise<any[]> {
+        const customer = options.customer ?? this.init.customer ?? null;
+        return toPlain(answered(await this.invoke('LimitrRouter.run_tools', [answer ?? {}, customer, options.format ?? 'common']), 'results')) as any[];
     }
 
 
@@ -252,7 +458,7 @@ export class LimitrRouter {
             meta: LimitrRouter.headerMeta(request.headers.get('x-limitr-meta')),
         });
         const provider = await this.target(route, url, request.headers);
-        const answer = await this.run(route.count ? 'LimitrRouter.forward_count' : 'LimitrRouter.forward', [route.format, body, meta, provider]) as Map<string, unknown>;
+        const answer = await this.invoke(route.count ? 'LimitrRouter.forward_count' : 'LimitrRouter.forward', [route.format, body, meta, provider]) as Map<string, unknown>;
 
         const status = answer.get('status') as number;
         const headers = new Headers();
@@ -264,14 +470,14 @@ export class LimitrRouter {
         return new Response(new ReadableStream<Uint8Array>({
             pull: async (controller) => {
                 try {
-                    const text = await this.run('LimitrRouter.forward_next', [stream]) as string | null;
+                    const text = await this.invoke('LimitrRouter.forward_next', [stream]) as string | null;
                     if (text == null) controller.close();
                     else controller.enqueue(encoder.encode(text));
                 } catch (error) {
                     controller.error(error);
                 }
             },
-            cancel: async () => { await this.run('LimitrRouter.forward_close', [stream]).catch(() => {}); },
+            cancel: async () => { await this.invoke('LimitrRouter.forward_close', [stream]).catch(() => {}); },
         }), { status, headers });
     };
 
@@ -357,6 +563,13 @@ export class LimitrRouter {
                 this.limitr.applyRouterCatalog(d);   // a live catalog from Limitr Cloud, if one came
             });
             doc = this.limitr.doc;
+            // the tools router.run's requests give, written in the app's language
+            doc.lib('LimitrTools', 'run', async (id: string, name: string, args: unknown) => {
+                const tool = TOOL_RUNS.get(id)?.[name];
+                if (!tool) throw new Error(`no tool named '${name}' in this run`);
+                const result = await tool.run(toPlain(args) ?? {});
+                return result === undefined ? null : result;
+            }, true);
             READY.add(doc);
         }
         if (!this.configured.has(doc)) {
@@ -384,7 +597,7 @@ export class LimitrRouter {
 
 
     /** Run a router function as its own process, with the router's time limit, beside the policy's other calls. */
-    private async run(path: string, args: unknown[]): Promise<unknown> {
+    private async invoke(path: string, args: unknown[]): Promise<unknown> {
         const doc = await this.ready();
         return await doc.procCall(path, args, { timeout: this.timeout }).result;
     }

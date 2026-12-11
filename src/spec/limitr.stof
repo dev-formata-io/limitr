@@ -49,6 +49,10 @@ Limitr: {
     /// Capabilities.
     obj capabilities: {};
 
+    /// Tools for models: every #[tool] function in here (at any depth) is one, offered through the Limitr Router to
+    /// the customers its `entitlement` (if any) allows.
+    obj tools: {};
+
     /// Policy-wide usage estimates (see estimate()): estimates.<entitlement>.<segment> -> Estimate.
     /// An entitlement's estimate_basis and estimate_segment say what each call is measured by.
     /// Learned from settle() and observe(); Cloud can seed or replace them with numbers pooled across engines.
@@ -2616,6 +2620,7 @@ Limitr: {
                 const pn = self.plan_for(customer_id);
                 const plan = pn == null ? null : pn.name;
                 if (!cp.access(plan, customer_id)) return null;
+                if (cp.entitlement != null && !self.allow(customer_id, cp.entitlement, 0, false)) return null;
             }
 
             drop(cp.input);
@@ -2654,6 +2659,8 @@ Limitr: {
         const tools = [];
         for (const pair in self.capabilities.fields()) {
             const cp = self.capability(pair[0]);   // names it after its field, like set_capabilities
+            if (!cp.tool) continue;
+            if (customer_id != null && cp.entitlement != null && !(self.features(customer_id) ?? []).contains(cp.entitlement)) continue;
             if (customer_id == null || cp.access(plan, customer_id)) tools.push_back(cp.claude_tool(arena));
         }
         arena.tools = tools;
@@ -2669,10 +2676,11 @@ Limitr: {
         using arena = new {};
         parse(tool_use_json, arena, 'json');
         const cp = arena.name != null ? self.capability(arena.name) : null;
-        if (cp == null) return null;
+        if (cp == null || !cp.tool) return null;
         if (customer_id != null) {
             const pn = self.plan_for(customer_id);
             if (!cp.access(pn == null ? null : pn.name, customer_id)) return null;
+            if (cp.entitlement != null && !self.allow(customer_id, cp.entitlement, 0, false)) return null;
         }
         if (!cp.claude_tool_use(arena)) return null;
         cp.run();

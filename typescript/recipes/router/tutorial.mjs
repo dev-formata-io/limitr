@@ -35,8 +35,8 @@ function programs() {
 }
 
 const all = programs();
-if (all.length !== 8) throw new Error(`expected a program in each of the 8 chapters, found ${all.length}`);
-const api = await fakeAPI({ input: 20, output: 30, text: 'A short answer from the stand-in API.' });
+if (all.length !== 10) throw new Error(`expected a program in each of the first 10 chapters, found ${all.length}`);
+const api = await fakeAPI({ input: 20, output: 30, text: 'A short answer from the stand-in API.', toolArgs: { city: 'Boston' } });
 let passed = 0;
 try {
     for (const { name, program, expected, exact } of all) {

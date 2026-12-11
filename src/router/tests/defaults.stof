@@ -1095,6 +1095,49 @@ async fn a_budget_by_the_minute_is_a_rate_limit() {
     assert(reason?.get('retry_after') > 0 && reason?.get('retry_after') <= 60, `retry_after: ${reason?.get('retry_after')}`);
 }
 
+#[tool({'description': 'The weather in a city', 'params': {'city': 'the city'}})]
+/// A tool for the agent tests.
+fn weather(city: str) -> str { `Sunny in ${city}` }
+
+#[test]
+/// An agent run: each turn is a call under the policy (counted, priced, reported), and the tools it asks for run
+/// between them, with their results going back to the model.
+async fn a_run_is_turns_under_the_policy() {
+    using policy = <TestRouting>.policy(self.Rated, ['run_1'], [
+        {'tool_calls': [{'name': 'weather', 'args': {'city': 'Boston'}}], 'usage': {'input': 10, 'output': 5}},
+        {'text': 'It is sunny in Boston.', 'usage': {'input': 30, 'output': 8}},
+    ]);
+    const request = <TestRouting>.request('run_1', 'What is the weather in Boston?');
+    request.insert('tools', [<Ai>.tool(self.weather)]);
+    const run = await policy.router.run(request);
+    assert_eq(run.get('text'), 'It is sunny in Boston.');
+    assert_eq(run.get('stop'), 'end');
+    assert_eq(run.get('turns'), 2);
+    assert_eq(run.get('tool_calls'), 1);
+    assert_eq(policy.value('run_1', 'calls'), 2, 'each turn counted');
+    assert_eq(self.outcomes('run_1'), ['ok', 'ok'], 'each turn reported');
+    const second = <TestRouting>.sent(policy)[1];
+    assert(<Ai>.json(second.get('messages')).contains('Sunny in Boston'), 'the tool result went back to the model');
+}
+
+#[test]
+/// A refusal partway stops the run (`stop: 'denied'`) with everything so far, and the refused turn is never sent.
+async fn a_refusal_stops_a_run() {
+    using policy = <TestRouting>.policy(self.Rated, ['run_2'], [
+        {'tool_calls': [{'name': 'weather', 'args': {'city': 'Boston'}}], 'usage': {'input': 10, 'output': 5}},
+        {'tool_calls': [{'name': 'weather', 'args': {'city': 'Denver'}}], 'usage': {'input': 30, 'output': 5}},
+        {'text': 'never', 'usage': {'input': 50, 'output': 8}},
+    ]);
+    const request = <TestRouting>.request('run_2', 'Weather in Boston, then Denver?');
+    request.insert('tools', [<Ai>.tool(self.weather)]);
+    const run = await policy.router.run(request);
+    assert_eq(run.get('stop'), 'denied');
+    assert_eq(run.get('error')?.get('message'), 'too many requests');
+    assert_eq(run.get('turns'), 3, 'two turns ran, and the third was refused');
+    assert_eq(run.get('tool_calls'), 2);
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'the refused third was never sent');
+}
+
 #[test]
 /// A request's meta max_cost caps its output so the call costs no more, with no policy limits at all.
 async fn meta_max_cost_caps_the_output() {

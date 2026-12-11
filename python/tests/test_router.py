@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from limitr import Limitr
+from limitr import Limitr, LimitrRouterError
 
 try:
     import anthropic
@@ -53,7 +53,7 @@ class FakeAPI:
     (seconds) is how long it thinks before answering.
     """
 
-    def __init__(self, input_tokens=1000, output_tokens=100, text='Hello there', fail=None, delay=0):
+    def __init__(self, input_tokens=1000, output_tokens=100, text='Hello there', fail=None, delay=0, tool_args=None):
         self.requests = []
         api = self
         words = [word + ' ' for word in text.split(' ')[:-1]] + [text.split(' ')[-1]]
@@ -95,6 +95,12 @@ class FakeAPI:
                     message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': params.get('model'),
                                'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn',
                                'stop_sequence': None, 'usage': usage}
+                    answered = any(isinstance(m.get('content'), list) and any(p.get('type') == 'tool_result' for p in m['content'])
+                                   for m in params.get('messages') or [])
+                    if tool_args and params.get('tools') and not answered and not params.get('stream'):
+                        # with tool_args, a request that offers tools and has no tool result yet calls its first tool
+                        return self.json({**message, 'stop_reason': 'tool_use', 'content': [
+                            {'type': 'tool_use', 'id': 'toolu_1', 'name': params['tools'][0]['name'], 'input': tool_args}]})
                     if not params.get('stream'):
                         return self.json(message)
                     self.sse()
@@ -789,6 +795,184 @@ def test_chat_and_stream_raise_a_limitr_router_error_with_a_refusals_kind_messag
     with pytest.raises(LimitrRouterError) as streamed:
         list(router.stream(request('Hi')))
     assert streamed.value.kind == 'denied'
+
+
+TOOLED = """policy: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: { calls: {} } }
+        pro: { entitlements: { calls: {}, refunds: {} } }
+    }
+    router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    tools: {
+        orders: {
+            #[tool({'description': 'Look up an order'})]
+            fn order(id: int) -> str { `order ${id}: shipped` }
+        }
+    }
+    capabilities: {
+        lookup: {
+            description: 'Look up a word'
+            parameters: [{ name: 'word', description: 'The word' }]
+            #[run]
+            fn find() { self.set_result(`a definition of ${self.input.word}`); }
+        }
+    }
+}"""
+
+
+def tool_events(policy):
+    """The policy's router-tool events, as they arrive."""
+    events = []
+    policy.add_handler('tools', lambda name, value: events.append(value) if name == 'router-tool' else None)
+    return events
+
+
+def test_router_run_offers_the_policys_tools_a_requests_and_python_ones_each_gated_by_its_entitlement():
+    seen = []
+
+    # the model: asks for one tool from each source (and a gated one it wasn't offered), then answers with the results
+    def mine(call):
+        seen.append(sorted(tool['name'] for tool in call['request']['tools']))
+        results = [p for m in call['request']['messages'] if isinstance(m.get('content'), list)
+                   for p in m['content'] if p.get('type') == 'tool_result']
+        if not results:
+            yield {'type': 'tool_call', 'id': 't1', 'name': 'order', 'args': {'id': 7}}
+            yield {'type': 'tool_call', 'id': 't2', 'name': 'lookup', 'args': {'word': 'stof'}}
+            yield {'type': 'tool_call', 'id': 't3', 'name': 'weather', 'args': {'city': 'Boston'}}
+            yield {'type': 'tool_call', 'id': 't4', 'name': 'refund', 'args': {'id': 7}}
+            yield {'type': 'stop', 'stop': 'tool_use'}
+            return
+        yield {'type': 'text', 'text': ' | '.join(r['content'] for r in results)}
+        yield {'type': 'stop', 'stop': 'end'}
+
+    policy, router, _ = setup(TOOLED, ['acme'], providers={'mine': mine}, customer='acme')
+    events = tool_events(policy)
+    own = {
+        'weather': {'description': 'The weather', 'schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+                    'run': lambda args: f"Sunny in {args['city']}"},
+        'refund': {'description': 'Refund an order', 'entitlement': 'refunds', 'run': lambda args: 'refunded'},
+    }
+    run = router.run({'model': 'mine/v1', 'messages': [{'role': 'user', 'content': 'Order 7, stof, the weather, a refund'}], 'tools': own})
+    assert seen[0] == ['lookup', 'order', 'weather'], 'refund is gated by an entitlement acme lacks'
+    assert run['text'] == "order 7: shipped | a definition of stof | Sunny in Boston | there's no tool named 'refund'"
+    # a router-tool event for each call (they run at once, in any order), the one not offered included
+    assert sorted(f"{e['tool']} {e['source']} {e['outcome']}" for e in events) == [
+        'lookup capability ok', 'order policy ok', 'refund None error', 'weather host ok']
+
+    policy.set_customer_plan('acme', 'pro')
+    seen.clear()
+    offered = router.run({'model': 'mine/v1', 'messages': [{'role': 'user', 'content': 'Hi'}], 'policy_tools': ['order'],
+                          'tools': {'refund': own['refund']}})
+    assert seen[0] == ['order', 'refund'], "pro has refunds; policy_tools narrows the policy's"
+    assert 'refunded' in offered['text']
+
+
+@needs_sdks
+def test_router_tools_and_run_tools_put_the_policys_tools_in_an_anthropic_sdk_request():
+    api = FakeAPI(input_tokens=10, output_tokens=5, tool_args={'id': 9})
+    policy, router, _ = setup(TOOLED, ['acme'], hosts={'anthropic': [api.host]})
+    events = tool_events(policy)
+    client = anthropic.Anthropic(api_key='sk-request', base_url=api.url, http_client=router.http_client(), max_retries=0)
+    tools = router.tools(customer='acme', format='anthropic')
+    assert [tool['name'] for tool in tools] == ['order', 'lookup']
+    assert tools[0]['input_schema']['properties']['id']['type'] == 'integer'
+    mine = {'name': 'my_tool', 'description': 'mine', 'input_schema': {'type': 'object', 'properties': {}}}
+    messages = [{'role': 'user', 'content': 'Where is order 9?'}]
+    message = client.messages.create(model='claude-sonnet-5-5', max_tokens=100, messages=messages, tools=[*tools, mine],
+                                     extra_headers={'x-limitr-customer': 'acme'})
+    assert message.content[0].type == 'tool_use'
+    assert len(api.requests[0]['params']['tools']) == 3, "the request carried the policy's tools and mine"
+    results = router.run_tools(message, customer='acme', format='anthropic')   # the SDK's object, as it is
+    assert results == [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'order 9: shipped'}]
+    assert [(e['customer'], e['tool'], e['outcome']) for e in events] == [('acme', 'order', 'ok')]
+    messages += [{'role': 'assistant', 'content': [b.model_dump() for b in message.content]}, {'role': 'user', 'content': results}]
+    answer = client.messages.create(model='claude-sonnet-5-5', max_tokens=100, messages=messages, tools=tools,
+                                    extra_headers={'x-limitr-customer': 'acme'})
+    assert answer.content[0].text == 'Hello there'
+    chat = {'choices': [{'message': {'role': 'assistant', 'tool_calls': [
+        {'id': 'c1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"word": "x"}'}}]}}]}
+    assert router.run_tools(chat, customer='acme', format='openai_chat') == [{'role': 'tool', 'tool_call_id': 'c1', 'content': 'a definition of x'}]
+    assert router.tools(customer='acme')[0]['schema']['type'] == 'object'
+    with pytest.raises(LimitrRouterError, match='unknown tool format'):
+        router.tools(customer='acme', format='nope')
+    api.close()
+
+
+def test_router_run_is_an_agent_loop_under_the_policy_with_tools_written_in_python():
+    agent = """policy: {
+        credits: { request: { label: 'Request' } }
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } } } } }
+        router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    }"""
+
+    # the model: asks for the weather tool, then answers with what it gave back
+    def mine(call):
+        results = [p for m in call['request']['messages'] if isinstance(m.get('content'), list)
+                   for p in m['content'] if p.get('type') == 'tool_result']
+        if not results:
+            yield {'type': 'tool_call', 'id': 't1', 'name': 'weather', 'args': {'city': 'Boston'}}
+            yield {'type': 'usage', 'usage': {'input': 10, 'output': 5}}
+            yield {'type': 'stop', 'stop': 'tool_use'}
+            return
+        yield {'type': 'text', 'text': f"The weather: {results[0]['content']}"}
+        yield {'type': 'usage', 'usage': {'input': 30, 'output': 8}}
+        yield {'type': 'stop', 'stop': 'end'}
+
+    policy, router, events = setup(agent, ['acme'], providers={'mine': mine}, customer='acme')
+    asked = []
+
+    def request(run):
+        return {'model': 'mine/v1', 'messages': [{'role': 'user', 'content': 'What is the weather in Boston?'}],
+                'tools': {'weather': {'description': 'The weather in a city',
+                                      'schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']},
+                                      'run': run}}}
+
+    def weather(args):
+        asked.append(args['city'])
+        return f"Sunny in {args['city']}"
+
+    run = router.run(request(weather))
+    assert run['text'] == 'The weather: Sunny in Boston'
+    assert asked == ['Boston'], 'the tool ran with the arguments the model gave'
+    assert run['stop'] == 'end' and run['turns'] == 2 and run['tool_calls'] == 1
+    assert len(run['messages']) >= 3, 'the whole conversation, to store or continue'
+    assert policy.value('acme', 'calls') == 2, 'each turn counted'
+    assert [e['outcome'] for e in events] == ['ok', 'ok'], 'and reported'
+
+    def down(args):
+        raise RuntimeError('the weather service is down')
+
+    failed = router.run(request(down))
+    assert 'the weather service is down' in failed['text']
+    assert failed['stop'] == 'end'
+
+
+@needs_sdks
+def test_router_listen_a_client_pointed_at_the_local_server_goes_through_the_router():
+    api = FakeAPI(input_tokens=10, output_tokens=5)
+    listened = """policy: {
+        credits: { request: { label: 'Request' } }
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } } } } }
+        router: { requests: 'calls' }
+    }"""
+    _, router, events = setup(listened, ['acme'], hosts={'anthropic': [api.host]})
+    with router.listen(upstream=api.url) as server:
+        assert re.match(r'^http://127\.0\.0\.1:\d+$', server.url)
+        # as Claude Code would be: its base URL at the server, the customer in a custom header (no http_client)
+        client = anthropic.Anthropic(api_key='sk-request', base_url=server.url,
+                                     default_headers={'x-limitr-customer': 'acme'}, max_retries=0)
+        message = client.messages.create(model='claude-sonnet-5-5', max_tokens=50, messages=[{'role': 'user', 'content': 'Hi'}])
+        assert message.content[0].text == 'Hello there'
+        with client.messages.stream(model='claude-sonnet-5-5', max_tokens=50, messages=[{'role': 'user', 'content': 'Hi'}]) as stream:
+            assert ''.join(stream.text_stream) == 'Hello there'
+        assert [(e['customer'], e['provider'], e['outcome']) for e in events] == [('acme', 'anthropic', 'ok')] * 2
+        assert events[0]['cost'] > 0
+        assert api.requests[0]['key'] == 'sk-request', "the client's own key went on to the provider"
+        with pytest.raises(anthropic.RateLimitError, match='too many requests'):
+            client.messages.create(model='claude-sonnet-5-5', max_tokens=50, messages=[{'role': 'user', 'content': 'Hi'}])
+        assert len(api.requests) == 2, 'the refused call never reached the provider'
+    api.close()
 
 
 def test_two_routers_on_one_policy_keep_their_own_defaults():

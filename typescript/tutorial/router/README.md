@@ -19,6 +19,9 @@ The examples are TypeScript for Node 22.18 or later (it runs TypeScript directly
 6. [Request meta](06-request-meta.md): a call that bounds itself, and tags
 7. [Your own hooks](07-your-own-hooks.md): replacing a step of the router
 8. [Your own models](08-your-own-models.md): a model in your code, and prices the catalog doesn't have
+9. [Tools](09-tools.md): the policy's tools and your own, gated by entitlement, through a provider's SDK
+10. [Agents](10-agents.md): `router.run`, the tool loop done for you, with the policy's tools and yours
+11. [The Claude Agent SDK](11-claude-agent-sdk.md): `router.listen`, for clients that can't take a fetch, and the hooks for tools
 
 Model answers differ run to run, so each chapter shows what its program prints "something like". The router's full
 reference is the limitr skill's `references/router.md`.

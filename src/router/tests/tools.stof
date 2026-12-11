@@ -1,0 +1,377 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * Tools through the router: the policy's (#[tool] functions under its `tools`, at any depth, and its capabilities),
+ * a request's, and the host's, each offered to the customers its entitlement allows and counted when it's called,
+ * in a run, in chat, and in a provider's own format (`tools_for`, `run_tools`). Each test works on its own copy of a
+ * policy below (with <TestRouting> from the router tests), and its own customer.
+ */
+
+seen: []
+tool_seen: []
+
+#[router-call]
+fn record(event: map) { self.seen.push_back(event); }
+
+#[router-tool]
+fn record_tool(event: map) { self.tool_seen.push_back(event); }
+
+/// The router-tool events for `customer` so far.
+fn tool_events(customer: str) -> list {
+    self.tool_seen.filter((event: map): bool => event.get('customer') == customer)
+}
+
+/// A policy with tools in nested sections, a capability that's a tool and one that isn't, and a tool gated by the
+/// `refunds` entitlement (pro has it, free doesn't).
+Limitr Tooled: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: { calls: {} } }
+        pro: { entitlements: { calls: {}, refunds: {} } }
+    }
+    router: { requests: 'calls' }
+    tools: {
+        orders: {
+            #[tool({'description': 'Look up an order', 'params': {'id': 'the order number'}})]
+            fn order(id: int) -> str { `order ${id}: shipped` }
+
+            billing: {
+                #[tool({'description': 'Refund an order', 'entitlement': 'refunds'})]
+                fn refund(id: int) -> str { `refunded order ${id}` }
+            }
+        }
+        #[tool({'description': 'Is the service up?'})]
+        fn ping() -> str { 'pong' }
+    }
+    capabilities: {
+        lookup: {
+            description: 'Look up a word'
+            parameters: [{ name: 'word', description: 'The word' }]
+            #[run]
+            fn find() { self.set_result(`a definition of ${self.input.word}`); }
+        }
+        internal: {
+            description: 'Recompute prices (for the app only)'
+            tool: false
+            #[run]
+            fn recompute() { self.set_result('done'); }
+        }
+    }
+}
+
+/// Two tools with the same name, at different depths.
+Limitr Clashing: {
+    plans: { free: { default: true } }
+    tools: {
+        a: { #[tool] fn same() -> str { 'a' } }
+        b: { c: { #[tool] fn same() -> str { 'b' } } }
+    }
+}
+
+/// A tool and a capability with the same name.
+Limitr ClashingCapability: {
+    plans: { free: { default: true } }
+    tools: { #[tool] fn lookup() -> str { 'tool' } }
+    capabilities: { lookup: { description: 'A capability' } }
+}
+
+/// A tool naming an entitlement no plan has.
+Limitr UnknownEntitlement: {
+    plans: { free: { default: true } }
+    tools: { #[tool({'entitlement': 'nope'})] fn gated() -> str { 'x' } }
+}
+
+#[tool({'description': 'The request version of order'})]
+/// A request's tool with the same name as one of the policy's.
+fn order(id: int) -> str { `request order ${id}` }
+
+/// The tool names a sent request offered.
+fn offered(request: map) -> list { (request.get('tools') ?? []).map((tool: map): str => tool.get('name')) }
+
+/// The tool results in a sent request's messages, as text.
+fn results(request: map) -> str { <Ai>.json(request.get('messages')) }
+
+/// A customer on the pro plan.
+fn pro(policy: obj, id: str) { policy.set_customer_plan(id, 'pro'); }
+
+/// The policy a test's tool works on.
+current: null
+
+#[tool({'description': 'Move the customer to the free plan'})]
+/// A request's tool that changes the customer's plan partway through a run.
+fn downgrade(customer: str) -> str {
+    self.current.set_customer_plan(customer, 'free');
+    'downgraded'
+}
+
+
+#[test]
+/// A run offers the policy's tools from every depth of its `tools` and its capabilities (not one with
+/// `tool: false`), runs them, and reports each call as a router-tool event.
+async fn a_run_offers_and_runs_the_policys_tools() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_1'], [
+        {'tool_calls': [{'name': 'order', 'args': {'id': 7}}, {'name': 'lookup', 'args': {'word': 'stof'}}], 'usage': {'input': 10, 'output': 5}},
+        {'text': 'Order 7 shipped.', 'usage': {'input': 30, 'output': 8}},
+    ]);
+    const run = await policy.router.run(<TestRouting>.request('tools_1', 'Where is order 7?'));
+    assert_eq(run.get('text'), 'Order 7 shipped.');
+    assert_eq(run.get('tool_calls'), 2);
+    const sent = <TestRouting>.sent(policy);
+    const names = self.offered(sent[0]);
+    assert(names.contains('order') && names.contains('ping') && names.contains('lookup'), `offered: ${names}`);
+    assert(!names.contains('refund'), 'free has no refunds entitlement');
+    assert(!names.contains('internal'), 'a capability with tool: false');
+    const results = self.results(sent[1]);
+    assert(results.contains('order 7: shipped'), results);
+    assert(results.contains('a definition of stof'), results);
+    const events = self.tool_events('tools_1');
+    assert_eq(events.map((event: map): str => `${event.get('tool')} ${event.get('source')} ${event.get('outcome')}`),
+        ['order policy ok', 'lookup capability ok']);
+    assert(events[0].get('ms') != null);
+}
+
+#[test]
+/// A tool with an entitlement is a feature gate: offered to the customers who have it, and checked again when it's
+/// called (a plan changed during the run refuses the call, and the model gets why); nothing is counted.
+async fn an_entitlement_is_a_feature_gate_for_a_tool() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_2'], [
+        {'tool_calls': [{'name': 'refund', 'args': {'id': 1}}], 'usage': {'input': 10, 'output': 5}},
+        {'tool_calls': [{'name': 'refund', 'args': {'id': 2}}], 'usage': {'input': 10, 'output': 5}},
+        {'tool_calls': [{'name': 'downgrade', 'args': {'customer': 'tools_2'}}], 'usage': {'input': 10, 'output': 5}},
+        {'tool_calls': [{'name': 'refund', 'args': {'id': 3}}], 'usage': {'input': 10, 'output': 5}},
+        {'text': 'Two refunded, then the plan changed.', 'usage': {'input': 10, 'output': 5}},
+    ]);
+    self.current = policy;
+    self.pro(policy, 'tools_2');
+    const request = <TestRouting>.request('tools_2', 'Refund orders 1, 2, and 3');
+    request.insert('tools', [<Ai>.tool(self.downgrade)]);
+    const run = await policy.router.run(request);
+    assert_eq(run.get('stop'), 'end', 'a refused tool call is not a refused run');
+    assert(self.offered(<TestRouting>.sent(policy)[0]).contains('refund'), 'pro sees it');
+    const last = self.results(<TestRouting>.sent(policy)[4]);
+    assert(last.contains('refunded order 1') && last.contains('refunded order 2'), 'a gate, not a quota: both ran');
+    assert(last.contains("needs 'refunds'"), last);
+    assert(!last.contains('refunded order 3'), 'the call after the downgrade never ran');
+    assert_eq(self.tool_events('tools_2').map((event: map): str => `${event.get('tool')} ${event.get('outcome')}`),
+        ['refund ok', 'refund ok', 'downgrade ok', 'refund refused']);
+    assert_eq(self.tool_events('tools_2')[3].get('entitlement'), 'refunds');
+    assert(!(policy.value('tools_2', 'refunds') > 0), 'nothing was counted');
+    self.current = null;
+}
+
+#[test]
+/// A request's tool with a policy tool's name wins, and is offered once; a request's tool with an entitlement the
+/// customer lacks isn't offered.
+async fn the_callers_tool_wins_a_name_and_follows_entitlements() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_3'], [
+        {'tool_calls': [{'name': 'order', 'args': {'id': 3}}], 'usage': {'input': 10, 'output': 5}},
+        {'text': 'done', 'usage': {'input': 10, 'output': 5}},
+    ]);
+    const request = <TestRouting>.request('tools_3', 'Order 3?');
+    const gated = <Ai>.tool(self.order, {'name': 'gated_order', 'entitlement': 'refunds'});
+    gated.insert('entitlement', 'refunds');
+    request.insert('tools', [<Ai>.tool(self.order), gated]);
+    await policy.router.run(request);
+    const names = self.offered(<TestRouting>.sent(policy)[0]);
+    assert_eq(names.filter((name: str): bool => name == 'order').len(), 1, `offered: ${names}`);
+    assert(!names.contains('gated_order'), 'free lacks refunds');
+    assert(self.results(<TestRouting>.sent(policy)[1]).contains('request order 3'));
+    assert_eq(self.tool_events('tools_3')[0].get('source'), 'request');
+}
+
+#[test]
+/// `policy_tools` narrows a run's policy tools to a list, or turns them off; chat and stream offer them only when
+/// asked.
+async fn policy_tools_are_opt_out_in_a_run_and_opt_in_in_chat() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_4'], [reply, reply, reply, reply, reply]);
+    const narrowed = <TestRouting>.request('tools_4');
+    narrowed.insert('policy_tools', ['ping']);
+    await policy.router.run(narrowed);
+    const off = <TestRouting>.request('tools_4');
+    off.insert('policy_tools', false);
+    await policy.router.run(off);
+    await policy.router.chat(<TestRouting>.request('tools_4'));
+    const asked = <TestRouting>.request('tools_4');
+    asked.insert('policy_tools', true);
+    await policy.router.chat(asked);
+    const sent = <TestRouting>.sent(policy);
+    assert_eq(self.offered(sent[0]), ['ping']);
+    assert_eq(self.offered(sent[1]), []);
+    assert_eq(self.offered(sent[2]), [], 'chat offers none by default');
+    assert(self.offered(sent[3]).contains('order'), 'chat offers them when asked');
+}
+
+#[test]
+/// The policy's tools in each provider's format, for a request made with its SDK, for the tools a customer may use.
+fn tools_for_gives_each_providers_format() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_5', 'tools_5_pro']);
+    self.pro(policy, 'tools_5_pro');
+    const router = policy.router;
+    const anthropic = router.tools_for('tools_5', 'anthropic');
+    const order = anthropic.filter((tool: map): bool => tool.get('name') == 'order')[0];
+    assert_eq(order.get('description'), 'Look up an order');
+    assert_eq(order.get('input_schema').get('properties').get('id').get('type'), 'integer');
+    assert_eq(anthropic.len(), 3, 'order, ping, lookup');
+    assert_eq(router.tools_for('tools_5_pro', 'anthropic').len(), 4, 'and refund for pro');
+    const chat = router.tools_for('tools_5', 'openai_chat')[0];
+    assert_eq(chat.get('type'), 'function');
+    assert(chat.get('function').get('parameters') != null);
+    const responses = router.tools_for('tools_5', 'openai')[0];
+    assert(responses.get('name') != null && responses.get('parameters') != null);
+    const gemini = router.tools_for('tools_5', 'gemini');
+    assert_eq(gemini.len(), 1);
+    assert_eq(gemini[0].get('functionDeclarations').len(), 3);
+    assert_eq(router.tools_for('tools_5').len(), 3, 'the common format by default');
+    let refused = null;
+    try { router.tools_for('tools_5', 'nope'); }
+    catch (error) { refused = error; }
+    assert(refused != null, 'an unknown format');
+}
+
+#[test]
+/// `run_tools` runs the policy's calls in a provider's answer, through their entitlements, and gives the results in
+/// that format; calls to the app's own tools are left for it.
+async fn run_tools_answers_in_each_providers_format() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_6']);
+    self.pro(policy, 'tools_6');
+    const router = policy.router;
+
+    const anthropic = {'content': [
+        {'type': 'text', 'text': 'Checking.'},
+        {'type': 'tool_use', 'id': 'tu_1', 'name': 'order', 'input': {'id': 9}},
+        {'type': 'tool_use', 'id': 'tu_2', 'name': 'my_own_tool', 'input': map()},
+        {'type': 'tool_use', 'id': 'tu_3', 'name': 'refund', 'input': {'id': 9}},
+        {'type': 'tool_use', 'id': 'tu_4', 'name': 'ping', 'input': {'nope': 1}},
+    ]};
+    const blocks = await router.run_tools(anthropic, 'tools_6', 'anthropic');
+    assert_eq(blocks.len(), 3, 'not the app\'s own tool');
+    assert_eq(blocks[0].get('tool_use_id'), 'tu_1');
+    assert_eq(blocks[0].get('content'), 'order 9: shipped');
+    assert_null(blocks[0].get('is_error'));
+    assert_eq(blocks[1].get('content'), 'refunded order 9');
+    assert_eq(blocks[2].get('content'), 'pong', 'extra arguments are ignored');
+
+    const chat = {'choices': [{'message': {'role': 'assistant', 'tool_calls': [
+        {'id': 'call_1', 'type': 'function', 'function': {'name': 'order', 'arguments': '{"id": 4}'}},
+    ]}}]};
+    const messages = await router.run_tools(chat, 'tools_6', 'openai_chat');
+    assert_eq(messages[0].get('role'), 'tool');
+    assert_eq(messages[0].get('tool_call_id'), 'call_1');
+    assert_eq(messages[0].get('content'), 'order 4: shipped');
+
+    const responses = {'output': [{'type': 'function_call', 'call_id': 'fc_1', 'name': 'lookup', 'arguments': '{"word": "router"}'}]};
+    const items = await router.run_tools(responses, 'tools_6', 'openai');
+    assert_eq(items[0].get('type'), 'function_call_output');
+    assert_eq(items[0].get('call_id'), 'fc_1');
+    assert_eq(items[0].get('output'), 'a definition of router');
+
+    const gemini = {'candidates': [{'content': {'role': 'model', 'parts': [{'functionCall': {'name': 'ping', 'args': map()}}]}}]};
+    const parts = await router.run_tools(gemini, 'tools_6', 'gemini');
+    assert_eq(parts[0].get('functionResponse').get('name'), 'ping');
+    assert_eq(parts[0].get('functionResponse').get('response').get('result'), 'pong');
+
+    const common = {'tool_calls': [{'id': 't1', 'name': 'order', 'args': {'id': 5}}]};
+    const out = await router.run_tools(common, 'tools_6');
+    assert_eq(out[0].get('type'), 'tool_result');
+    assert_eq(out[0].get('content'), 'order 5: shipped');
+    assert_eq(out[0].get('error'), false);
+
+    assert_eq(self.tool_events('tools_6').map((event: map): str => event.get('outcome')), ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
+}
+
+#[test]
+/// `run_tools` checks the gate when it runs a call, and a tool that fails gives its error in the result.
+async fn run_tools_checks_the_gate_and_reports_errors() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_9']);
+    const answer = {'tool_calls': [{'id': 't1', 'name': 'order', 'args': map()}]};
+    const out = await policy.router.run_tools(answer, 'tools_9');
+    assert_eq(out[0].get('error'), true, 'a missing argument');
+    assert(out[0].get('content').contains("'id'"), out[0].get('content'));
+    assert_eq(self.tool_events('tools_9')[0].get('outcome'), 'error');
+    assert(self.tool_events('tools_9')[0].get('error') != null);
+}
+
+#[test]
+/// A policy tool the customer can't use (Ex. its plan changed since the tools were offered) is refused, with why, and
+/// never runs; the app's own tools are left for it.
+async fn run_tools_refuses_a_policy_tool_the_customer_cant_use() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_7']);
+    self.pro(policy, 'tools_7');
+    const offered = policy.router.tools_for('tools_7', 'anthropic').map((tool: map): str => tool.get('name'));
+    assert(offered.contains('refund'));
+    policy.set_customer_plan('tools_7', 'free');
+    const answer = {'content': [{'type': 'tool_use', 'id': 'tu_1', 'name': 'refund', 'input': {'id': 1}}]};
+    const out = await policy.router.run_tools(answer, 'tools_7', 'anthropic');
+    assert_eq(out.len(), 1);
+    assert_eq(out[0].get('is_error'), true);
+    assert(out[0].get('content').contains("needs 'refunds'"), out[0].get('content'));
+    assert(!out[0].get('content').contains('refunded'), 'it never ran');
+    assert_eq(self.tool_events('tools_7')[0].get('outcome'), 'refused');
+}
+
+#[test]
+/// The router refuses a policy with two tools of one name (at any depth, or a tool and a capability), or a tool
+/// naming an entitlement no plan has.
+fn the_policy_check_refuses_bad_tools() {
+    for (const source in [self.Clashing, self.ClashingCapability, self.UnknownEntitlement]) {
+        using policy = copy(source);
+        assert(!<Router>.load(policy), 'refused');
+    }
+    using clash = copy(self.Clashing);
+    <Router>.load(clash);
+    assert(<LimitrValidation>.error_message.contains("two tools named 'same'"), <LimitrValidation>.error_message);
+    using cap = copy(self.ClashingCapability);
+    <Router>.load(cap);
+    assert(<LimitrValidation>.error_message.contains("the capability 'lookup'"), <LimitrValidation>.error_message);
+    using unknown = copy(self.UnknownEntitlement);
+    <Router>.load(unknown);
+    assert(<LimitrValidation>.error_message.contains("'nope'"), <LimitrValidation>.error_message);
+}
+
+#[test]
+/// A capability's entitlement gates the app's runs for a customer too (nothing counted), and `tool: false` keeps it
+/// out of the Claude tool helpers.
+fn a_capabilitys_entitlement_and_tool_flag() {
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_8']);
+    const cp = policy.capability('lookup');
+    cp.entitlement = 'refunds';
+    assert_null(policy.run_capability('lookup', map(('word', 'x')), 'tools_8'), 'free lacks refunds');
+    assert(!policy.claude_tools('tools_8').contains('lookup'), 'nor is it a tool for free');
+    self.pro(policy, 'tools_8');
+    assert_eq(policy.run_capability('lookup', map(('word', 'x')), 'tools_8'), 'a definition of x');
+    assert_eq(policy.run_capability('lookup', map(('word', 'y')), 'tools_8'), 'a definition of y', 'a gate, not a quota');
+    assert(policy.claude_tools('tools_8').contains('lookup'));
+    assert_eq(policy.run_capability('lookup', map(('word', 'z'))), 'a definition of z', 'with no customer, as before');
+    assert(!policy.claude_tools().contains('internal'), 'tool: false');
+    assert_null(policy.claude_tool_use('{ "type": "tool_use", "id": "t", "name": "internal", "input": {} }'));
+}
+
+#[test]
+/// A request's tools with functions, and meta (as an SDK's calls have), leave nothing on the router: before, copying
+/// the request copied the functions onto it, so it offered them on every later call.
+async fn a_requests_tools_leave_nothing_on_the_router() {
+    const reply = {'text': 'ok', 'usage': {'input': 10, 'output': 5}};
+    using policy = <TestRouting>.policy(self.Tooled, ['tools_10'], [reply, reply]);
+    const functions = policy.router.funcs().len();
+    const request = <TestRouting>.request('tools_10');
+    request.insert('tools', [<Ai>.tool(self.order)]);
+    await policy.router.run(request, {'feature': 'support'});
+    await policy.router.chat(<TestRouting>.request('tools_10'), {'feature': 'support'});
+    assert_eq(policy.router.funcs().len(), functions, 'no functions were copied onto the router');
+    assert_eq(self.offered(<TestRouting>.sent(policy)[1]), [], 'the next chat offers nothing');
+}

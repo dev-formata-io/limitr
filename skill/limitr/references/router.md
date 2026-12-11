@@ -453,6 +453,71 @@ Three ways in, from the policy and the router's setup, with no release:
 To add a provider or a model to the bundled catalog for everyone, see `src/router/catalog/README.md`: one file, one
 import line, and the tests walk it with no test to write.
 
+## Tools and agents
+
+Each model call is a call under the policy, so each turn of a tool loop is too. Tools come from three places:
+
+| Source | Written as | Use it for |
+|---|---|---|
+| The policy's `tools` section | `#[tool]` functions, at any depth (`tools: { orders: { billing: { ... } } }`) | Tools that travel with the policy |
+| The policy's `capabilities` | A capability; a tool unless `tool: false` | A function the app runs and a model calls |
+| The app (host) | A function in the SDK's language (`router.run`), or JSON tools in a request | Anything that needs the app |
+
+```stof
+Limitr policy: {
+    plans: { free: { default: true }, pro: { entitlements: { refunds: {} } } }
+    tools: {
+        #[tool({'description': 'Look up an order', 'params': {'id': 'the order number'}})]
+        fn order(id: int) -> str { `order ${id}: shipped` }
+
+        billing: {
+            #[tool({'description': 'Refund an order', 'entitlement': 'refunds'})]
+            fn refund(id: int) -> str { ... }   // a tool that should meter or charge calls the engine itself
+        }
+    }
+    capabilities: {
+        lookup: { description: '...', parameters: [...], entitlement: 'support', #[run] fn find() { ... } }
+        reprice: { description: '...', tool: false, #[run] fn go() { ... } }   // for the app only
+    }
+}
+```
+
+- **Entitlements are feature gates.** A tool (any source) with an `entitlement` is offered only to customers who
+  have it, and checked again when it's called (`allow(customer, entitlement, 0, false)`: nothing is counted, no
+  meter event): a call after it's gone (Ex. a plan changed mid-run) is refused, and the model gets why as an error
+  result. A capability's `entitlement` gates the app's `run_capability(name, args, customer)` the same way.
+- **Names are unique** across the `tools` section and capabilities: the router refuses to load a policy with two
+  tools of one name, or a tool naming an entitlement no plan has. A request's or the app's tool with a policy tool's
+  name wins (it's offered instead).
+- **`router.run(request, ...)`** offers the policy's tools by default (`policy_tools: false` turns them off; a list
+  of names offers only those), plus the request's and the app's (`tools: { name: { description, schema, run,
+  entitlement? } }`). It's the AI package's `agent` with each turn through the policy, and returns the run: `text`,
+  `messages`, `usage` over every call, `turns`, `tool_calls`, `stop`, `error`, `model`. `stop` is `'end'`,
+  `'denied'` (the policy refused a turn: `error` says why), `'turns'` / `'tool_calls'` / `'time'` (the request's
+  `limits`: 10 turns and 50 tool calls by default, time in ms), `'max_tokens'`, or `'error'`. A refusal ends the run
+  instead of throwing; a refused turn counts in `turns`. A tool that fails gives the model the error.
+- **`router.chat` / `stream`** offer the policy's tools only when the request asks (`policy_tools: true`, or a list),
+  since the caller runs the calls: `runTools(answer)` runs the policy's, the caller its own.
+- **A provider's SDK:** `router.tools({ customer, format })` (Python: `tools(customer=, format=)`) gives the policy's
+  tools the customer may use in the SDK's format, and `router.runTools(answer, { customer, format })`
+  (`run_tools`) runs the policy's calls in an SDK answer and returns the results in that format: `'anthropic'`
+  (`tool_result` blocks, for the next user message beside the app's own), `'openai'` (Responses
+  `function_call_output` items), `'openai_chat'` (`tool` messages), `'gemini'` (`functionResponse` parts), or
+  `'common'`. Calls to tools the policy doesn't have are left for the app; a policy tool the customer can't use is
+  refused, with why. The customer defaults to the router's (or the default one).
+- **The Claude Agent SDK:** the limitr-ts skill's `references/claude-agent-sdk.md` recipe gives the policy's tools to
+  an agent as an in-process MCP server (`policyTools(router, customer)`), each call through `runTools`.
+- **`router.listen(...)`** is a server on the app's machine for a client that can't take `router.fetch` (Ex. the
+  Claude Agent SDK, which runs Claude Code as a process of its own: `ANTHROPIC_BASE_URL` at the server, and
+  `ANTHROPIC_CUSTOM_HEADERS: 'x-limitr-customer: acme'`). Each request goes through the router as `router.fetch`'s
+  do, then on to `upstream`, by default by its path (Anthropic for `/v1/messages`, OpenAI for `/v1/chat/completions`
+  and `/v1/responses`, Gemini for `/v1beta/`). It listens on `127.0.0.1` by default.
+- **Trust:** policy tools run in the Stof sandbox, and reach only what the host allows (its libraries, and
+  `Http::fetch` to the hosts it permits), which matters once Limitr Cloud can change a policy's tools.
+- In the module: `Router.offer_tools`, `policy_tools(customer)`, `tools_for(customer, format)`,
+  `run_tools(answer, customer, format)`, and the `#[ai-approve]` (gate) and `#[ai-result]` (event) hooks; the host's
+  tools are run through the SDK's `LimitrTools.run(id, name, args)`.
+
 ## Where a call goes
 
 A call through `chat` or `stream` names its provider (`'groq/openai/gpt-oss-120b'` is Groq's `openai/gpt-oss-120b`),
@@ -475,6 +540,18 @@ Sent when each call is over (after `after` or `error`), as `router-call`:
 A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
 `system`, and the answer's `text`; it never does otherwise. Handle it like any event (`#[router-call]` in the policy,
 or the SDK's handler). The hooks' own engine calls send their usual meter events.
+
+## The router-tool event
+
+Sent after each tool call through the router (`run`'s, and `runTools`'), as `router-tool`:
+
+```json
+{ "customer": "acme", "tool": "refund", "source": "policy", "entitlement": "refunds", "outcome": "refused",
+  "ms": 3, "error": "the tool 'refund' needs 'refunds', which this customer doesn't have" }
+```
+
+`source` is `'policy'`, `'capability'`, `'host'`, `'request'`, or null (a tool the model wasn't offered); `outcome`
+is `'ok'`, `'error'`, or `'refused'`, and `error` says why when it isn't `'ok'`.
 
 ## Mistakes
 

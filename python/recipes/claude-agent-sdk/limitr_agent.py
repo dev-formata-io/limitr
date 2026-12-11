@@ -4,12 +4,13 @@ Limitr + the Claude Agent SDK: decide every tool call and meter every model resp
 Copy this file into your app and change TOOLS and TOKENS to your policy's entitlements. It uses only the Agent
 SDK's own options, hooks, and messages, so `query()` stays exactly as you use it today.
 """
+import asyncio
 import dataclasses
 from datetime import datetime, timezone
-from typing import Any, AsyncIterable, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterable, AsyncIterator, Dict, List, Optional
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, HookMatcher, Message
-from limitr import Decision, Limitr
+from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, HookMatcher, Message, SdkMcpTool, create_sdk_mcp_server, tool
+from limitr import Decision, Limitr, LimitrRouter
 
 # The entitlement that decides each tool. Tools not listed here run as the SDK decides.
 TOOLS: Dict[str, str] = {
@@ -39,11 +40,13 @@ def why(d: Decision) -> str:
     return f'{entitlement} not available ({reason})'
 
 
-def governed(policy: Limitr, customer: str, options: Optional[ClaudeAgentOptions] = None) -> ClaudeAgentOptions:
+def governed(policy: Limitr, customer: str, options: Optional[ClaudeAgentOptions] = None,
+             tokens: Optional[str] = TOKENS) -> ClaudeAgentOptions:
     """
     Options for one governed run. Tools the customer can't use are hidden from the model, every listed tool call
     is decided by the policy (and counted when allowed), and the run stops before the next model request once the
-    customer has no tokens left. Your own options and hooks are kept.
+    customer has no tokens left. Your own options and hooks are kept. With `tokens` None, nothing stops the run here:
+    for model calls the Limitr Router decides (Ex. through `router.listen`), so they're refused there instead.
     """
     options = options or ClaudeAgentOptions()
     features = policy.features(customer) or []
@@ -66,12 +69,13 @@ def governed(policy: Limitr, customer: str, options: Optional[ClaudeAgentOptions
 
     # After each batch of tool calls, before the next model request: stop the run if no tokens are left.
     async def post_tool_batch(input: Any, tool_use_id: Optional[str], context: Any) -> Dict[str, Any]:
-        d = policy.check(customer, TOKENS, 1, detail=True)
+        d = policy.check(customer, tokens, 1, detail=True)
         return {} if d['allowed'] else {'continue_': False, 'stopReason': why(d)}
 
     hooks: Dict[Any, Any] = dict(options.hooks or {})
     hooks['PreToolUse'] = [*hooks.get('PreToolUse', []), HookMatcher(hooks=[pre_tool_use])]
-    hooks['PostToolBatch'] = [*hooks.get('PostToolBatch', []), HookMatcher(hooks=[post_tool_batch])]
+    if tokens:
+        hooks['PostToolBatch'] = [*hooks.get('PostToolBatch', []), HookMatcher(hooks=[post_tool_batch])]
     return dataclasses.replace(options, disallowed_tools=[*options.disallowed_tools, *hidden], hooks=hooks)
 
 
@@ -96,3 +100,30 @@ async def metered(policy: Limitr, customer: str, run: AsyncIterable[Message]) ->
             tokens = event['input'] + event['cache_write'] + event['cache_read'] + event['output']
             policy.allow(customer, TOKENS, tokens, event, force=True)
         yield msg
+
+
+def policy_tool_definitions(router: LimitrRouter, customer: str) -> List[SdkMcpTool[Any]]:
+    """
+    The policy's tools a customer may use (its `tools` section and capabilities, as their entitlements allow), as
+    Agent SDK tools: each call runs in the policy through the Limitr Router (`router.run_tools`, on a worker thread),
+    with its entitlement checked and its `router-tool` event. A policy tool the customer can't use by the time it's
+    called is an error the model reads.
+    """
+    def define(spec: Dict[str, Any]) -> SdkMcpTool[Any]:
+        @tool(spec['name'], spec.get('description') or '', spec.get('schema') or {'type': 'object', 'properties': {}})
+        async def handler(args: Dict[str, Any]) -> Dict[str, Any]:
+            answer = {'tool_calls': [{'id': spec['name'], 'name': spec['name'], 'args': args}]}
+            results = await asyncio.to_thread(router.run_tools, answer, customer)
+            result = results[0] if results else {}
+            return {'content': [{'type': 'text', 'text': str(result.get('content', ''))}], 'is_error': result.get('error') is True}
+        return handler
+    return [define(spec) for spec in router.tools(customer=customer)]
+
+
+def policy_tools(router: LimitrRouter, customer: str, name: str = 'limitr') -> Any:
+    """
+    The policy's tools as an in-process MCP server for the Agent SDK:
+    `ClaudeAgentOptions(mcp_servers={'limitr': policy_tools(router, customer)})`. The model sees each as
+    `mcp__limitr__<name>` (or your `name`).
+    """
+    return create_sdk_mcp_server(name, tools=policy_tool_definitions(router, customer))

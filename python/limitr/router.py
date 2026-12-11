@@ -34,6 +34,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import uuid
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
@@ -51,6 +53,20 @@ _ROUTES: List[Tuple[str, str, bool, str]] = [
     ('/responses/input_tokens', 'openai', True, '/responses/input_tokens'),
     ('/chat/completions', 'openai_chat', False, '/chat/completions'),
 ]
+
+# Each running router.run's tools, by its id, for the document's LimitrTools.run to call.
+_TOOL_RUNS: Dict[str, Dict[str, Any]] = {}
+_TOOL_RUNS_LOCK = threading.Lock()
+
+
+def _run_tool(run_id: str, name: str, args: Any) -> Any:
+    """LimitrTools.run: call a router.run tool written in Python with its arguments (a dict)."""
+    with _TOOL_RUNS_LOCK:
+        tool = (_TOOL_RUNS.get(run_id) or {}).get(name)
+    if tool is None:
+        raise ValueError(f"no tool named '{name}' in this run")
+    return tool['run'](args if isinstance(args, dict) else {})
+
 
 _GEMINI = re.compile(r'/models/([^/:]+):(generateContent|streamGenerateContent|countTokens)$')
 
@@ -145,6 +161,71 @@ class LimitrRouter:
         """
         return _answered(self._run('LimitrRouter.chat', [request, self._meta(customer, feature, meta)]), 'response')
 
+    def run(self, request: Dict[str, Any], customer: Optional[str] = None, feature: Optional[str] = None,
+            meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        A request run as an agent: the model is called, the tools it asks for run, their results go back, and it
+        repeats until the model is done or a limit is reached (`limits`: `turns`, `tool_calls`, `time`). Every turn is
+        a call under the policy (counted, capped, priced, and reported like any other), so a refusal stops the run
+        with everything so far (`stop: 'denied'`). The policy's own tools (its `tools` section and capabilities) are
+        offered to the customers their entitlements allow (`'policy_tools': False` turns them off, or a list of names
+        narrows them), and `tools` can add a dict of tools written in Python, by name: each a dict with
+        `description`, `schema` (a JSON schema for its arguments), `run`, a function that takes the arguments as a
+        dict, and optionally `entitlement` (a feature gate: without it, the tool isn't offered, or a call is refused). What it returns goes back to the model (a str as it is, anything else as JSON); what it
+        raises goes back as an error the model can act on. A tool runs on the thread making the call, and can't call
+        this policy (its document is busy with the run).
+
+            run = router.run({
+                'model': 'anthropic/claude-sonnet-5-5',
+                'messages': [{'role': 'user', 'content': 'What is the weather in Boston?'}],
+                'tools': {'weather': {'description': 'The weather in a city',
+                                      'schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+                                      'run': lambda args: f"Sunny in {args['city']}"}},
+            }, customer='acme')
+
+        Returns the run: `text`, `messages` (the whole conversation, to store or continue), `usage`, `turns`,
+        `tool_calls`, `stop`, `error`, and `model`. Raises LimitrRouterError only when the run can't start.
+        """
+        tools = request.get('tools')
+        own = tools if isinstance(tools, dict) else None
+        body = {k: v for k, v in request.items() if k != 'tools'} if own is not None else request
+        run_id = uuid.uuid4().hex
+        specs = [{'name': name, 'description': tool.get('description', ''),
+                  'schema': tool.get('schema') or {'type': 'object', 'properties': {}},
+                  **({'entitlement': tool['entitlement']} if tool.get('entitlement') else {})}
+                 for name, tool in (own or {}).items()]
+        if own is not None:
+            with _TOOL_RUNS_LOCK:
+                _TOOL_RUNS[run_id] = own
+        try:
+            return _answered(self._run('LimitrRouter.run', [body, self._meta(customer, feature, meta), specs, run_id]), 'run')
+        finally:
+            with _TOOL_RUNS_LOCK:
+                _TOOL_RUNS.pop(run_id, None)
+
+    def tools(self, customer: Optional[str] = None, format: str = 'common') -> List[Dict[str, Any]]:
+        """
+        The policy's tools a customer may use (its `tools` section and its capabilities, as their entitlements
+        allow), in a provider's tool format ('anthropic', 'openai' for Responses, 'openai_chat', 'gemini', or
+        'common'), to add to a request you make with that provider's SDK. Run what the model asks for with
+        `run_tools`. The customer is the router's by default (or the default one).
+
+            tools = router.tools(customer='acme', format='anthropic')
+            message = client.messages.create(model=..., max_tokens=..., messages=messages, tools=[*my_tools, *tools])
+        """
+        return _answered(self._run('LimitrRouter.tools', [customer if customer is not None else self.customer, format]), 'tools')
+
+    def run_tools(self, answer: Any, customer: Optional[str] = None, format: str = 'common') -> List[Dict[str, Any]]:
+        """
+        Run the policy's tool calls in a provider's answer (Ex. an Anthropic message, an OpenAI completion or
+        response, a Gemini response, or `chat`'s; an SDK's object or a dict), and get their results in that format,
+        to add to the conversation: Anthropic `tool_result` blocks (put them in the next user message, beside your
+        own), OpenAI Chat `tool` messages, Responses `function_call_output` items, Gemini `functionResponse` parts, or
+        the router's own `tool_result` parts. Calls to your own tools are left for you; a policy tool the customer
+        can't use is refused, with why.
+        """
+        return _answered(self._run('LimitrRouter.run_tools', [_plain_answer(answer), customer if customer is not None else self.customer, format]), 'results')
+
     def stream(self, request: Dict[str, Any], customer: Optional[str] = None, feature: Optional[str] = None,
                meta: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
         """
@@ -214,6 +295,19 @@ class LimitrRouter:
             out['chunks'] = _Chunks(self, stream)
         return out
 
+    def listen(self, port: int = 0, host: str = '127.0.0.1', upstream: Optional[str] = None) -> 'LimitrServer':
+        """
+        A local server for clients you can't give `http_client()` to (Ex. the Claude Agent SDK, which runs Claude Code
+        as a process of its own): point the client's base URL at the server's `url`, and each request goes through the
+        router exactly as an SDK's do, then on to its provider (`upstream`, an SDK's base URL without the version, Ex.
+        'https://api.groq.com/openai'; by default by the request's path: Anthropic for /v1/messages, OpenAI for
+        /v1/chat/completions and /v1/responses, Gemini for /v1beta/models). Say who calls are for with an
+        `x-limitr-customer` header (Claude Code: `ANTHROPIC_CUSTOM_HEADERS="x-limitr-customer: acme"`), or the
+        router's `customer`. It listens on this machine only unless `host` says otherwise, on a thread of its own;
+        `close()` it when done (or use it as a context manager).
+        """
+        return LimitrServer(self, port, host, upstream)
+
     def http_client(self, library: str = 'auto', **kwargs: Any) -> Any:
         """
         An HTTP client for a provider's SDK (Ex. `anthropic.Anthropic(http_client=router.http_client())`): model API
@@ -274,6 +368,7 @@ class LimitrRouter:
             def setup(d: 'Doc') -> None:
                 d.call('LimitrRouter.load', [])
                 limitr._apply_router_catalog(d)   # a live catalog from Limitr Cloud, if one came
+                d.lib('LimitrTools', 'run', _run_tool)   # the tools router.run's requests give, written in Python
             limitr.module('LimitrRouter', _router(), setup)
             doc = limitr.doc
         if id(doc) not in self._configured:
@@ -301,6 +396,107 @@ class LimitrRouter:
         if self.timeout is None:
             return doc.call(path, args, timeout=float('inf'))
         return doc.call(path, args, timeout=self.timeout)
+
+
+def _plain_answer(answer: Any) -> Any:
+    """An SDK's answer object (pydantic, as Anthropic's and OpenAI's are) as a dict; a dict as it is."""
+    if isinstance(answer, dict) or answer is None:
+        return answer or {}
+    for method in ('model_dump', 'to_dict', 'dict'):
+        dump = getattr(answer, method, None)
+        if callable(dump):
+            try:
+                return dump(mode='json') if method == 'model_dump' else dump()
+            except TypeError:
+                return dump()
+    raise TypeError(f'run_tools takes a dict or an SDK answer object, not {type(answer).__name__}')
+
+
+class LimitrServer:
+    """A running `router.listen` server: its `url` (for a client's base URL) and `port`; `close()` stops it."""
+
+    _HOP = {'host', 'connection', 'content-length', 'accept-encoding', 'transfer-encoding', 'keep-alive'}
+
+    def __init__(self, router: LimitrRouter, port: int, host: str, upstream: Optional[str]):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.0'   # the response ends when the connection closes: a stream is written as it comes
+
+            def _handle(self) -> None:
+                length = int(self.headers.get('content-length') or 0)
+                body = self.rfile.read(length) if length else b''
+                path = self.path
+                base = (upstream or LimitrServer.upstream(path)).rstrip('/')
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in LimitrServer._HOP}
+                try:
+                    answer = router.forward(base + path, body, headers)
+                    if answer is None:
+                        answer = LimitrServer.passthrough(self.command, base + path, body, headers)
+                except Exception as error:   # noqa: BLE001 - the client gets an error in the provider's shape
+                    message = json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': f'limitr router: {error}'}})
+                    answer = {'status': 502, 'headers': {'content-type': 'application/json'}, 'body': message.encode('utf-8')}
+                self.send_response(answer['status'])
+                for name, value in answer['headers'].items():
+                    if name.lower() not in LimitrServer._HOP and name.lower() != 'content-encoding':
+                        self.send_header(name, value)
+                self.end_headers()
+                chunks = answer.get('chunks')
+                if chunks is None:
+                    self.wfile.write(answer.get('body') or b'')
+                    return
+                try:
+                    for chunk in chunks:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass   # the client went away: closing the chunks closes the call
+                finally:
+                    chunks.close()
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _handle
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self._server = http.server.ThreadingHTTPServer((host, port), Handler)
+        self._server.daemon_threads = True
+        self.port: int = self._server.server_address[1]
+        self.url: str = f"http://{f'[{host}]' if ':' in host else host}:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, name='limitr-router-listen', daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def upstream(path: str) -> str:
+        """The provider a request goes to, by its path."""
+        if path.startswith('/v1beta/'):
+            return 'https://generativelanguage.googleapis.com'
+        if re.match(r'^/v1/(chat/completions|responses|completions|embeddings)', path):
+            return 'https://api.openai.com'
+        return 'https://api.anthropic.com'
+
+    @staticmethod
+    def passthrough(method: str, url: str, body: bytes, headers: Dict[str, str]) -> Dict[str, Any]:
+        """A request that isn't a model call (Ex. listing models), sent on as it is."""
+        import urllib.error
+        import urllib.request
+        request = urllib.request.Request(url, data=body or None, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return {'status': response.status, 'headers': dict(response.headers.items()), 'body': response.read()}
+        except urllib.error.HTTPError as error:
+            return {'status': error.code, 'headers': dict(error.headers.items()), 'body': error.read()}
+
+    def close(self) -> None:
+        """Stop the server."""
+        self._server.shutdown()
+        self._server.server_close()
+
+    def __enter__(self) -> 'LimitrServer':
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
 
 class _Chunks:

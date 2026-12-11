@@ -61,6 +61,13 @@ Capability: {
     /// Optional customer ID filter for access.
     list customers: null;
 
+    /// Whether models can call it as a tool (Ex. through the Limitr Router's `run`). False keeps it for the app.
+    bool tool: true;
+
+    /// An entitlement the customer must have to use it (a feature gate, for the app's runs and a model's: nothing is
+    /// counted; a capability that should meter or charge does so itself).
+    str entitlement: null;
+
 
     /**
      * Customer has access to this capability?
