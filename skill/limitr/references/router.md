@@ -22,8 +22,11 @@ Limitr policy: {
         catalog: null           // catalog entries over the bundled ones (same shape, below)
 
         requests: null          // the default hooks (below): an entitlement each call counts one of
+        parallel: null          // an entitlement whose limit is how many calls may run at once
+        tokens: null            // an entitlement a call's tokens go on (input_tokens, output_tokens: each kind apart)
         budget: null            // an entitlement a call's cost goes on, capped and held before the call
         hold: null              // what a budget holds: null (the most a call can cost) or a quantile (Ex. 0.95)
+        models: null            // model tiers, best first: a call runs on the first it can afford (Model tiers, below)
 
         fn before(call: obj) -> unknown { ... }   // replaces the default before: a reason (str or {message, retry_after}) refuses the call; null lets it go
         fn after(call: obj) { ... }               // replaces the default after, for a call that worked
@@ -37,20 +40,31 @@ priced, and reported.
 
 ## The default hooks
 
-Most policies need a request limit, a budget, or both, so the router has them built in: name the entitlements and
-write no hooks.
+Most policies need a request limit, a cap on calls at once, a budget, or some of them, so the router has them built
+in: name the entitlements and write no hooks.
 
 ```stof
 plans: { free: { default: true, entitlements: {
     calls: { limit: { credit: 'request', value: 60, resets: true, reset_inc: 1min } }
+    concurrent: { limit: { credit: 'call', value: 5 } }
     spend: { limit: { credit: 'usd', value: 5, resets: true, reset_sch: 'monthly' } }
 } } }
-router: { requests: 'calls', budget: 'spend' }
+router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
 ```
 
 - **`requests`:** each call counts one before it's sent. Past a limit that resets, the call is refused as a rate
   limit (`{message: 'too many requests', retry_after, kind: 'rate_limit'}`: a 429 with `retry-after`, which SDKs
   retry); past one that doesn't, as a permission error (`'out of requests'`, a 403).
+- **`parallel`:** each call holds one slot of the entitlement while it runs (a stream until it ends or closes) and
+  gives it back after, worked or not; nothing is metered. With none free, the call is refused as a rate limit
+  (`{message: 'too many calls at once', retry_after: 1, kind: 'rate_limit'}`, a 429 the SDK retries). A governor on
+  the entitlement spends a token per slot and gets it back with the slot. A slot is a hold, so it expires after the
+  policy's `hold_ttl` (10 minutes by default) if a call never ends; raise it for longer calls.
+- **`tokens`, `input_tokens`, `output_tokens`:** an entitlement in tokens (any credit; one with `catalog: 'tokens'`
+  makes its overhead follow each model's prices). Before the call, the output is capped at what's left (after the
+  input, for `tokens`) and room is held; after, the hold settles at the tokens used (cache reads and writes count as
+  input). An input bigger than what's left is refused. Past the limit: `'too many tokens'` as a rate limit (a 429
+  with `retry_after`) when it resets, `'out of tokens'` (a 403) when it doesn't.
 - **`budget`:** any entitlement whose credit converts from USD through the exchange (`usd`, or a credit with an
   exchange pair). Before the call, its output is capped at what's left (`call.cap(call.tokens_for(...))`) and room
   is held (`reserve`); `'out of budget'` (a 403) when none fits. After, the hold settles at what the call cost
@@ -61,8 +75,12 @@ router: { requests: 'calls', budget: 'spend' }
   and the cap still keeps each call within what's left, but calls running at once can go past it. Set
   `estimate_basis: 'input'` on the entitlement to predict by the call's input tokens, and `estimate_segment: 'model'`
   for each model apart.
-- **Order:** requests, then the budget (cheap refusals first). A refusal from the budget gives back the request it
-  counted, so only calls that were sent are counted.
+- **Order:** requests, then parallel calls, then the model (`models`, below), with tokens then the budget checked on
+  each tier (cheap refusals first). A later refusal gives back what earlier steps took (the request, the slot, the
+  tokens), so only calls that were sent are counted.
+- **Trimmed to fit:** when something tighter than the entitlement leaves less room (a customer's cap, a shared or
+  overhead cap, the governor), the tokens and budget steps cap the call's output at what fits instead of refusing it,
+  using the engine's `fit` (the most of a value that `check` allows); a call whose input alone doesn't fit is refused.
 - **Which entitlement:** a name; an object of names by model (`{ 'anthropic/claude-opus*': 'opus_spend', '*':
   'spend' }`: 'provider/model' or 'model', a trailing `*` matches a prefix, `*` anything else); or a function of the
   call as a lambda (`(call: obj): str => call.feature == 'pro' ? 'pro_spend' : 'spend'`). Not a `fn` named like the
@@ -70,10 +88,14 @@ router: { requests: 'calls', budget: 'spend' }
   plan lacks one is refused, saying so (`the customer has no 'spend'`).
 
 **Overriding:** the defaults are functions on the router, like a `#[type]`'s. Define one of the same name in the
-section and it runs instead, while the rest still run: `limit_requests(call)` and `hold_budget(call)` (each returns
-null or a refusal), `give_back_requests(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`,
+section and it runs instead, while the rest still run: `limit_requests(call)`, `hold_parallel(call)`,
+`hold_tokens(call)` and `hold_budget(call)` (each returns null or a refusal), `choose_model(call)`, `tiers_for(call)`,
+`use_model(call, model, max_tokens)`, `hold_spend(call)` and `limit_cost(call)` (see Model tiers and Request meta),
+`give_back_requests(call)`,
+`release_parallel(call)`, `settle_tokens(call)`, `release_tokens(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`,
 `after` or `error` to replace a whole hook (its steps then don't run unless it calls them, Ex.
-`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `budget`, `budget_hold`).
+`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `parallel`, `parallel_hold`, `token_holds`, `budget`,
+`budget_hold`).
 
 **Metering tokens by hand:** `self.call_context(call)` is what the steps give the engine with a call's usage: its
 token counts, model, provider, feature, and the model's `prices` from the catalog. Pass it to `allow` or `settle` and
@@ -107,6 +129,101 @@ The engine loads and checks the section with the module (`#[limitr_valid]`, `#[l
 published by Limitr Cloud with a changed `router` takes effect on the next call, and keeps the providers the SDK set.
 A call already open (Ex. a stream) finishes under the hooks it started with.
 
+## Model tiers (`models`)
+
+`models` lists models best first, as 'provider/model'. A call to one of them runs on the first, from its own model
+down, that its entitlements can afford, so the tokens and budget limits and caps a policy already has become the
+routing: a customer runs on the best model they have room for, and moves down a tier instead of being refused.
+
+```stof
+plans: { free: { default: true, entitlements: {
+    opus_spend: { limit: { credit: 'usd', value: 1, resets: true, reset_sch: 'monthly' } }
+    spend: { limit: { credit: 'usd', value: 5, resets: true, reset_sch: 'monthly' } }
+} } }
+router: {
+    models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+}
+```
+
+- **First fit, whole first:** each tier from the call's model down is priced at its own catalog prices, its input
+  counted for its own vocabulary, and checked with the tokens and budget steps. A tier fits when it can give the call
+  the whole `max_tokens` it asked for. When no tier can, the call runs trimmed on the first tier that fits at all
+  (the output capped at what's left, as without tiers). A call with no `max_tokens` fits wherever it fits at all, so
+  it stays on its own model, trimmed. When nothing fits, it's refused as the first tier, with the first tier's reason.
+- **Which calls:** a call whose model isn't in the list is left alone (Ex. a model only some customers may ask for).
+  The tiers start at the call's own model, so a call asking for Sonnet never moves up to Opus. `models` can also be
+  a lambda returning the list for a call (`(call: obj): list => call.input < 2000 ? [...] : [...]`): its list applies
+  from the call's model when it's in it, else from its start (so a function routes every call).
+- **Per tier limits:** the tokens and budget fields take entitlements by model (above), so each tier can have its own
+  budget, rate, or cap. A tier the catalog can't price (with `unknown: 'refuse'`) is skipped.
+- **Error fallback:** the models after the call's are also its `fallback` when its provider keeps failing (after its
+  retries; see Provider errors), for `router.chat`, `router.stream`, and calls through a provider's SDK (through
+  `forward_options`). A request's own `fallback` wins.
+- **Opting out:** a request's meta `fallback: false` keeps the call on its own model (trimmed to fit, or refused),
+  and gives it no error fallback.
+- **Through a provider's SDK:** a tier on the provider the SDK sent the call to runs there (the same host and key: a
+  proxy stays the proxy); a tier on another provider is sent to that provider with the router's key for it, and the
+  answer comes back in the SDK's format.
+- **Reported:** the call is priced, held, settled, and reported as the model it ran on; `call.fell_back_from` (and the
+  event's `fell_back_from`) is the 'provider/model' it asked for, when it moved.
+- **Building on it:** `choose_model(call)` runs the passes; it calls `tiers_for(call)` (the list for the call, or
+  null when it isn't routed), `use_model(call, model, max_tokens)` (moves the call to a model: the request's model and
+  `max_tokens`, the catalog entry, the vendor, the input count) and `hold_spend(call)` (tokens then budget, giving the
+  tokens back when the budget refuses). `call.data.whole` is true during the whole pass, and `trim(call, tokens)`
+  refuses to trim then. Override any of them in the section (Ex. `tiers_for` to read the tiers from a customer's
+  plan, or `choose_model` to pick by latency), and the rest still run. `fallback_after(model, came)` and
+  `on_provider(came, tier)` give the error fallback and where a tier runs.
+
+## Request meta
+
+A request can bound itself further, never loosen the policy: `router.chat(request, { meta })` (`meta=` in Python),
+or through a provider's SDK the `x-limitr-meta` header, a JSON object (per client with `defaultHeaders` /
+`default_headers`, or per request with the SDK's own header option).
+
+```ts
+const client = new Anthropic({ fetch: router.fetch, defaultHeaders: {
+    'x-limitr-customer': 'acme',
+    'x-limitr-meta': JSON.stringify({ max_cost: 0.02, tags: ['search'] }),
+} });
+```
+
+- **`max_cost`** (USD): the most this call may cost. Its output is capped so it costs no more on the model it runs on;
+  a call whose input alone costs more is refused (`the call costs more than its max_cost ($0.02)`, a 403). With
+  `models`, a tier that can't give the call its whole `max_tokens` within it is passed over, so a max_cost can move a
+  call to a cheaper tier. It's checked first on each tier (`limit_cost(call)`, in `hold_spend`), and applies with no
+  other limits in the policy.
+- **`fallback: false`:** the call stays on its own model (no tiers, no error fallback).
+- **`tags`** (strings): put on the call (`call.tags`) and its `router-call` event as they are, for grouping calls.
+- **`customer`, `feature`:** who and what it's for (the `x-limitr-customer` and `x-limitr-feature` headers win).
+- **Anything else** is left for the policy's hooks (`call.request.meta`).
+
+Meta that isn't what it should be is refused before anything runs, saying why (Ex. `meta max_cost must be a positive
+number (USD)`, or `x-limitr-meta isn't a JSON object`), as a 403 through an SDK (`<Router>.check_meta(meta)`). A
+policy that replaces `before` without calling `hold_spend` (or `limit_cost`) doesn't apply `max_cost`.
+
+## Provider errors
+
+The AI package retries and falls back; the router's hooks run on every try.
+
+- **Retries:** an error that says trying again can help (a rate limit, an overload, a server or network error) is
+  tried again up to `retries` times (the request's, or the Ai's: 2), after a wait that doubles from `retry_delay`
+  (500 ms) up to `max_delay`, or what the provider asked for in `retry-after`. A bad request, a refusal, or a
+  cancel isn't tried again; neither is a stream once its events have reached a hook.
+- **Fallback:** after its retries, a request's `fallback` models are tried in order (a model that refused the key or
+  the size moves on at once). The call is priced, held, and reported as the model that answered.
+- **Each try is a whole call:** its `before`, then its `after` or `error`, so what a try held is settled or given
+  back, and each failed try sends its own `router-call` event (`outcome: 'error'`).
+- **Through a provider's SDK, the SDK retries, not the router:** `forward_options(format, body, provider, meta)` gives the forwarded
+  request `retries: 0`, so the provider's 429 or 529 goes straight back to the SDK, which retries it on its own
+  (honouring `retry-after`), instead of being retried in both. `router.chat` and `router.stream` keep the Ai's
+  retries, with no SDK to do it. With `models`, it also gives the models after the call's as its `fallback`.
+  `forward_options` is a function on the router: a policy can override it (Ex. to keep retries for an SDK set to
+  `maxRetries: 0`).
+- **Stof versions:** the options reach the request through `ai.forward`'s `options` in a Stof that has them (after
+  0.14.4), and through the router's own copy of `forward` before that (`<Router>.forward_with`), so forwarded calls
+  behave the same either way.
+
 ## The call (RouterCall)
 
 Each hook gets the call:
@@ -125,6 +242,8 @@ Each hook gets the call:
 | `priced_by` | after | How `cost` was found: `catalog`, `reported` (the provider's own figure, for a model the catalog doesn't have), or `unknown_prices`. |
 | `error` | error | The AI package's error (`kind`, `message`, ...). |
 | `outcome` | after/error | `ok`, `refused`, `error`, or `cancelled` (a stream stopped early). |
+| `tags` | before | The request's meta `tags`, else null. |
+| `fell_back_from` | before | The 'provider/model' the call asked for, when `models` moved it to another (else null). |
 
 Functions:
 
@@ -278,7 +397,7 @@ Sent when each call is over (after `after` or `error`), as `router-call`:
   "outcome": "ok", "ms": 812 }
 ```
 
-A failed or refused call adds `error` (`kind`, `message`). With `router.content: true`, it also carries `messages`,
+A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
 `system`, and the answer's `text`; it never does otherwise. Handle it like any event (`#[router-call]` in the policy,
 or the SDK's handler). The hooks' own engine calls send their usual meter events.
 

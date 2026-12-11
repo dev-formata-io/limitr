@@ -174,6 +174,174 @@ Limitr DefaultCustomer: {
 }
 
 
+/// Two calls at once.
+Limitr Parallel: {
+    credits: { call: { label: 'Call' } }
+    plans: { free: { default: true, entitlements: { concurrent: { limit: { credit: 'call', value: 2 } } } } }
+    router: { parallel: 'concurrent' }
+}
+
+/// One call at once, under a governor of two slots that barely refills: giving a slot back gives its token back.
+Limitr GovernedParallel: {
+    credits: { call: { label: 'Call' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                concurrent: { limit: { credit: 'call', value: 5, governor_enabled: true, governor_capacity: 2, governor_refill_rate: 0.000001 } }
+            }
+        }
+    }
+    router: { parallel: 'concurrent' }
+}
+
+/// Requests, one call at once, and a hundredth of a cent together: each later refusal gives back what earlier steps took.
+Limitr AllThree: {
+    credits: { request: { label: 'Request' }, call: { label: 'Call' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } }
+                concurrent: { limit: { credit: 'call', value: 1 } }
+                spend: { limit: { credit: 'usd', value: 0.0001 } }
+            }
+        }
+    }
+    router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
+}
+
+/// The same, with the policy's own `error` hook in place of the default: the steps still give back on a refusal.
+Limitr AllThreeOwnError: {
+    credits: { request: { label: 'Request' }, call: { label: 'Call' }, token: { label: 'Token' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                calls: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } }
+                concurrent: { limit: { credit: 'call', value: 1 } }
+                tpm: { limit: { credit: 'token', value: 100000, resets: true, reset_inc: 1min } }
+                spend: { limit: { credit: 'usd', value: 0.0001 } }
+            }
+        }
+    }
+    router: {
+        requests: 'calls'
+        parallel: 'concurrent'
+        tokens: 'tpm'
+        budget: 'spend'
+        fn error(call: obj) {}
+    }
+}
+
+/// A parallel entitlement with no limit: a gate only.
+Limitr UnlimitedParallel: {
+    plans: { free: { default: true, entitlements: { concurrent: {} } } }
+    router: { parallel: 'concurrent' }
+}
+
+/// A thousand tokens a minute, in a token credit whose overhead follows the catalog.
+Limitr Tpm: {
+    credits: { token: { label: 'Token', catalog: 'tokens' } }
+    plans: { free: { default: true, entitlements: { tpm: { limit: { credit: 'token', value: 1000, resets: true, reset_inc: 1min } } } } }
+    router: { tokens: 'tpm' }
+}
+
+/// Input and output on their own entitlements: 100 input and 50 output tokens a minute.
+Limitr SplitTokens: {
+    credits: { token: { label: 'Token' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                itpm: { limit: { credit: 'token', value: 100, resets: true, reset_inc: 1min } }
+                otpm: { limit: { credit: 'token', value: 50, resets: true, reset_inc: 1min } }
+            }
+        }
+    }
+    router: { input_tokens: 'itpm', output_tokens: 'otpm' }
+}
+
+/// 500 tokens, ever: a quota.
+Limitr TokenQuota: {
+    credits: { token: { label: 'Token' } }
+    plans: { free: { default: true, entitlements: { tokens: { limit: { credit: 'token', value: 500 } } } } }
+    router: { tokens: 'tokens' }
+}
+
+/// Tokens and a hundredth of a cent: when the budget refuses, the tokens held are given back.
+Limitr TokensAndBudget: {
+    credits: { token: { label: 'Token' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                tpm: { limit: { credit: 'token', value: 100000, resets: true, reset_inc: 1min } }
+                spend: { limit: { credit: 'usd', value: 0.0001 } }
+            }
+        }
+    }
+    router: { tokens: 'tpm', budget: 'spend' }
+}
+
+/// A thousand tokens a minute under a governor that allows a burst of 300 and barely refills.
+Limitr GovernedTokens: {
+    credits: { token: { label: 'Token' } }
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                tpm: { limit: { credit: 'token', value: 1000, resets: true, reset_inc: 1min, governor_enabled: true, governor_capacity: 300, governor_refill_rate: 0.000001 } }
+            }
+        }
+    }
+    router: { tokens: 'tpm' }
+}
+
+/// A large token allowance whose provider cost a customer's overhead cap limits.
+Limitr OverheadCapped: {
+    credits: { token: { label: 'Token', catalog: 'tokens' } }
+    plans: { free: { default: true, entitlements: { tpm: { limit: { credit: 'token', value: 10000000 } } } } }
+    router: { tokens: 'tpm' }
+}
+
+/// Model tiers, best first: Opus on its own tenth of a cent, Sonnet and Haiku on a cent.
+Limitr Tiered: {
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                opus_spend: { limit: { credit: 'usd', value: 0.001 } }
+                spend: { limit: { credit: 'usd', value: 0.01 } }
+            }
+        }
+    }
+    router: {
+        models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+        budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+    }
+}
+
+/// Tiers picked by a function of the call: short prompts go to Haiku first, long ones start at Sonnet.
+Limitr RoutedBySize: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
+    router: {
+        budget: 'spend'
+        models: (call: obj): list => call.input < 50 ? ['anthropic/claude-haiku-5-5'] : ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    }
+}
+
+/// No limits at all: only the request's own meta bounds a call.
+Limitr Unbounded: {
+    plans: { free: { default: true } }
+}
+
+/// Tiers with no limits: only a request's max_cost moves a call down.
+Limitr UnboundedTiers: {
+    plans: { free: { default: true } }
+    router: { models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5'] }
+}
+
 /// Tokens metered in `catalog` credits from the policy's own after hook: their overhead follows the model's prices.
 Limitr CatalogMetered: {
     credits: {
@@ -426,6 +594,505 @@ async fn the_defaults_apply_to_the_default_customer() {
 }
 
 #[test]
+/// Parallel calls: each call holds a slot while it runs (a stream until it ends or closes); with none free, the next
+/// is a rate limit (a 429, retry after a second); a slot comes back when its call ends, worked or failed.
+async fn parallel_calls_hold_a_slot_while_they_run() {
+    using policy = <TestRouting>.policy(self.Parallel, ['parallel_1'], [
+        self.reply, self.reply, self.reply, {'error': {'kind': 'server', 'message': 'down'}}, self.reply,
+    ]);
+    const first = await policy.router.stream(<TestRouting>.request('parallel_1'));
+    const second = await policy.router.stream(<TestRouting>.request('parallel_1'));
+    assert_eq(policy.held('parallel_1', 'concurrent'), 2);
+    const busy = await self.refused(policy, <TestRouting>.request('parallel_1'));
+    assert_eq(busy?.get('message'), 'too many calls at once');
+    assert_eq(busy?.get('reason')?.get('kind'), 'rate_limit');
+    assert_eq(busy?.get('reason')?.get('retry_after'), 1);
+
+    let event = await policy.router.next(first);
+    while (event != null) event = await policy.router.next(first);   // the first stream ends: its slot is free
+    assert_eq(policy.held('parallel_1', 'concurrent'), 1);
+    await policy.router.chat(<TestRouting>.request('parallel_1'));
+    assert(await policy.router.close(second));                       // closed early: its slot is free too
+    assert_eq(policy.held('parallel_1', 'concurrent'), 0);
+
+    const failed = await self.refused(policy, <TestRouting>.request('parallel_1'));
+    assert_eq(failed?.get('kind'), 'server');
+    assert_eq(policy.held('parallel_1', 'concurrent'), 0, 'a failed call gives its slot back');
+    assert_eq(policy.value('parallel_1', 'concurrent'), 0, 'nothing is ever metered');
+    await policy.router.chat(<TestRouting>.request('parallel_1'));
+}
+
+#[test]
+/// Under a governor, a slot's hold spends a token and giving it back returns the token, so freed slots can be used
+/// again even when the governor barely refills.
+async fn parallel_slots_give_back_governor_tokens() {
+    using policy = <TestRouting>.policy(self.GovernedParallel, ['governed_1'], [self.reply, self.reply, self.reply, self.reply]);
+    const first = await policy.router.stream(<TestRouting>.request('governed_1'));
+    const second = await policy.router.stream(<TestRouting>.request('governed_1'));
+    const busy = await self.refused(policy, <TestRouting>.request('governed_1'));
+    assert_eq(busy?.get('message'), 'too many calls at once', 'the governor has two tokens, both held');
+    assert(await policy.router.close(first));
+    assert(await policy.router.close(second));
+    const third = await policy.router.stream(<TestRouting>.request('governed_1'));
+    const fourth = await policy.router.stream(<TestRouting>.request('governed_1'));
+    assert_eq(policy.held('governed_1', 'concurrent'), 2, 'both tokens came back with their slots');
+    assert(await policy.router.close(third));
+    assert(await policy.router.close(fourth));
+}
+
+#[test]
+/// Requests, parallel calls and a budget together: a parallel refusal gives back the request; a budget refusal gives
+/// back the request and the slot; a call that runs holds all three until it ends.
+async fn the_steps_give_back_in_order() {
+    using policy = <TestRouting>.policy(self.AllThree, ['three_1'], [self.reply, self.reply]);
+    const open = await policy.router.stream(<TestRouting>.request('three_1', 'Hi'));
+    assert_eq(policy.value('three_1', 'calls'), 1);
+    assert_eq(policy.held('three_1', 'concurrent'), 1);
+    assert(policy.held('three_1', 'spend') > 0);
+
+    const busy = await self.refused(policy, <TestRouting>.request('three_1', 'Hi'));
+    assert_eq(busy?.get('message'), 'too many calls at once');
+    assert_eq(policy.value('three_1', 'calls'), 1, 'the busy call gave its request back');
+    assert(await policy.router.close(open));
+
+    // a hundredth of a cent buys a short call, not a long prompt's input (about 500 tokens at $2 per million)
+    let long = 'Summarize:';
+    for (let i = 0; i < 50; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const over = await self.refused(policy, <TestRouting>.request('three_1', long));
+    assert_eq(over?.get('message'), 'out of budget');
+    assert_eq(policy.value('three_1', 'calls'), 1, 'the refused call gave its request back');
+    assert_eq(policy.held('three_1', 'concurrent'), 0, 'and its slot');
+    assert_eq(policy.held('three_1', 'spend'), 0);
+}
+
+#[test]
+/// With the policy's own `error` hook (which releases nothing), a budget refusal still gives back the slot, the tokens
+/// and the request it took, since the default `before` gives them back itself.
+async fn a_refusal_gives_back_without_the_default_error() {
+    using policy = <TestRouting>.policy(self.AllThreeOwnError, ['own_error_1'], []);
+    let long = 'Summarize:';
+    for (let i = 0; i < 50; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const over = await self.refused(policy, <TestRouting>.request('own_error_1', long));
+    assert_eq(over?.get('message'), 'out of budget');
+    assert_eq(policy.held('own_error_1', 'concurrent'), 0, 'the slot was given back');
+    assert_eq(policy.held('own_error_1', 'tpm'), 0, 'the tokens');
+    assert_eq(policy.value('own_error_1', 'calls'), 0, 'and the request');
+}
+
+#[test]
+/// A parallel entitlement with no limit is a gate: calls go, with nothing held.
+async fn parallel_with_no_limit_is_a_gate() {
+    using policy = <TestRouting>.policy(self.UnlimitedParallel, ['unlimited_parallel_1'], [self.reply]);
+    const open = await policy.router.stream(<TestRouting>.request('unlimited_parallel_1'));
+    assert_eq(policy.held('unlimited_parallel_1', 'concurrent'), 0);
+    assert(await policy.router.close(open));
+}
+
+#[test]
+/// Tokens: the output is capped at what's left after the input, both are held while the call runs, and the hold
+/// settles at the tokens used, at the catalog's prices for overhead. Past the limit, a rate limit with when to retry.
+async fn tokens_cap_hold_and_settle() {
+    using policy = <TestRouting>.policy(self.Tpm, ['tpm_1'], [
+        {'text': 'ok', 'usage': {'input': 100, 'output': 500}},
+        {'text': 'ok', 'usage': {'input': 100, 'output': 300}},
+        self.reply,
+    ]);
+    const first = await policy.router.stream(<TestRouting>.request('tpm_1'));
+    const counted: int = <TestRouting>.sent(policy)[0].get('max_tokens') + 0;
+    assert(policy.held('tpm_1', 'tpm') > 900, `the input and the capped output are held: ${policy.held('tpm_1', 'tpm')}`);
+    let event = await policy.router.next(first);
+    while (event != null) event = await policy.router.next(first);
+    assert_eq(policy.held('tpm_1', 'tpm'), 0);
+    assert_eq(policy.value('tpm_1', 'tpm'), 600, 'settled at 100 in and 500 out');
+    assert_eq(Num::round(policy.meter_obj('tpm_1', 'tpm').overhead, 9), 0.0052, 'at the catalog: 100 at $2, 500 at $10');
+    assert(counted > 900, `the first call's output was capped near the whole allowance: ${counted}`);
+
+    await policy.router.chat(<TestRouting>.request('tpm_1'));
+    const capped = <TestRouting>.sent(policy)[1].get('max_tokens');
+    const input = <TestRouting>.events(self, 'tpm_1')[1].get('input');
+    assert_eq(capped, 400 - input, 'the second is capped at the 400 left, less its input');
+
+    assert_eq(policy.value('tpm_1', 'tpm'), 1000);
+    const error = await self.refused(policy, <TestRouting>.request('tpm_1'));
+    assert_eq(error?.get('message'), 'too many tokens');
+    assert_eq(error?.get('reason')?.get('kind'), 'rate_limit');
+    assert(error?.get('reason')?.get('retry_after') > 0);
+}
+
+#[test]
+/// Input and output apart: the output is capped at the output allowance; an input bigger than what's left is refused.
+async fn input_and_output_tokens_apart() {
+    using policy = <TestRouting>.policy(self.SplitTokens, ['split_1'], [{'text': 'ok', 'usage': {'input': 20, 'output': 30}}]);
+    await policy.router.chat(<TestRouting>.request('split_1'));
+    assert_eq(<TestRouting>.sent(policy)[0].get('max_tokens'), 50, 'capped at the output allowance');
+    assert_eq(policy.value('split_1', 'otpm'), 30);
+    assert_eq(policy.value('split_1', 'itpm'), 20);
+
+    let long = 'Summarize:';
+    for (let i = 0; i < 20; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const error = await self.refused(policy, <TestRouting>.request('split_1', long));
+    assert_eq(error?.get('message'), 'too many tokens', 'its input is more than the 80 input tokens left');
+    assert_eq(policy.held('split_1', 'otpm'), 0, 'and nothing stays held on output');
+}
+
+#[test]
+/// Tokens past a quota that never resets: a permission error.
+async fn tokens_past_a_quota_are_a_permission_error() {
+    using policy = <TestRouting>.policy(self.TokenQuota, ['token_quota_1'], [{'text': 'ok', 'usage': {'input': 100, 'output': 400}}]);
+    await policy.router.chat(<TestRouting>.request('token_quota_1'));
+    const error = await self.refused(policy, <TestRouting>.request('token_quota_1'));
+    assert_eq(error?.get('message'), 'out of tokens');
+}
+
+#[test]
+/// Tokens and a budget together: when the budget refuses, the tokens it held are given back.
+async fn a_budget_refusal_gives_back_the_tokens() {
+    using policy = <TestRouting>.policy(self.TokensAndBudget, ['tokens_budget_1'], []);
+    let long = 'Summarize:';
+    for (let i = 0; i < 50; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const error = await self.refused(policy, <TestRouting>.request('tokens_budget_1', long));
+    assert_eq(error?.get('message'), 'out of budget');
+    assert_eq(policy.held('tokens_budget_1', 'tpm'), 0);
+}
+
+#[test]
+/// A governor tighter than the token limit trims the call to what it allows instead of refusing it.
+async fn a_governor_trims_the_tokens() {
+    using policy = <TestRouting>.policy(self.GovernedTokens, ['governed_tokens_1'], [self.reply]);
+    await policy.router.chat(<TestRouting>.request('governed_tokens_1'));
+    const capped = <TestRouting>.sent(policy)[0].get('max_tokens');
+    const input = <TestRouting>.events(self, 'governed_tokens_1')[0].get('input');
+    assert(capped < 300 && capped >= 300 - input - 1, `trimmed to the governor's 300 less the input: ${capped}`);
+}
+
+#[test]
+/// A spend cap tighter than the budget trims the call to what the cap leaves instead of refusing it; once the cap is
+/// spent, the next call is refused.
+async fn a_spend_cap_trims_the_budget() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['spend_cap_1'], [
+        {'text': 'ok', 'usage': {'input': 10, 'output': 400}},
+        self.reply,
+    ]);
+    assert(policy.add_customer_cap('spend_cap_1', 0.004, credit = 'usd') != null);
+    await policy.router.chat(<TestRouting>.request('spend_cap_1'));
+    const capped = <TestRouting>.sent(policy)[0].get('max_tokens');
+    assert(capped > 350 && capped < 400, `trimmed to the cap's $0.004 (about 400 tokens at $10 per million): ${capped}`);
+    assert(policy.value('spend_cap_1', 'spend') <= 0.0041);
+    const error = await self.refused(policy, <TestRouting>.request('spend_cap_1'));
+    assert_eq(error?.get('message'), 'out of budget', 'the cap is spent');
+}
+
+#[test]
+/// An overhead cap on what a customer's calls cost the provider: with a catalog token credit, the cap sees each
+/// model's real price, and trims the call to fit.
+async fn an_overhead_cap_sees_catalog_prices() {
+    using policy = <TestRouting>.policy(self.OverheadCapped, ['overhead_cap_1'], [{'text': 'ok', 'usage': {'input': 10, 'output': 100}}]);
+    assert(policy.add_customer_cap('overhead_cap_1', 0.002, credit = 'usd', overhead_cost = true) != null);
+    await policy.router.chat(<TestRouting>.request('overhead_cap_1'));
+    const capped = <TestRouting>.sent(policy)[0].get('max_tokens');
+    assert(capped > 150 && capped < 210, `trimmed to about $0.002 of Sonnet tokens: ${capped}`);
+}
+
+#[test]
+/// fit(): the value when it fits, the part that fits when a cap is tighter, and 0 when nothing does.
+fn fit_finds_what_check_allows() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['fit_1'], []);
+    assert_eq(policy.fit('fit_1', 'spend', 0.005), 0.005);
+    assert(policy.add_customer_cap('fit_1', 0.003, credit = 'usd') != null);
+    const part = policy.fit('fit_1', 'spend', 0.005);
+    assert(part > 0.0029 && part <= 0.003, `the cap's room: ${part}`);
+    policy.allow('fit_1', 'spend', 0.003);
+    assert_eq(policy.fit('fit_1', 'spend', 0.005), 0);
+}
+
+#[test]
+/// A provider error that says trying again can help (an overload) is tried again; each try is a whole call, so the
+/// failed try's hold is given back and its event says so, and the try that works settles.
+async fn a_provider_error_is_retried_with_its_hold_given_back() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['retried_1'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        self.reply,
+    ]);
+    policy.router.ai.retry_delay = 1ms;
+    const answer = await policy.router.chat(<TestRouting>.request('retried_1'));
+    assert_eq(answer.get('text'), 'ok');
+    assert_eq(<TestRouting>.sent(policy).len(), 2);
+    assert_eq(self.outcomes('retried_1'), ['error', 'ok']);
+    assert_eq(policy.held('retried_1', 'spend'), 0);
+    assert_eq(Num::round(policy.value('retried_1', 'spend'), 9), Num::round((10 * 2 + 5 * 10) / 1_000_000.0, 9), 'only the try that worked is spent');
+}
+
+#[test]
+/// When a model keeps failing, the request's fallback models are tried in order: the call is priced, held and
+/// reported as the model that answered.
+async fn a_failing_model_falls_back_to_the_requests_next_model() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['fallback_1'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        self.reply,
+    ]);
+    policy.router.ai.retry_delay = 1ms;
+    const request = <TestRouting>.request('fallback_1');
+    request.insert('fallback', ['anthropic/claude-haiku-5-5']);
+    request.insert('retries', 1);
+    await policy.router.chat(request);
+    const events = <TestRouting>.events(self, 'fallback_1');
+    assert_eq(events.map((event: map): str => event.get('outcome')), ['error', 'error', 'ok']);
+    assert_eq(events[2].get('model'), 'claude-haiku-5-5', 'answered, priced and reported as Haiku');
+    assert_eq(Num::round(policy.value('fallback_1', 'spend'), 12), Num::round((10 * 0.1 + 5 * 0.5) / 1_000_000.0, 12));
+}
+
+#[test]
+/// An error that another try can't fix (a bad request) isn't tried again, and nothing stays held.
+async fn a_bad_request_is_not_retried() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['bad_1'], [{'error': {'kind': 'bad_request', 'message': 'no'}}, self.reply]);
+    policy.router.ai.retry_delay = 1ms;
+    const error = await self.refused(policy, <TestRouting>.request('bad_1'));
+    assert_eq(error?.get('kind'), 'bad_request');
+    assert_eq(<TestRouting>.sent(policy).len(), 1);
+    assert_eq(policy.held('bad_1', 'spend'), 0);
+}
+
+#[test]
+/// A provider SDK's call isn't retried inside the router (the SDK retries on its own): the router's forward options say
+/// `retries: 0`, the error goes back to the SDK at once with its hold given back, and the SDK's own retry works.
+async fn a_forwarded_call_is_left_to_the_sdk_to_retry() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['forward_retry_1'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true, 'status': 529}},
+        self.reply,
+    ]);
+    policy.router.ai.retry_delay = 1ms;
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const meta = {'customer': 'forward_retry_1'};
+    const options = policy.router.forward_options('anthropic', body);
+    assert_eq(options, {'retries': 0});
+    const answer = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, meta, options);
+    assert_eq(answer.get('status'), 529, 'the overload goes back to the SDK, which retries it');
+    assert_eq(<TestRouting>.sent(policy).len(), 1, 'tried once in the router');
+    assert_eq(policy.held('forward_retry_1', 'spend'), 0);
+    const again = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, meta, options);
+    assert_eq(again.get('status'), 200, "the SDK's retry");
+
+    // without options (Ex. a host calling ai.forward itself), the Ai retries as it always has
+    using plain = <TestRouting>.policy(self.Budgeted, ['forward_retry_2'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true, 'status': 529}},
+        self.reply,
+    ]);
+    plain.router.ai.retry_delay = 1ms;
+    const retried = await plain.router.ai.forward('anthropic', body, plain.router, null, {'customer': 'forward_retry_2'});
+    assert_eq(retried.get('status'), 200);
+    assert_eq(<TestRouting>.sent(plain).len(), 2);
+}
+
+#[test]
+/// The router's copy of forward takes a `fallback` in its options too: a failing model falls through to the next,
+/// priced and reported as the one that answered.
+async fn forward_options_can_fall_back() {
+    using policy = <TestRouting>.policy(self.Budgeted, ['forward_fallback_1'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true, 'status': 529}},
+        self.reply,
+    ]);
+    const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+    const options = {'retries': 0, 'fallback': ['anthropic/claude-haiku-5-5']};
+    const answer = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, {'customer': 'forward_fallback_1'}, options);
+    assert_eq(answer.get('status'), 200);
+    const events = <TestRouting>.events(self, 'forward_fallback_1');
+    assert_eq(events.map((event: map): str => event.get('outcome')), ['error', 'ok']);
+    assert_eq(events[1].get('model'), 'claude-haiku-5-5');
+}
+
+/// A request to `model` with `max_tokens` (none when null) for `customer`.
+fn tier_request(customer: str, model: str, max_tokens: unknown = null, text: str = 'Hello') -> map {
+    const request = {'model': model, 'messages': [{'role': 'user', 'content': text}], 'meta': {'customer': customer}};
+    if (max_tokens != null) request.insert('max_tokens', max_tokens);
+    request
+}
+
+#[test]
+/// A call runs on the tier it asked for while that tier fits it whole; once the tier's own budget can't give it the
+/// `max_tokens` it asked for, it runs on the next tier that can, priced, held, and reported there.
+async fn models_fall_to_the_next_tier_that_fits_whole() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_1'], [self.reply, self.reply]);
+    await policy.router.chat(self.tier_request('tier_1', 'anthropic/claude-opus-5-5', 40));
+    let event = <TestRouting>.events(self, 'tier_1')[0];
+    assert_eq(event.get('model'), 'claude-opus-5-5', '40 tokens of Opus ($0.0008) fit its $0.001');
+    assert_null(event.get('fell_back_from'));
+    assert_eq(<TestRouting>.sent(policy)[0].get('max_tokens'), 40, 'whole: not trimmed');
+
+    await policy.router.chat(self.tier_request('tier_1', 'anthropic/claude-opus-5-5', 60));
+    event = <TestRouting>.events(self, 'tier_1')[1];
+    assert_eq(event.get('model'), 'claude-sonnet-5-5', "60 more of Opus wouldn't fit what's left of its budget whole");
+    assert_eq(event.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    assert_eq(Num::round(event.get('cost'), 9), Num::round((10 * 2 + 5 * 10) / 1_000_000.0, 9), 'priced as Sonnet');
+    assert_eq(<TestRouting>.sent(policy)[1].get('max_tokens'), 60, 'whole on Sonnet');
+    assert_eq(<TestRouting>.sent(policy)[1].get('model'), 'claude-sonnet-5-5', 'and sent to Sonnet');
+    assert(policy.value('tier_1', 'spend') > 0, "Sonnet's call is on Sonnet's budget");
+    assert_eq(policy.held('tier_1', 'opus_spend'), 0, 'and nothing stayed held on Opus');
+}
+
+#[test]
+/// Each tier is checked at its own prices: 600 tokens is more than a cent at Opus's output price, but fits at Sonnet's.
+async fn models_check_each_tier_at_its_own_prices() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_7'], [self.reply]);
+    await policy.router.chat(self.tier_request('tier_7', 'anthropic/claude-opus-5-5', 600));
+    assert_eq(<TestRouting>.events(self, 'tier_7')[0].get('model'), 'claude-sonnet-5-5');
+    assert_eq(<TestRouting>.sent(policy)[0].get('max_tokens'), 600, 'whole on Sonnet');
+}
+
+#[test]
+/// When no tier fits whole, the call runs trimmed on the first tier that fits at all, rather than refused.
+async fn models_trim_on_the_first_tier_only_when_none_fits_whole() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_2'], [self.reply]);
+    await policy.router.chat(self.tier_request('tier_2', 'anthropic/claude-opus-5-5', 100000));
+    const event = <TestRouting>.events(self, 'tier_2')[0];
+    assert_eq(event.get('model'), 'claude-opus-5-5', '100,000 tokens fit no tier whole: trimmed on the first');
+    assert(<TestRouting>.sent(policy)[0].get('max_tokens') < 100, 'trimmed to what Opus has left');
+}
+
+#[test]
+/// A call that asks for no max_tokens fits whole wherever it fits at all: it stays on the tier it asked for, trimmed.
+async fn models_without_max_tokens_stay_and_trim() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_3'], [self.reply]);
+    await policy.router.chat(self.tier_request('tier_3', 'anthropic/claude-opus-5-5'));
+    assert_eq(<TestRouting>.events(self, 'tier_3')[0].get('model'), 'claude-opus-5-5');
+}
+
+#[test]
+/// A model the list doesn't have is left alone, and a request's meta `fallback: false` keeps a call on its model.
+async fn models_leave_unlisted_calls_and_opted_out_ones_alone() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_4'], [self.reply, self.reply]);
+    await policy.router.chat(self.tier_request('tier_4', 'anthropic/claude-fable-5-2', 40));
+    assert_eq(<TestRouting>.events(self, 'tier_4')[0].get('model'), 'claude-fable-5-2');
+
+    const pinned = self.tier_request('tier_4', 'anthropic/claude-opus-5-5', 100);
+    pinned.get('meta').insert('fallback', false);
+    await policy.router.chat(pinned);
+    const event = <TestRouting>.events(self, 'tier_4')[1];
+    assert_eq(event.get('model'), 'claude-opus-5-5', 'kept on Opus');
+    assert(<TestRouting>.sent(policy)[1].get('max_tokens') < 100, 'trimmed there instead');
+}
+
+#[test]
+/// Tiers from a function of the call: a short prompt runs on Haiku, a long one on Sonnet, whatever model it asked for.
+async fn models_can_be_chosen_by_a_function() {
+    using policy = <TestRouting>.policy(self.RoutedBySize, ['routed_1'], [self.reply, self.reply]);
+    await policy.router.chat(self.tier_request('routed_1', 'anthropic/claude-opus-5-5', 50, 'Hi'));
+    let long = 'Summarize:';
+    for (let i = 0; i < 20; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    await policy.router.chat(self.tier_request('routed_1', 'anthropic/claude-opus-5-5', 50, long));
+    const models = <TestRouting>.events(self, 'routed_1').map((event: map): str => event.get('model'));
+    assert_eq(models, ['claude-haiku-5-5', 'claude-sonnet-5-5']);
+}
+
+#[test]
+/// When a tier's provider keeps failing, the call falls through the tiers after it: the models list is the call's
+/// fallback too, for router.chat and for a provider SDK's call (through forward's options).
+async fn models_are_the_fallback_when_a_provider_fails() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_5'], [
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+        self.reply,
+    ]);
+    policy.router.ai.retry_delay = 1ms;
+    await policy.router.chat(self.tier_request('tier_5', 'anthropic/claude-opus-5-5', 40));
+    const events = <TestRouting>.events(self, 'tier_5');
+    assert_eq(events.map((event: map): str => event.get('outcome')), ['error', 'error', 'error', 'ok']);
+    assert_eq(events[3].get('model'), 'claude-sonnet-5-5', 'Opus failed three times (two retries): Sonnet answered');
+
+    const body = {'model': 'claude-opus-5-5', 'max_tokens': 40, 'messages': []};
+    assert_eq(policy.router.forward_options('anthropic', body), {'retries': 0, 'fallback': ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']});
+    const last = {'model': 'claude-haiku-5-5', 'max_tokens': 40, 'messages': []};
+    assert_eq(policy.router.forward_options('anthropic', last), {'retries': 0}, 'nothing after the last tier');
+    const unlisted = {'model': 'claude-fable-5-2', 'max_tokens': 40, 'messages': []};
+    assert_eq(policy.router.forward_options('anthropic', unlisted), {'retries': 0});
+    assert_eq(policy.router.forward_options('anthropic', body, null, {'fallback': false}), {'retries': 0}, 'opted out');
+
+    // an SDK's call falls back on the provider it was sent to (its host and key), not the catalog's own
+    const proxy = policy.router.target('anthropic', 'https://proxy.test', 'api.anthropic.com');
+    assert_eq(policy.router.forward_options('anthropic', body, proxy).get('fallback'), [`${proxy}/claude-sonnet-5-5`, `${proxy}/claude-haiku-5-5`]);
+}
+
+#[test]
+/// With no tier that fits at all, the call is refused, as the model it asked for, with nothing held anywhere.
+async fn models_refuse_when_no_tier_fits() {
+    using policy = <TestRouting>.policy(self.Tiered, ['tier_6'], []);
+    policy.allow('tier_6', 'opus_spend', 0.001);
+    policy.allow('tier_6', 'spend', 0.01);
+    const error = await self.refused(policy, self.tier_request('tier_6', 'anthropic/claude-opus-5-5', 40));
+    assert_eq(error?.get('message'), 'out of budget');
+    const event = <TestRouting>.events(self, 'tier_6')[0];
+    assert_eq(event.get('model'), 'claude-opus-5-5');
+    assert_eq(policy.held('tier_6', 'opus_spend'), 0);
+    assert_eq(policy.held('tier_6', 'spend'), 0);
+}
+
+/// A tier request whose meta carries `extra` too.
+fn meta_request(customer: str, model: str, max_tokens: unknown, extra: map) -> map {
+    const request = self.tier_request(customer, model, max_tokens);
+    for (const (key, value) in extra) request.get('meta').insert(key, value);
+    request
+}
+
+#[test]
+/// A request's meta max_cost caps its output so the call costs no more, with no policy limits at all.
+async fn meta_max_cost_caps_the_output() {
+    using policy = <TestRouting>.policy(self.Unbounded, ['meta_1'], [self.reply]);
+    await policy.router.chat(self.meta_request('meta_1', 'anthropic/claude-sonnet-5-5', 1000, {'max_cost': 0.001}));
+    const sent = <TestRouting>.sent(policy)[0].get('max_tokens');
+    assert(sent < 100 && sent > 90, `$0.001 of Sonnet output is under 100 tokens after the input (${sent})`);
+}
+
+#[test]
+/// A max_cost the input alone is over refuses the call before it's sent.
+async fn meta_max_cost_refuses_a_call_its_input_is_over() {
+    using policy = <TestRouting>.policy(self.Unbounded, ['meta_2'], []);
+    const error = await self.refused(policy, self.meta_request('meta_2', 'anthropic/claude-sonnet-5-5', 1000, {'max_cost': 0.0000001}));
+    assert_eq(error?.get('message'), 'the call costs more than its max_cost ($0.0000001)');
+    assert_eq(<TestRouting>.sent(policy).len(), 0);
+}
+
+#[test]
+/// With `models`, a max_cost the asked tier can't meet whole moves the call to a cheaper tier that can.
+async fn meta_max_cost_picks_the_tier() {
+    using policy = <TestRouting>.policy(self.UnboundedTiers, ['meta_3'], [self.reply, self.reply]);
+    await policy.router.chat(self.meta_request('meta_3', 'anthropic/claude-opus-5-5', 100, map()));
+    assert_eq(<TestRouting>.events(self, 'meta_3')[0].get('model'), 'claude-opus-5-5', 'no max_cost: Opus');
+    // 100 tokens of Opus output is $0.0025; of Sonnet, $0.001
+    await policy.router.chat(self.meta_request('meta_3', 'anthropic/claude-opus-5-5', 100, {'max_cost': 0.0015}));
+    const event = <TestRouting>.events(self, 'meta_3')[1];
+    assert_eq(event.get('model'), 'claude-sonnet-5-5');
+    assert_eq(event.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    assert_eq(<TestRouting>.sent(policy)[1].get('max_tokens'), 100, 'whole on Sonnet');
+}
+
+#[test]
+/// A request's meta tags are on its event, as they are.
+async fn meta_tags_are_on_the_event() {
+    using policy = <TestRouting>.policy(self.Unbounded, ['meta_4'], [self.reply]);
+    await policy.router.chat(self.meta_request('meta_4', 'anthropic/claude-sonnet-5-5', 50, {'tags': ['search', 'beta']}));
+    assert_eq(<TestRouting>.events(self, 'meta_4')[0].get('tags'), ['search', 'beta']);
+}
+
+#[test]
+/// Meta that isn't what it should be is refused, saying why, and nothing is sent.
+async fn bad_meta_is_refused() {
+    using policy = <TestRouting>.policy(self.Unbounded, ['meta_5'], []);
+    for (const (extra, why) in [
+        ({'max_cost': -1}, 'meta max_cost must be a positive number (USD)'),
+        ({'max_cost': '0.01'}, 'meta max_cost must be a positive number (USD)'),
+        ({'fallback': 'no'}, 'meta fallback must be true or false'),
+        ({'tags': 'search'}, 'meta tags must be a list of strings'),
+        ({'tags': ['search', 4]}, 'meta tags must be a list of strings'),
+        ({'invalid': "x-limitr-meta isn't a JSON object"}, "x-limitr-meta isn't a JSON object"),
+    ]) {
+        const error = await self.refused(policy, self.meta_request('meta_5', 'anthropic/claude-sonnet-5-5', 50, extra));
+        assert_eq(error?.get('message'), why);
+    }
+    assert_eq(<TestRouting>.sent(policy).len(), 0);
+}
+
+#[test]
 /// A `catalog` credit metered with the router's context costs what the catalog says: a Sonnet call's tokens cost what
 /// the call did, an Opus call's more, on the same credits.
 async fn catalog_credits_take_their_overhead_from_the_catalog() {
@@ -452,6 +1119,10 @@ fn the_fields_are_checked() {
         "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spent' }",
         "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { requests: { '*': 'calls' } }",
         "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spend', hold: 1.5 }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { parallel: 'slots' }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { output_tokens: 'otpm' }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { models: ['claude-opus-5-5'] }",
+        "plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { models: 'anthropic/claude-opus-5-5' }",
     ]) {
         using holder = new {};
         parse(`Limitr policy: { ${source} }`, holder, 'stof');

@@ -22,6 +22,8 @@
  *
  *     router: {
  *         requests: 'calls'                // an entitlement each call counts one of (a 429 past a rate)
+ *         parallel: 'concurrent'           // an entitlement whose limit is how many calls may run at once
+ *         tokens: 'tpm'                    // an entitlement a call's tokens go on (or input_tokens, output_tokens)
  *         budget: 'spend'                  // an entitlement the call's cost goes on: capped, held, settled
  *         vendor_plan: 'vendor'            // a vendor customer per provider ('vendor:anthropic'), on this plan
  *     }
@@ -76,12 +78,42 @@ Router: {
     /// Catalog entries over the bundled catalog, in its shape (`providers.<name>.models.<id>`).
     obj catalog: null
 
+    /// Models: the models a call may run on, best first, as 'provider/model' (Ex. ['anthropic/claude-opus-5-5',
+    /// 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']). A call that asks for one of them starts there
+    /// and runs on the first one from there that fits whole: its tokens and budget steps pass without lowering the
+    /// `max_tokens` it asked for (a call that asked for none fits whole wherever it fits at all). With none whole, the
+    /// first that fits with its output trimmed; with none at all, it's refused. Each tier's limits are its entitlements'
+    /// (the fields by model, Ex. `budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }`), so a tier runs
+    /// out when they do. The models after the one asked for are also the call's fallback when a provider fails. A call
+    /// asking for a model that isn't listed is left alone. Or a function of the call, as a lambda, that returns the
+    /// list for that call (from its start, or from the asked model when that's in it): the place for routing by input
+    /// size, feature, meta, or anything the call knows. A request's meta `fallback: false` keeps it on its model.
+    /// Through a provider's SDK, a tier on the SDK's provider runs where the SDK sent the call (`on_provider`). The
+    /// steps are `choose_model`, `tiers_for`, `use_model` and `hold_spend`: override any of them to build on it.
+    unknown models: null
     /// Requests: the entitlement each call counts one of before it's sent (Ex. 'calls', 60 a minute). Past its limit
     /// the call is refused: as a rate limit (a 429 with `retry_after`, which SDKs retry) when the limit resets, else
     /// as a permission error (a 403). An entitlement's name, an object of names by model ('provider/model' or 'model',
     /// a trailing '*' matches a prefix, '*' anything else), or a function of the call that returns one, as a lambda
     /// (Ex. `(call: obj): str => call.feature == 'batch' ? 'batch_calls' : 'calls'`; null: none).
     unknown requests: null
+    /// Parallel calls: the entitlement whose limit is how many calls may run at once (Ex. 'concurrent', a limit of 5).
+    /// Each call holds one while it runs (a stream until it ends or closes) and gives it back after, worked or not;
+    /// nothing is metered. With none free, the call is refused as a rate limit (a 429 with `retry_after: 1`, which
+    /// SDKs retry). An entitlement with no limit is a gate only. Named like `requests`.
+    unknown parallel: null
+    /// Tokens: the entitlement a call's tokens go on, input and output together (Ex. 'tpm', 100,000 a minute, in a
+    /// credit with `catalog: 'tokens'` so its overhead follows the model). Before the call, its output is capped at
+    /// what's left after its input and room is held for both; after, the hold settles at the tokens used (cache reads
+    /// and writes count as input). Past the limit the call is refused: as a rate limit (a 429 with `retry_after`) when
+    /// the limit resets, else as a permission error (a 403). Named like `requests`.
+    unknown tokens: null
+    /// Input tokens alone, on their own entitlement (Ex. 'itpm'): held and settled like `tokens`, never capped (an
+    /// input that doesn't fit is refused).
+    unknown input_tokens: null
+    /// Output tokens alone, on their own entitlement (Ex. 'otpm'): the output is capped at what's left, held, and
+    /// settled like `tokens`.
+    unknown output_tokens: null
     /// Budget: the entitlement a call's cost goes on (any whose credit converts from USD, Ex. 'usd'). Before the call,
     /// its output is capped at what's left and room is held for it (refused, a 403, when none fits); after, the hold
     /// settles at what it cost; a call that fails gives the room back. Named like `requests`.
@@ -174,10 +206,19 @@ Router: {
                 }
             }
         }
-        for (const field in ['requests', 'budget']) {
+        for (const field in ['requests', 'parallel', 'tokens', 'input_tokens', 'output_tokens', 'budget']) {
             const missing = <Router>.unnamed(policy, router.get(field));
             if (missing != null) {
                 return <LimitrValidation>.error(`The router's ${field} names '${missing}', which isn't an entitlement in any of the policy's plans`);
+            }
+        }
+        const models = router.models;
+        if (models != null && typeof models != 'fn') {
+            if (typeof models != 'list') return <LimitrValidation>.error("The router's models must be a list of 'provider/model' names, or a function of the call");
+            for (const model in models) {
+                if (typeof model != 'str' || !(model as str).contains('/')) {
+                    return <LimitrValidation>.error(`The router's models must name each as 'provider/model': ${model}`);
+                }
             }
         }
         if (router.hold != null && (router.hold <= 0 || router.hold >= 1)) {
@@ -527,6 +568,12 @@ Router: {
         }
         const meta = ctx.request.meta;
         call.feature = (typeof meta == 'map' ? meta.get('feature') : null) ?? self.feature;
+        const bad_meta = <Router>.check_meta(meta);
+        if (bad_meta != null) {
+            call.outcome = 'refused';
+            return bad_meta;
+        }
+        if (typeof meta == 'map' && meta.get('tags') != null) call.tags = copy(meta.get('tags'));
 
         const unpriced = self.price_entry(call);
         if (unpriced != null) {
@@ -535,14 +582,7 @@ Router: {
         }
         call.vendor = self.vendor(call.provider);
 
-        const counted = await self.ai.count(ctx.request, null, true);
-        call.input = counted.get('tokens');
-        call.exact = counted.get('exact');
-        if (!call.exact) {
-            // an estimate: correct it by how far this model's estimates have run from what its provider reported
-            ctx.data.insert('estimate', call.input);
-            call.input = self.corrected(call, call.input);
-        }
+        await self.count_input(call);
 
         const asked = ctx.request.model;
         const refusal = await self.before(call);
@@ -580,6 +620,19 @@ Router: {
         null
     }
 
+
+    /// Count the call's input for its model: exact where its vocabulary is known, else an estimate corrected by what
+    /// the model's earlier calls reported (the uncorrected estimate kept in `call.data.estimate` to learn from).
+    async fn count_input(call: obj) {
+        const counted = await self.ai.count(call.request, null, true);
+        call.input = counted.get('tokens');
+        call.exact = counted.get('exact');
+        call.data.remove('estimate');
+        if (!call.exact) {
+            call.data.insert('estimate', call.input);
+            call.input = self.corrected(call, call.input);
+        }
+    }
 
     /// After a call whose input was estimated: the model's Estimate learns what the provider reported against it.
     fn learn_gap(call: obj!, estimate: int) {
@@ -625,7 +678,7 @@ Router: {
         call.usage = <Ai>.plain(ctx.response.usage);
         call.settle_cost();
         call.outcome = 'ok';
-        self.learn_gap(call, ctx.data.get('estimate'));
+        self.learn_gap(call, call.data.get('estimate'));
         await self.after(call);
         const event = call.event(self.content);
         if (self.content) event.insert('text', ctx.response.text);
@@ -653,26 +706,196 @@ Router: {
      * or `error` there.
      *****************************************************************************/
 
-    /// Before the call: requests, then the budget (cheap refusals first). A refusal gives back what earlier steps took.
+    /// Before the call: requests, then parallel calls, then the budget (cheap refusals first). A refusal gives back
+    /// what earlier steps took.
     async fn before(call: obj) -> unknown {
         const limited = self.limit_requests(call);
         if (limited != null) return limited;
-        const refused = self.hold_budget(call);
+        const busy = self.hold_parallel(call);
+        if (busy != null) {
+            self.give_back_requests(call);
+            return busy;
+        }
+        const refused = await self.choose_model(call);
         if (refused != null) {
+            self.release_parallel(call);
             self.give_back_requests(call);
             return refused;
         }
         null
     }
 
-    /// After the call: the budget's hold settles at what the call cost.
-    async fn after(call: obj) {
-        self.settle_budget(call);
+    /// Pick the model the call runs on (see `models`) and hold its tokens and budget there: null, or why it's refused.
+    /// Without `models` (or a call it doesn't list), the tokens and budget on the model asked for.
+    async fn choose_model(call: obj) -> unknown {
+        const tiers = self.tiers_for(call);
+        if (tiers == null) return self.hold_spend(call);
+        const asked = `${call.provider}/${call.model}`;
+        const asked_max = call.request.max_tokens;
+        const came = <Router>.provider_of(call.request.model);
+        let refusal = null;
+        for (const whole in [true, false]) {
+            for (const tier in tiers) {
+                if ((await self.use_model(call, self.on_provider(came, tier), asked_max)) != null) continue; // unpriced
+                if (whole) call.data.insert('whole', true);
+                const refused = self.hold_spend(call);
+                call.data.remove('whole');
+                if (refused == null) {
+                    if (`${call.provider}/${call.model}` != asked) call.fell_back_from = asked;
+                    return null;
+                }
+                if (!whole && refusal == null) refusal = refused;
+            }
+        }
+        await self.use_model(call, self.on_provider(came, tiers[0]), asked_max); // nothing fits: refused as the first
+        refusal ?? 'out of budget'
     }
 
-    /// After a call that failed, was refused, or was stopped: the budget's hold is given back.
+    #[static]
+    /**
+     * Why a request's meta is refused, or null. The meta a request may carry (from `router.chat`'s meta, or the
+     * `x-limitr-meta` header through a provider's SDK, a JSON object) only tightens what the policy allows, never
+     * loosens it: `max_cost` (USD: the most this call may cost, its output capped to fit, see `limit_cost`),
+     * `fallback: false` (keep the call on its own model: no tiers, no error fallback), and `tags` (strings, put on
+     * the call's event). `customer` and `feature` say who and what it's for. Other keys are left for hooks.
+     */
+    fn check_meta(meta: unknown) -> str {
+        if (typeof meta != 'map') return null;
+        const invalid = meta.get('invalid');
+        if (invalid != null) return invalid as str;
+        const max_cost = meta.get('max_cost');
+        if (max_cost != null && (!(typeof max_cost == 'int' || typeof max_cost == 'float') || max_cost <= 0)) {
+            return 'meta max_cost must be a positive number (USD)';
+        }
+        const fallback = meta.get('fallback');
+        if (fallback != null && typeof fallback != 'bool') return 'meta fallback must be true or false';
+        const tags = meta.get('tags');
+        if (tags != null) {
+            if (typeof tags != 'list') return 'meta tags must be a list of strings';
+            for (const tag in tags) if (typeof tag != 'str') return 'meta tags must be a list of strings';
+        }
+        null
+    }
+
+    /// The request's meta `max_cost` (USD): the call's output capped so it costs no more, on the model it's checked
+    /// on. Null, or why it's refused: its input alone costs more, or (in the whole pass of `models`) it asked for
+    /// more output than fits, so a cheaper tier gets the chance to fit it whole.
+    fn limit_cost(call: obj) -> unknown {
+        const meta = call.request?.meta;
+        const max_cost = typeof meta == 'map' ? meta.get('max_cost') : null;
+        if (max_cost == null) return null;
+        const tokens = call.tokens_for(max_cost as float);
+        if (tokens < 1) return `the call costs more than its max_cost ($${max_cost})`;
+        if (!self.trim(call, tokens)) return `the call costs more than its max_cost ($${max_cost})`;
+        null
+    }
+
+    /// The call's max_cost, then its tokens, then its budget: null, or why it's refused (with the tokens given back
+    /// when the budget refuses).
+    fn hold_spend(call: obj) -> unknown {
+        const over_cost = self.limit_cost(call);
+        if (over_cost != null) return over_cost;
+        const over_tokens = self.hold_tokens(call);
+        if (over_tokens != null) return over_tokens;
+        const refused = self.hold_budget(call);
+        if (refused != null) {
+            self.release_tokens(call);
+            return refused;
+        }
+        null
+    }
+
+    /// The tiers this call may run on, from the model it asked for (see `models`), or null when it isn't routed.
+    fn tiers_for(call: obj) -> list {
+        const spec = self.models;
+        if (spec == null) return null;
+        if (call.request?.meta?.get('fallback') == false) return null;
+        const listed = typeof spec == 'fn' ? spec(call) : spec;
+        if (listed == null || listed.len() < 1) return null;
+        const full = `${call.provider}/${call.model}`;
+        let start = -1;
+        for (let i = 0; i < listed.len(); i += 1) {
+            if (start < 0 && (listed[i] == full || listed[i] == call.model)) start = i;
+        }
+        if (start < 0) {
+            if (typeof spec != 'fn') return null; // a listed set of tiers leaves other models alone
+            start = 0;                            // a function's list applies to the call wherever it starts
+        }
+        const tiers = [];
+        for (let i = start; i < listed.len(); i += 1) tiers.push_back(listed[i]);
+        tiers
+    }
+
+    /// Move the call to `model` ('provider/model') with the `max_tokens` it asked for, priced and counted there: null,
+    /// or why it can't (a model the catalog can't price).
+    async fn use_model(call: obj, model: str, asked_max: unknown) -> unknown {
+        call.request.model = model;
+        call.request.max_tokens = asked_max;
+        const (provider, name) = self.ai.resolve(model);
+        call.provider = provider.get('catalog') ?? provider.name;
+        call.model = name;
+        const unpriced = self.price_entry(call);
+        if (unpriced != null) return unpriced;
+        call.vendor = self.vendor(call.provider);
+        await self.count_input(call);
+        call.data.remove('call_context');
+        null
+    }
+
+    /// Cap the call's output at `tokens` for a step: true, or false when this pass wants the call whole and it asked
+    /// for more (so it doesn't fit on this model whole).
+    fn trim(call: obj, tokens: float) -> bool {
+        if (call.data.get('whole') == true && call.request.max_tokens != null && tokens < call.max_tokens()) return false;
+        call.cap(tokens);
+        true
+    }
+
+    #[static]
+    /// The Ai provider's name in a model named 'provider/model' (null without one).
+    fn provider_of(model: str) -> str {
+        const at = model?.index_of('/') ?? -1;
+        at < 1 ? null : model.substring(0, at)
+    }
+
+    /// Where a tier ('provider/model') runs for a call that came in on the Ai provider `came`: on that same provider
+    /// (its URL and key: Ex. the host a provider SDK sent the call to) when the tier is on the same catalog provider,
+    /// else on the tier's own provider.
+    fn on_provider(came: str, tier: str) -> str {
+        if (came == null) return tier;
+        const (provider, name) = self.ai.resolve(tier);
+        const from = self.ai.providers.get(came);
+        if (from == null || (from.get('catalog') ?? from.name) != (provider.get('catalog') ?? provider.name)) return tier;
+        `${came}/${name}`
+    }
+
+    /// The models after `model` in a listed `models` (the fallback when it fails), each where it runs for a call that
+    /// came in on the Ai provider `came` (see `on_provider`), or null.
+    fn fallback_after(model: str, came: str = null) -> list {
+        const listed = self.models;
+        if (listed == null || typeof listed == 'fn') return null;
+        let start = -1;
+        for (let i = 0; i < listed.len(); i += 1) {
+            const tier = listed[i] as str;
+            if (start < 0 && (tier == model || tier.ends_with('/' + model))) start = i;
+        }
+        if (start < 0 || start + 1 >= listed.len()) return null;
+        const after = [];
+        for (let i = start + 1; i < listed.len(); i += 1) after.push_back(self.on_provider(came, listed[i] as str));
+        after
+    }
+
+    /// After the call: the token and budget holds settle at what the call used, and its parallel slot is given back.
+    async fn after(call: obj) {
+        self.settle_tokens(call);
+        self.settle_budget(call);
+        self.release_parallel(call);
+    }
+
+    /// After a call that failed, was refused, or was stopped: every hold and the parallel slot are given back.
     async fn error(call: obj) {
+        self.release_tokens(call);
         self.release_budget(call);
+        self.release_parallel(call);
     }
 
     /// Count the call on the `requests` entitlement: null, or why it's refused.
@@ -685,16 +908,121 @@ Router: {
             call.data.insert('requests', entitlement);
             return null;
         }
-        const resets = policy.resets(call.customer, entitlement);
-        if (resets == null) return 'out of requests';
+        <Router>.period_refusal(call, entitlement, 'too many requests', 'out of requests')
+    }
+
+    #[static]
+    /// A refusal for an entitlement that's used up: a rate limit (`retry_after` until it resets) when it resets, else
+    /// `quota`, a permission error.
+    fn period_refusal(call: obj, entitlement: str, message: str, quota: str) -> unknown {
+        const resets = call.policy.resets(call.customer, entitlement);
+        if (resets == null) return quota;
         const wait = resets - Time::now();
-        {'message': 'too many requests', 'retry_after': max(1, Num::ceil(wait as s) as int), 'kind': 'rate_limit'}
+        {'message': message, 'retry_after': max(1, Num::ceil(wait as s) as int), 'kind': 'rate_limit'}
     }
 
     /// Give back the request a refused call counted (it was never sent).
     fn give_back_requests(call: obj) {
         const entitlement = call.data.remove('requests');
         if (entitlement != null) call.policy.allow(call.customer, entitlement, -1);
+    }
+
+    /// Hold one of the `parallel` entitlement's slots for the call: null, or why it's refused.
+    fn hold_parallel(call: obj) -> unknown {
+        const entitlement = self.entitlement_for(self.parallel, call);
+        if (entitlement == null) return null;
+        const policy = call.policy;
+        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
+        if (policy.limit_obj(call.customer, entitlement) == null) return null; // no limit: a gate only
+        const hold = policy.reserve(call.customer, entitlement, 1);
+        if (hold == null) return {'message': 'too many calls at once', 'retry_after': 1, 'kind': 'rate_limit'};
+        call.data.insert('parallel', entitlement);
+        call.data.insert('parallel_hold', hold);
+        null
+    }
+
+    /// Give back the call's parallel slot.
+    fn release_parallel(call: obj) {
+        const entitlement = call.data.remove('parallel');
+        const hold = call.data.remove('parallel_hold');
+        if (entitlement != null && hold != null) call.policy.release(call.customer, entitlement, hold);
+    }
+
+    /// Hold the call's tokens on the `tokens`, `input_tokens` and `output_tokens` entitlements: null, or why it's
+    /// refused (with any of them already held given back).
+    fn hold_tokens(call: obj) -> unknown {
+        for (const field in ['tokens', 'input_tokens', 'output_tokens']) {
+            const refused = self.hold_token_field(call, field);
+            if (refused != null) {
+                self.release_tokens(call);
+                return refused;
+            }
+        }
+        null
+    }
+
+    /// Hold one token field's tokens: cap the output at what's left, and trim it to what fits when something tighter
+    /// than the entitlement (Ex. a cap or the governor) leaves less.
+    fn hold_token_field(call: obj, field: str) -> unknown {
+        const spec = field == 'tokens' ? self.tokens : (field == 'input_tokens' ? self.input_tokens : self.output_tokens);
+        const entitlement = self.entitlement_for(spec, call);
+        if (entitlement == null) return null;
+        const policy = call.policy;
+        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
+        if (policy.limit_obj(call.customer, entitlement) == null) return null; // no limit: a gate only
+        const input: float = call.input;
+        const prompt = field == 'output_tokens' ? 0.0 : input;
+        const output = field != 'input_tokens';
+        const left = policy.allowance(call.customer, entitlement);
+        if (left != null && output) {
+            const room = Num::floor(left - prompt) as int;
+            if (room < 1 || !self.trim(call, room)) return <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens');
+        }
+        const context = self.call_context(call);
+        context.output = call.max_tokens();
+        let amount = prompt + (output ? call.max_tokens() : 0);
+        if (self.hold != null) {
+            const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
+            if (predicted != null && predicted > 0) amount = min(amount, predicted);
+        }
+        let hold = policy.reserve(call.customer, entitlement, amount, context);
+        if (hold == null && output && call.data.get('whole') != true) {
+            const room = policy.fit(call.customer, entitlement, amount, context);
+            const fits = Num::floor(room - prompt) as int;
+            if (fits >= 1) {
+                call.cap(fits);
+                context.output = call.max_tokens();
+                hold = policy.reserve(call.customer, entitlement, prompt + call.max_tokens(), context);
+            }
+        }
+        if (hold == null) return <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens');
+        let holds = call.data.get('token_holds');
+        if (holds == null) {
+            holds = [];
+            call.data.insert('token_holds', holds);
+        }
+        holds.push_back([field, entitlement, hold]);
+        null
+    }
+
+    /// Settle each token hold at the tokens the call used (cache reads and writes count as input).
+    fn settle_tokens(call: obj) {
+        const holds = call.data.remove('token_holds');
+        if (holds == null) return;
+        const usage = call.usage ?? map();
+        const input: float = (usage.get('input') ?? 0) + (usage.get('cache_read') ?? 0) + (usage.get('cache_write') ?? 0);
+        const output: float = usage.get('output') ?? 0;
+        const context = self.call_context(call);
+        for (const held in holds) {
+            const used = held[0] == 'tokens' ? input + output : (held[0] == 'input_tokens' ? input : output);
+            call.policy.settle(call.customer, held[1], held[2], used, context);
+        }
+    }
+
+    /// Give back every token hold (the call didn't run to the end).
+    fn release_tokens(call: obj) {
+        const holds = call.data.remove('token_holds');
+        for (const held in holds ?? []) call.policy.release(call.customer, held[1], held[2]);
     }
 
     /// Cap the call at what's left of the `budget` entitlement and hold room for it: null, or why it's refused.
@@ -709,15 +1037,27 @@ Router: {
         const credit = policy.limit_obj(call.customer, entitlement)?.credit;
         const usd_left = policy.credit_exchange(credit, 'usd', left);
         if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
-        call.cap(call.tokens_for(usd_left));
+        if (!self.trim(call, call.tokens_for(usd_left))) return 'out of budget';
 
         const context = self.call_context(call);
+        context.output = call.max_tokens();
         let amount = policy.credit_exchange('usd', credit, call.worst_case());
         if (self.hold != null) {
             const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
             if (predicted != null && predicted > 0) amount = min(amount, predicted);
         }
-        const hold = policy.reserve(call.customer, entitlement, amount, context);
+        let hold = policy.reserve(call.customer, entitlement, amount, context);
+        if (hold == null && call.data.get('whole') != true) {
+            // something tighter than the entitlement (Ex. a spend cap) leaves less: trim the call to what fits
+            const room = policy.fit(call.customer, entitlement, amount, context);
+            const room_usd = policy.credit_exchange(credit, 'usd', room);
+            if (room_usd != null && call.tokens_for(room_usd) >= 1) {
+                call.cap(call.tokens_for(room_usd));
+                context.output = call.max_tokens();
+                const worst = policy.credit_exchange('usd', credit, call.worst_case());
+                if (worst <= room) hold = policy.reserve(call.customer, entitlement, min(amount, worst), context);
+            }
+        }
         if (hold == null) return 'out of budget';
         call.data.insert('budget_hold', hold);
         null
@@ -808,15 +1148,73 @@ Router: {
      * Calls.
      *****************************************************************************/
 
+    /// Request fields for a provider SDK's call that its format can't say: no retries, since the SDK retries errors
+    /// on its own (honouring `retry-after`), so a rate limit or an outage isn't retried twice over. `router.chat` and
+    /// `router.stream` keep the Ai's retries, with no SDK to do it. With a listed `models`, the models after the
+    /// call's are its `fallback` (on the provider the SDK sent it to, when they're that provider's), unless its meta
+    /// says `fallback: false`. A policy can override this function.
+    fn forward_options(format: str, body: unknown, provider: str = null, meta: map = null) -> map {
+        const options = {'retries': 0};
+        const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
+        const model = typeof parsed == 'map' ? parsed.get('model') : null;
+        const fallback = model != null && meta?.get('fallback') != false ? self.fallback_after(model as str, provider) : null;
+        if (fallback != null) options.insert('fallback', fallback);
+        options
+    }
+
+    #[static]
+    /// Ai.forward with `options` (request fields over the body's own), for a Stof whose forward doesn't take them yet
+    /// (0.14.4 and before): the same steps, so forwarded calls behave the same either way. Remove once Limitr needs
+    /// a Stof whose forward takes options.
+    async fn forward_with(ai: obj, format: str, body: unknown, handlers: unknown, provider: str, meta: map, options: map) -> map {
+        const adapter = <Ai>.adapters.get(format);
+        if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
+        const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
+        if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
+        const decoded = <Ai>.forwarded(format, adapter, parsed, provider, meta);
+        for (const (key, value) in options ?? map()) {
+            if (key != 'stream' && key != 'forwarded') decoded.insert(key, value);
+        }
+        const streamed = decoded.get('stream') == true;
+        decoded.remove('stream');
+        const request = <Ai>.owned(decoded);
+        try {
+            if (!streamed) {
+                const response = await ai.chat(request, handlers);
+                const text = response.parent()?.raw ?? adapter.encode(response); // the provider's own answer, when passed through
+                drop(request);
+                return {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': text};
+            }
+            const call = await ai.stream(request, handlers);
+            call.forward = {'format': format, 'state': map(), 'request': request};
+            return {'status': 200, 'headers': {'content-type': 'text/event-stream', 'cache-control': 'no-cache'}, 'stream': call};
+        } catch (error) {
+            drop(request);
+            return <Ai>.forward_error(adapter, typeof error == 'map' ? error : <Ai>.failure('server', error as str));
+        }
+    }
+
     /// A request in the common format (a map), with `meta` (Ex. `customer`, `feature`) over its own: the response,
     /// as a map. Errors are thrown as the AI package's error maps (a refusal is the kind 'denied').
     async fn chat(request: map!, meta: map = null) -> map {
-        await self.ai.chat(<Router>.with_meta(request, meta), self)
+        await self.ai.chat(self.with_fallback(<Router>.with_meta(request, meta)), self)
+    }
+
+    /// The request with the models after its own in a listed `models` as its fallback, when it has none of its own
+    /// and its meta doesn't say `fallback: false`.
+    fn with_fallback(request: map!) -> map {
+        if (request.get('fallback') != null || request.get('meta')?.get('fallback') == false) return request;
+        const model = (request.get('model') ?? '') as str;
+        const fallback = self.fallback_after(model, <Router>.provider_of(model));
+        if (fallback == null) return request;
+        const out = copy(request);
+        out.insert('fallback', fallback);
+        out
     }
 
     /// Open a streamed call (common format): read it with `next`, stop it early with `close`.
     async fn stream(request: map!, meta: map = null) -> obj {
-        const owned = <Ai>.owned(<Router>.with_meta(request, meta));
+        const owned = <Ai>.owned(self.with_fallback(<Router>.with_meta(request, meta)));
         try {
             const call = await self.ai.stream(owned, self);
             call.router_request = owned;

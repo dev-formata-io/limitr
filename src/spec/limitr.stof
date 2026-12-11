@@ -1064,6 +1064,28 @@ Limitr: {
 
 
     /**
+     * The most of `value` that check() allows for this customer right now: `value` itself when it fits, otherwise
+     * the largest part that does (found by halving, to within a ten-thousandth of `value`), and 0 when none does.
+     * Unlike allowance() (the limit and the governor), this counts everything check() does: holds, caps (an
+     * overhead cap prices the call from `context`), and the governor. Use it to size a call that doesn't fit whole
+     * (Ex. cap an AI call's output at what a customer's spend cap leaves).
+     */
+    fn fit(id: str!, entitlement: str!, value: float!, context: obj | str = null) -> float {
+        if (value <= 0) return 0;
+        if (self.check(id, entitlement, value, null, context)) return value;
+        let low = 0.0;
+        let high = value;
+        const precision = value / 10_000;
+        while (high - low > precision) {
+            const middle = (low + high) / 2;
+            if (self.check(id, entitlement, middle, null, context)) low = middle;
+            else high = middle;
+        }
+        low
+    }
+
+
+    /**
      * Get the standard increment "cost" of an "increment" operation for an entitlement.
      * Will return null if the entitlement doesn't exist.
      */

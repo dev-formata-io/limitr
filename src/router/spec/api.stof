@@ -78,10 +78,14 @@ async fn next(call: unknown) -> map { await self.router().next(call) }
 async fn close(call: unknown) -> bool { await self.router().close(call) }
 
 /// A request in a provider's own format (`format`: 'anthropic', 'openai', 'openai_chat', or 'gemini'), answered in
-/// that format: `status`, `headers`, and `body`, or `stream` to read with `forward_next`.
+/// that format: `status`, `headers`, and `body`, or `stream` to read with `forward_next`. The SDK that sent it retries
+/// on its own, so the router doesn't (see Router.forward_options).
 async fn forward(format: str!, body: unknown, meta: map = null, provider: str = null) -> map {
     const router = self.router();
-    await router.ai.forward(format, body, router, provider, meta)
+    const options = router.forward_options(format, body, provider, meta);
+    // a Stof whose forward takes options (after 0.14.4) gets them; before it, the router's copy of forward does
+    if (<Ai>.forward.params().len() >= 6) return await router.ai.forward(format, body, router, provider, meta, options);
+    await <Router>.forward_with(router.ai, format, body, router, provider, meta, options)
 }
 
 

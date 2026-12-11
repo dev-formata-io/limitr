@@ -42,6 +42,10 @@ RouterCall: {
     /// model the catalog doesn't have), or 'unknown_prices' (the router's prices for unknown models).
     str priced_by: null
     map error: null
+    /// The model the call asked for, when the router's `models` moved it to another (a cheaper tier that fit).
+    str fell_back_from: null
+    /// The request's meta `tags` (strings), put on its event as they are: for grouping calls in analytics.
+    list tags: null
     str outcome: 'pending'
     map data: map()
     /// When the call started.
@@ -170,6 +174,8 @@ RouterCall: {
             ('usage', self.usage), ('cost', self.cost), ('priced_by', self.priced_by), ('outcome', self.outcome),
             ('ms', Time::now() - self.started),
         );
+        if (self.fell_back_from != null) out.insert('fell_back_from', self.fell_back_from);
+        if (self.tags != null) out.insert('tags', <Ai>.plain(self.tags));
         if (self.error != null) {
             out.insert('error', map(('kind', self.error.get('kind')), ('message', self.error.get('message'))));
         }

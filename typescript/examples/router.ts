@@ -41,7 +41,7 @@ limitr.addHandler('log', (name, value) => {
 });
 
 // the one changed line: the SDK sends its requests through the router
-const anthropic = new Anthropic({ fetch: router.fetch });
+const anthropic = new Anthropic({ apiKey: '', fetch: router.fetch });
 
 const message = await anthropic.messages.create({
     model: 'claude-sonnet-5-5',

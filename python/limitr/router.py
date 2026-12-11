@@ -55,6 +55,19 @@ _ROUTES: List[Tuple[str, str, bool, str]] = [
 _GEMINI = re.compile(r'/models/([^/:]+):(generateContent|streamGenerateContent|countTokens)$')
 
 
+def header_meta(header: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The `x-limitr-meta` header as meta: its JSON object, or `invalid` (the router refuses the call, saying why)."""
+    if header is None:
+        return None
+    try:
+        parsed = json.loads(header)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    return {'invalid': "x-limitr-meta isn't a JSON object"}
+
+
 def route(url: str) -> Optional[Dict[str, Any]]:
     """
     A model API request's format, from its URL, and its `base` (the URL up to the API's own path, where the
@@ -143,7 +156,8 @@ class LimitrRouter:
         A provider SDK's request (its URL, body, and headers): the answer, as `status`, `headers`, and `body` (bytes)
         or `chunks` (an iterator of bytes, for a stream; close it to stop early). None for a URL that isn't a model API
         (send it as it is). It goes where the SDK sent it, priced as the catalog provider at that host.
-        `x-limitr-customer` and `x-limitr-feature` headers say who it's for.
+        `x-limitr-customer` and `x-limitr-feature` headers say who it's for, and `x-limitr-meta` (a JSON object) is the
+        call's meta: `max_cost` (USD), `fallback: false`, and `tags`, which only tighten what the policy allows.
         """
         found = route(url)
         if found is None:
@@ -158,7 +172,7 @@ class LimitrRouter:
             if found.get('stream'):
                 parsed['stream'] = True
             text = json.dumps(parsed)
-        meta = self._meta(lower.get('x-limitr-customer'), lower.get('x-limitr-feature'), None)
+        meta = self._meta(lower.get('x-limitr-customer'), lower.get('x-limitr-feature'), header_meta(lower.get('x-limitr-meta')))
         provider = self._target(found, lower)
         path_fn = 'LimitrRouter.forward_count' if found['count'] else 'LimitrRouter.forward'
         answer = self._run(path_fn, [found['format'], text, meta, provider])

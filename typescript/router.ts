@@ -71,7 +71,10 @@ export interface LimitrRouterInit {
 export interface LimitrRouteOptions {
     customer?: string;
     feature?: string;
-    /** More for the policy's hooks (call.request.meta). */
+    /**
+     * The call's meta (call.request.meta): `max_cost` (USD, the most this call may cost), `fallback: false` (keep it
+     * on its own model), `tags` (strings for its event), and anything else for the policy's hooks.
+     */
     meta?: Record<string, unknown>;
 }
 
@@ -166,7 +169,8 @@ export class LimitrRouter {
      * A fetch for a provider's SDK (Ex. `new Anthropic({ fetch: router.fetch })`). Requests to a model API (Anthropic
      * Messages, OpenAI Responses and Chat Completions, Gemini generateContent, and their token counting) go through
      * the policy; anything else (Ex. listing models) goes out as it is. `x-limitr-customer` and `x-limitr-feature`
-     * headers say who a request is for.
+     * headers say who a request is for, and `x-limitr-meta` (a JSON object) is the call's meta: `max_cost` (USD),
+     * `fallback: false`, and `tags`, which only tighten what the policy allows.
      */
     readonly fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const request = new Request(input, init);
@@ -185,6 +189,7 @@ export class LimitrRouter {
         const meta = this.meta({
             customer: request.headers.get('x-limitr-customer') ?? undefined,
             feature: request.headers.get('x-limitr-feature') ?? undefined,
+            meta: LimitrRouter.headerMeta(request.headers.get('x-limitr-meta')),
         });
         const provider = await this.target(route, url, request.headers);
         const answer = await this.run(route.count ? 'LimitrRouter.forward_count' : 'LimitrRouter.forward', [route.format, body, meta, provider]) as Map<string, unknown>;
@@ -233,6 +238,16 @@ export class LimitrRouter {
 
 
     /** The call's meta: who it's for (its options over the router's), and anything else for the hooks. */
+    /** The `x-limitr-meta` header as meta: its JSON object, or `invalid` (the router refuses the call, saying why). */
+    static headerMeta(header: string | null): Record<string, unknown> | undefined {
+        if (header == null) return undefined;
+        try {
+            const parsed = JSON.parse(header);
+            if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+        } catch { /* refused below */ }
+        return { invalid: "x-limitr-meta isn't a JSON object" };
+    }
+
     private meta(options: LimitrRouteOptions): Map<string, unknown> {
         const meta = new Map<string, unknown>(Object.entries(options.meta ?? {}));
         const customer = options.customer ?? this.init.customer;

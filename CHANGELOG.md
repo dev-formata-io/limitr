@@ -29,17 +29,41 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   them. A key given here goes only to its provider's hosts (the catalog's, or `hosts`), and wins over the one an SDK's
   request carries there; anywhere else, the request's own key is used, for that host only. `router.catalog()` gives
   the catalog as plain data (providers, models, and prices), the policy's entries over the bundled ones.
+- **Calls through a provider's SDK are retried by the SDK, not the router as well:** a forwarded request gets
+  `retries: 0` (`router.forward_options`, which a policy can override), so a rate limit or an outage is retried once
+  by the SDK (honouring `retry-after`) instead of up to three times by the router for each of the SDK's tries.
+  `router.chat` and `router.stream` keep the AI package's retries and `fallback` models. On a Stof whose
+  `ai.forward` takes `options` (after 0.14.4) the router uses it; before that, its own copy of `forward`.
+- **Model tiers (`router.models`):** models listed best first ('provider/model'); a call to one of them runs on the
+  first, from its own model down, that its tokens and budget entitlements can give the whole `max_tokens` it asked
+  for, each tier priced at its own prices, and trimmed on the first that fits at all when none fits whole. Per tier
+  entitlements (`budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }`) make the limits and caps a policy
+  already has into the routing. The models after the call's are also its `fallback` when its provider keeps failing.
+  Models not in the list are left alone, a lambda can give the list for each call, and a request's meta
+  `fallback: false` keeps a call on its model. The event's `fell_back_from` says what a moved call asked for. The
+  steps (`choose_model`, `tiers_for`, `use_model`, `hold_spend`) are router functions a policy can override.
+- **Request meta (`x-limitr-meta`):** through a provider's SDK, the `x-limitr-meta` header (a JSON object) is the
+  call's meta, as `router.chat`'s `meta` is. It only tightens: `max_cost` (USD) caps the output so the call costs no
+  more (refusing one whose input alone does, and with `models` passing over tiers that can't fit it whole),
+  `fallback: false` keeps the call on its own model, and `tags` go on the call's event. Meta that isn't valid is
+  refused, saying why.
+- **`fit(id, entitlement, value, context)`:** the most of `value` that `check()` allows right now, counting holds,
+  caps and the governor (which `allowance()` doesn't count): for sizing a call that doesn't fit whole.
 - **`catalog` credits:** a credit with `catalog: 'tokens'` (or one kind: `'input'`, `'output'`, `'cache_read'`,
   `'cache_write'`) takes its overhead from the call's prices instead of a fixed rate: the call's context carries
   `prices` (USD per million tokens by kind) and its token counts, and each unit costs the call's rate for its kind.
   Limitr Router passes them from its model catalog (`self.call_context(call)` in a hook), so one token credit costs
   what each model's tokens do, and margin follows. The customer's price stays the credit's own.
-- **Default router hooks:** `router: { requests: 'calls', budget: 'spend' }` limits requests and spend with no hooks
-  written. `requests` counts one per call (a 429 with `retry-after` past a limit that resets, a 403 past one that
-  doesn't); `budget` caps each call's output at what's left, holds room for it, settles at what it cost, and gives
+- **Default router hooks:** `router: { requests: 'calls', parallel: 'concurrent', tokens: 'tpm', budget: 'spend' }`
+  limits requests, calls at once, tokens, and spend with no hooks written. `requests` counts one per call (a 429 with
+  `retry-after` past a limit that resets, a 403 past one that doesn't); `parallel` holds a slot per call while it
+  runs (a 429 when none is free); `tokens` (or `input_tokens` and `output_tokens`, each kind apart) caps the output
+  at the tokens left, holds them, and settles at the tokens used; `budget` caps each call's output at what's left, holds room for it, settles at what it cost, and gives
   the room back when it fails (any entitlement whose credit converts from USD). `hold: 0.95` holds the predicted
   cost instead of the most a call can cost. Each names an entitlement, an object of them by model, or a lambda of the
-  call. The steps are functions on the router (`limit_requests`, `hold_budget`, ...): a policy replaces one by
+  call. When a cap or the governor leaves less than the entitlement, the tokens and budget steps trim the call to
+  fit instead of refusing it. The steps are functions on the router (`limit_requests`, `hold_parallel`,
+  `hold_tokens`, `hold_budget`, ...): a policy replaces one by
   defining it in its router section, or a whole hook by defining `before`, `after` or `error`, as before.
 - **Input estimates learn from the provider:** where a model's input count is an estimate (Ex. Claude's), the router
   corrects it by what the provider reported for earlier calls to the model, with an `Estimate` per model (the same

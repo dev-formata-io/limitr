@@ -487,6 +487,69 @@ def test_a_declared_budget_is_capped_then_each_sdks_permission_error_with_no_hoo
 
 
 @needs_sdks
+def test_declared_parallel_calls_an_open_stream_holds_the_slot_so_a_second_call_is_each_sdks_rate_limit_error():
+    parallel = '''policy: {
+        credits: { call: { label: 'Call' } }
+        plans: { free: { default: true, entitlements: { concurrent: { limit: { credit: 'call', value: 1 } } } } }
+        router: { parallel: 'concurrent' }
+    }'''
+    for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
+                                     ('openai', 'openai', 'gpt-6.2-sol'),
+                                     ('openai_chat', 'openai', 'gpt-6.2-sol')]:
+        api = FakeAPI(input_tokens=10, output_tokens=5)
+        policy, router, _ = setup(parallel, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        headers = {'x-limitr-customer': 'acme'}
+        sdk = anthropic if adapter == 'anthropic' else openai
+        if adapter == 'anthropic':
+            client = anthropic.Anthropic(api_key='sk-request', base_url=url, http_client=router.http_client(),
+                                         default_headers=headers, max_retries=0)
+            open_stream = client.messages.create(model=model, max_tokens=50, stream=True,
+                                                 messages=[{'role': 'user', 'content': 'Hi'}])
+        else:
+            client = openai.OpenAI(api_key='sk-request', base_url=url, http_client=router.http_client(),
+                                   default_headers=headers, max_retries=0)
+            if adapter == 'openai':
+                open_stream = client.responses.create(model=model, input='Hi', stream=True)
+            else:
+                open_stream = client.chat.completions.create(model=model, stream=True,
+                                                             messages=[{'role': 'user', 'content': 'Hi'}])
+        assert policy.held('acme', 'concurrent') == 1, f'{adapter}: the open stream holds the slot'
+        with pytest.raises(sdk.RateLimitError, match='too many calls at once'):
+            call(adapter, url, router, model)
+        for _ in open_stream:
+            pass
+        assert policy.held('acme', 'concurrent') == 0, f'{adapter}: the slot is free once the stream ends'
+        call(adapter, url, router, model)
+        api.close()
+
+
+@needs_sdks
+def test_declared_tokens_cap_the_output_then_each_sdks_rate_limit_error_past_the_limit():
+    tokens = '''policy: {
+        credits: { token: { label: 'Token', catalog: 'tokens' } }
+        plans: { free: { default: true, entitlements: { tpm: { limit: { credit: 'token', value: 1000, resets: true, reset_inc: 1min } } } } }
+        router: { tokens: 'tpm' }
+    }'''
+    for adapter, provider, model, limit in [('anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'),
+                                            ('openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'),
+                                            ('openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens')]:
+        api = FakeAPI(input_tokens=100, output_tokens=800)
+        policy, router, _ = setup(tokens, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+        call(adapter, url, router, model, **{limit: 5000})
+        sent = api.requests[0]['params']
+        first = sent.get('max_tokens') or sent.get('max_output_tokens') or sent.get('max_completion_tokens')
+        assert first < 1000, f'{adapter}: capped under the 1,000 tokens a minute ({first})'
+        assert policy.value('acme', 'tpm') == 900, f'{adapter}: settled at 100 in and 800 out'
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.RateLimitError, match='too many tokens'):
+            call(adapter, url, router, model, **{limit: 5000})
+        assert len(api.requests) == 1, f'{adapter}: the refused call never reached the provider'
+        api.close()
+
+
+@needs_sdks
 def test_the_async_clients_go_through_the_router():
     api = FakeAPI()
     _, router, events = setup(OPEN, ['acme'], hosts={'anthropic': [api.host]})
@@ -521,15 +584,77 @@ def test_token_counting_through_the_sdk_is_answered_by_the_router_and_the_provid
 
 
 @needs_sdks
-def test_a_providers_error_reaches_the_sdk_as_its_own_error_and_what_the_policy_held_is_released():
+def test_a_providers_error_reaches_the_sdk_as_its_own_error_once_and_what_the_policy_held_is_released():
     api = FakeAPI(fail='slow down')
     policy, router, events = setup(BUDGET, ['acme'], hosts={'anthropic': [api.host]})
     with pytest.raises(anthropic.RateLimitError):
         call('anthropic', api.url, router, 'claude-sonnet-5-5')
+    assert len(api.requests) == 1, "the router sent it once: retrying is the SDK's"
+    assert len(events) == 1
     assert events[0]['outcome'] == 'error'
     assert round(policy.value('acme', 'spend'), 9) == 0, 'nothing billed'
     assert round(policy.allowance('acme', 'spend'), 9) == 0.01, 'and nothing held'
     api.close()
+
+
+@needs_sdks
+def test_declared_models_a_call_the_asked_tier_cant_afford_whole_runs_on_the_next_tier_that_can():
+    tiers = '''policy: {
+        plans: { free: { default: true, entitlements: {
+            opus_spend: { limit: { credit: 'usd', value: 0.001 } }
+            spend: { limit: { credit: 'usd', value: 0.01 } }
+        } } }
+        router: {
+            models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+            budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+        }
+    }'''
+    for stream in (False, True):
+        api = FakeAPI(input_tokens=10, output_tokens=5)
+        _, router, events = setup(tiers, ['acme'], hosts={'anthropic': [api.host]})
+        call('anthropic', api.url, router, 'claude-opus-5-5', stream=stream, max_tokens=30)   # fits Opus whole
+        call('anthropic', api.url, router, 'claude-opus-5-5', stream=stream, max_tokens=600)  # Opus can't: Sonnet
+        assert [r['params']['model'] for r in api.requests] == ['claude-opus-5-5', 'claude-sonnet-5-5']
+        assert api.requests[1]['params']['max_tokens'] == 600, 'whole on Sonnet'
+        assert [e['model'] for e in events] == ['claude-opus-5-5', 'claude-sonnet-5-5']
+        assert 'fell_back_from' not in events[0]
+        assert events[1]['fell_back_from'] == 'anthropic/claude-opus-5-5'
+        api.close()
+
+
+@needs_sdks
+def test_x_limitr_meta_through_each_sdk_caps_by_max_cost_tags_the_event_and_refuses_bad_meta():
+    open_plan = "policy: { plans: { free: { default: true } } }"
+    for adapter, provider, model, limit in [('anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'),
+                                            ('openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'),
+                                            ('openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens')]:
+        api = FakeAPI(input_tokens=10, output_tokens=5)
+        _, router, events = setup(open_plan, ['acme'], hosts={provider: [api.host]})
+        url = base(adapter, api.url)
+
+        def send(meta):
+            headers = {'x-limitr-customer': 'acme', 'x-limitr-meta': meta}
+            if adapter == 'anthropic':
+                client = anthropic.Anthropic(api_key='sk-request', base_url=url, http_client=router.http_client(),
+                                             default_headers=headers, max_retries=0)
+                return client.messages.create(model=model, max_tokens=5000, messages=[{'role': 'user', 'content': 'Hi'}])
+            client = openai.OpenAI(api_key='sk-request', base_url=url, http_client=router.http_client(),
+                                   default_headers=headers, max_retries=0)
+            if adapter == 'openai':
+                return client.responses.create(model=model, input='Hi', max_output_tokens=5000)
+            return client.chat.completions.create(model=model, messages=[{'role': 'user', 'content': 'Hi'}],
+                                                  max_completion_tokens=5000)
+
+        send(json.dumps({'max_cost': 0.001, 'tags': ['search', 'beta']}))
+        assert api.requests[0]['params'][limit] < 5000, adapter
+        assert events[0]['tags'] == ['search', 'beta'], adapter
+        sdk = anthropic if adapter == 'anthropic' else openai
+        with pytest.raises(sdk.PermissionDeniedError, match="x-limitr-meta isn't a JSON object"):
+            send('not json')
+        with pytest.raises(sdk.PermissionDeniedError, match='costs more than its max_cost'):
+            send(json.dumps({'max_cost': 0.0000000001}))
+        assert len(api.requests) == 1, f'{adapter}: refused calls never reached the provider'
+        api.close()
 
 
 def test_two_routers_on_one_policy_keep_their_own_defaults():

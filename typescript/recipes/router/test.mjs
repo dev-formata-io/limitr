@@ -423,6 +423,72 @@ await test("a declared budget: capped to what's left, then each SDK's permission
     }
 });
 
+await test("declared parallel calls: an open stream holds the slot, so a second call is each SDK's rate limit error until it ends", async () => {
+    const PARALLEL = `policy: {
+        credits: { call: { label: 'Call' } }
+        plans: { free: { default: true, entitlements: { concurrent: { limit: { credit: 'call', value: 1 } } } } }
+        router: { parallel: 'concurrent' }
+    }`;
+    for (const [adapter, provider, model] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
+        ['openai', 'openai', 'gpt-6.2-sol'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol'],
+    ]) {
+        const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+        const api = await fakeAPI({ input: 10, output: 5 });
+        const { policy, router } = await setup(PARALLEL, ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        const headers = { 'x-limitr-customer': 'acme' };
+        const client = adapter === 'anthropic'
+            ? new Anthropic({ apiKey: 'sk-request', baseURL: url, fetch: router.fetch, defaultHeaders: headers, maxRetries: 0 })
+            : new OpenAI({ apiKey: 'sk-request', baseURL: url, fetch: router.fetch, defaultHeaders: headers, maxRetries: 0 });
+        const open = adapter === 'anthropic'
+            ? await client.messages.create({ model, max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }], stream: true })
+            : adapter === 'openai'
+                ? await client.responses.create({ model, input: 'Hi', stream: true })
+                : await client.chat.completions.create({ model, messages: [{ role: 'user', content: 'Hi' }], stream: true });
+        assert.equal(await policy.held('acme', 'concurrent'), 1, `${adapter}: the open stream holds the slot`);
+        await assert.rejects(call(adapter, url, router, model), (error) => {
+            assert.ok(error instanceof sdk.RateLimitError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /too many calls at once/);
+            return true;
+        });
+        for await (const _ of open) { /* read to the end */ }
+        assert.equal(await policy.held('acme', 'concurrent'), 0, `${adapter}: the slot is free once the stream ends`);
+        await call(adapter, url, router, model);
+        api.close();
+    }
+});
+
+await test("declared tokens: the output is capped at what's left, then each SDK's rate limit error past the limit", async () => {
+    const TOKENS = `policy: {
+        credits: { token: { label: 'Token', catalog: 'tokens' } }
+        plans: { free: { default: true, entitlements: { tpm: { limit: { credit: 'token', value: 1000, resets: true, reset_inc: 1min } } } } }
+        router: { tokens: 'tpm' }
+    }`;
+    for (const [adapter, provider, model, limit] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'],
+        ['openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens'],
+    ]) {
+        const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+        const api = await fakeAPI({ input: 100, output: 800 });
+        const { policy, router } = await setup(TOKENS, ['acme'], { hosts: { [provider]: [api.host] } });
+        const url = base(adapter, api.url);
+        await call(adapter, url, router, model, { [limit]: 5000 });
+        const first = Number(JSON.stringify(api.requests[0].params).match(/"max_(output_|completion_)?tokens":(\d+)/)[2]);
+        assert.ok(first < 1000, `${adapter}: capped under the 1,000 tokens a minute (${first})`);
+        assert.equal(await policy.value('acme', 'tpm'), 900, `${adapter}: settled at 100 in and 800 out`);
+        await assert.rejects(call(adapter, url, router, model, { [limit]: 5000 }), (error) => {
+            assert.ok(error instanceof sdk.RateLimitError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /too many tokens/);
+            return true;
+        });
+        assert.equal(api.requests.length, 1, `${adapter}: the refused call never reached the provider`);
+        api.close();
+    }
+});
+
 await test("token counting through the SDK is answered by the router, and the provider isn't called", async () => {
     const api = await fakeAPI();
     const { policy, router } = await setup(BUDGET, ['acme'], { hosts: { anthropic: [api.host] } });
@@ -434,17 +500,83 @@ await test("token counting through the SDK is answered by the router, and the pr
     api.close();
 });
 
-await test("a provider's error reaches the SDK as its own error, and what the policy held is released", async () => {
+await test("a provider's error reaches the SDK as its own error, once (the SDK retries, not the router), and what the policy held is released", async () => {
     const api = await fakeAPI({ fail: 'slow down' });
     const { policy, router, events } = await setup(BUDGET, ['acme'], { hosts: { anthropic: [api.host] } });
     await assert.rejects(call('anthropic', api.url, router, 'claude-sonnet-5-5'), (error) => {
         assert.ok(error instanceof Anthropic.RateLimitError, `a ${error?.constructor?.name}`);
         return true;
     });
+    assert.equal(api.requests.length, 1, 'the router sent it once: retrying is the SDK\'s');
+    assert.equal(events.length, 1);
     assert.equal(events[0].outcome, 'error');
     assert.equal(round(await policy.value('acme', 'spend')), 0, 'nothing billed');
     assert.equal(round(await policy.allowance('acme', 'spend')), 0.01, 'and nothing held');
     api.close();
+});
+
+await test("declared models: a call the asked tier can't afford whole runs on the next tier that can, whole and streamed", async () => {
+    const TIERS = `policy: {
+        plans: { free: { default: true, entitlements: {
+            opus_spend: { limit: { credit: 'usd', value: 0.001 } }
+            spend: { limit: { credit: 'usd', value: 0.01 } }
+        } } }
+        router: {
+            models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+            budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+        }
+    }`;
+    for (const stream of [false, true]) {
+        const api = await fakeAPI({ input: 10, output: 5 });
+        const { router, events } = await setup(TIERS, ['acme'], { hosts: { anthropic: [api.host] } });
+        await call('anthropic', api.url, router, 'claude-opus-5-5', { stream, max_tokens: 30 });  // fits Opus whole
+        await call('anthropic', api.url, router, 'claude-opus-5-5', { stream, max_tokens: 600 }); // Opus can't: Sonnet
+        assert.deepEqual(api.requests.map((request) => request.params.model), ['claude-opus-5-5', 'claude-sonnet-5-5']);
+        assert.equal(api.requests[1].params.max_tokens, 600, 'whole on Sonnet');
+        assert.deepEqual(events.map((event) => event.model), ['claude-opus-5-5', 'claude-sonnet-5-5']);
+        assert.equal(events[0].fell_back_from, undefined);
+        assert.equal(events[1].fell_back_from, 'anthropic/claude-opus-5-5');
+        api.close();
+    }
+});
+
+await test("x-limitr-meta through each SDK: max_cost caps the output, tags reach the event, and bad meta is the SDK's permission error", async () => {
+    const OPEN_PLAN = `policy: { plans: { free: { default: true } } }`;
+    for (const [adapter, provider, model, limit] of [
+        ['anthropic', 'anthropic', 'claude-sonnet-5-5', 'max_tokens'],
+        ['openai', 'openai', 'gpt-6.2-sol', 'max_output_tokens'],
+        ['openai_chat', 'openai', 'gpt-6.2-sol', 'max_completion_tokens'],
+    ]) {
+        const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+        const api = await fakeAPI({ input: 10, output: 5 });
+        const { router, events } = await setup(OPEN_PLAN, ['acme'], { hosts: { [provider]: [api.host] } });
+        const client = (meta) => {
+            const headers = { 'x-limitr-customer': 'acme', 'x-limitr-meta': meta };
+            const options = { apiKey: 'sk-request', baseURL: base(adapter, api.url), fetch: router.fetch, defaultHeaders: headers, maxRetries: 0 };
+            return adapter === 'anthropic' ? new Anthropic(options) : new OpenAI(options);
+        };
+        const send = (meta) => {
+            const c = client(meta);
+            if (adapter === 'anthropic') return c.messages.create({ model, max_tokens: 5000, messages: [{ role: 'user', content: 'Hi' }] });
+            if (adapter === 'openai') return c.responses.create({ model, input: 'Hi', max_output_tokens: 5000 });
+            return c.chat.completions.create({ model, messages: [{ role: 'user', content: 'Hi' }], max_completion_tokens: 5000 });
+        };
+        await send(JSON.stringify({ max_cost: 0.001, tags: ['search', 'beta'] }));
+        assert.ok(api.requests[0].params[limit] < 5000, `${adapter}: capped (${api.requests[0].params[limit]})`);
+        assert.deepEqual(events[0].tags, ['search', 'beta'], `${adapter}: tags on the event`);
+        await assert.rejects(send('not json'), (error) => {
+            assert.ok(error instanceof sdk.PermissionDeniedError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /x-limitr-meta isn't a JSON object/);
+            return true;
+        });
+        await assert.rejects(send(JSON.stringify({ max_cost: 0.0000000001 })), (error) => {
+            assert.ok(error instanceof sdk.PermissionDeniedError, `${adapter}: a ${error?.constructor?.name}`);
+            assert.match(error.message, /costs more than its max_cost/);
+            return true;
+        });
+        assert.equal(api.requests.length, 1, `${adapter}: refused calls never reached the provider`);
+        api.close();
+    }
 });
 
 await test('two routers on one policy keep their own defaults', async () => {

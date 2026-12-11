@@ -49,6 +49,7 @@ These meter nothing and show the current period (0 after a pending reset).
 | `remaining(id, entitlement, percent = false, grants = true)` | float | Limit minus value, plus grants when `grants`. Null for `observe` limits. |
 | `limit(id, entitlement, grants = true)` | float | The limit in meter units, plus converted grants when `grants`. `id` can be a plan. |
 | `allowance(id, entitlement, grants = true)` | float | What can run right now: `remaining`, capped by governor tokens. |
+| `fit(id, entitlement, value, context = null)` | float | The most of `value` that `check` allows now (holds, caps and the governor too): `value` when it fits, else the part that does (to a ten-thousandth of `value`), else 0. For sizing a call that doesn't fit whole. |
 | `cost(id, entitlement)` | float | The standard increment. `id` can be a plan. |
 | `resets(id, entitlement)` | ms | When the meter next resets, or null. |
 | `rate(id, entitlement)` / `acceleration(...)` | float | Consumption per ms, and its change. |

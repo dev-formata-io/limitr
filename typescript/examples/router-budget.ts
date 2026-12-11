@@ -54,7 +54,7 @@ await policy.ensureCustomer('acme');
 
 // the one changed line: the SDK sends its requests through the router
 const router = await policy.router({ customer: 'acme' });
-const anthropic = new Anthropic({ fetch: router.fetch });
+const anthropic = new Anthropic({ apiKey: '', fetch: router.fetch });
 
 for (const question of ['What is a rate limit?', 'What is a quota?', 'What is a budget?', 'What is a credit?']) {
     try {

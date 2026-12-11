@@ -314,6 +314,10 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
   `chat` returns `{text, message, tool_calls, stop, usage}`; `stream` is a generator of events, and leaving it early
   closes the call (the hold is released). Errors raise `ValueError` with the AI package's error (a refusal is the
   kind `denied`).
+- **Request meta:** `x-limitr-meta` (a JSON object, Ex. `json.dumps({'max_cost': 0.02, 'tags': ['search']})` in the
+  SDK's `default_headers`), or `meta=` in `chat`/`stream`, only tightens what the policy allows: `max_cost` (USD)
+  caps the output so the call costs no more, `fallback: False` keeps it on its own model, `tags` go on its event.
+  Invalid meta is refused.
 - **Who a call is for, keys, hosts, and where a request goes** work as in TypeScript: a request goes where the SDK
   sends it (its `base_url`), priced as the catalog provider at that host; `keys={'anthropic': ...}` go only to their
   provider's hosts, else the SDK's own key is used (`request_keys=False` turns that off); `hosts`, `providers`, and
