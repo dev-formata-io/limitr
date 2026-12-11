@@ -74,7 +74,7 @@ await limitr.restoreEntitlement('ada', 'exports');
 // Tracked features say when they're checked, and whether they were on.
 limitr.addHandler('rollout', (key, value) => {
     if (key !== 'feature-checked') return;
-    const { entitlement, caller, enabled } = JSON.parse(value as string);
+    const { entitlement, caller, enabled } = value;
     console.log(`checked ${entitlement} for ${caller.id}: ${enabled ? 'on' : 'off'}`);
 });
 await limitr.check('ada', 'ai_assistant');

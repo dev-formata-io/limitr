@@ -110,7 +110,7 @@ const result = await agent.runCapability('acme_weather_forecast', { city: 'Bosto
 const refused = network.refusal(result);                          // { provider, status, reason, spent, remaining, ... }
 
 agent.addHandler('spend', (key, value) => {
-    if (key === 'network-receipt') console.log(JSON.parse(value as string));   // { name, voucher, n, cost, spent, remaining, ... }
+    if (key === 'network-receipt') console.log(value);   // { name, voucher, n, cost, spent, remaining, ... }
 });
 
 await network.update('acme_weather', { spend: 0.10 });            // a newer voucher (more spend or time)
@@ -199,7 +199,7 @@ agent_net.update('acme_weather', spend=0.10)
 - **Times** are ms since the epoch (`time.time() * 1000`) or a `datetime`; vouchers carry whole ms.
 - **Channels** are functions from a `Request` to a `Response`: `channels={'ours': operator_network.operate}`.
   `LimitrNetwork.generate_key()` returns `{'secret_key', 'public_key'}`; `key_store=` gets a newly made key.
-- **Events** arrive as dicts (`network-receipt` included), not JSON strings.
+- **Events** arrive as dicts (`network-receipt` included), as they arrive as objects in TypeScript.
 - **Serving an operator:** `operator_network.operator_wsgi()` or `serve_operator(port=...)`.
 - Python and TypeScript speak the same protocol: either side can be either language.
 

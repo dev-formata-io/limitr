@@ -22,11 +22,10 @@ if (!policy) throw new Error('Could not connect to Limitr Cloud');
 
 
 // Add a local Limitr event handler
-policy.addHandler('handler', async (key: string, value: unknown) => {
+policy.addHandler('handler', async (key: string, record: any) => {
     switch (key) {
         case 'meter-reset':
         case 'meter-overage': {
-            const record = JSON.parse(value as string);
             const customer = record.customer as Record<string, unknown>;
             const meta = customer.metadata as Record<string, unknown>;
 

@@ -312,8 +312,9 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
 - **`router.chat(request, customer=None, feature=None, meta=None)`** and **`router.stream(...)`** call the provider
   with no SDK installed, in Stof's common format (`{'model': 'anthropic/claude-sonnet-5-5', 'messages': [...]}`).
   `chat` returns `{text, message, tool_calls, stop, usage}`; `stream` is a generator of events, and leaving it early
-  closes the call (the hold is released). Errors raise `ValueError` with the AI package's error (a refusal is the
-  kind `denied`).
+  closes the call (the hold is released). Errors raise `LimitrRouterError` (a `ValueError`, from `limitr`): `kind`
+  (`'denied'` for a refusal), its message, `status`, `retry`, `retry_after` (seconds, when it says), and a refusal's
+  `reason`.
 - **Request meta:** `x-limitr-meta` (a JSON object, Ex. `json.dumps({'max_cost': 0.02, 'tags': ['search']})` in the
   SDK's `default_headers`), or `meta=` in `chat`/`stream`, only tightens what the policy allows: `max_cost` (USD)
   caps the output so the call costs no more, `fallback: False` keeps it on its own model, `tags` go on its event.
@@ -322,7 +323,8 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
   sends it (its `base_url`), priced as the catalog provider at that host; `keys={'anthropic': ...}` go only to their
   provider's hosts, else the SDK's own key is used (`request_keys=False` turns that off); `hosts`, `providers`, and
   `timeout` (seconds, 600 by default). `router.catalog()` returns the catalog; local servers (Ollama, vLLM, LM Studio)
-  need `limitr.doc.allow_private_network()`.
+  need `limitr.doc.allow_private_network()`. A model of your own is a generator function in `providers` (`{'mine':
+  mine}`, yielding text, usage and stop events), priced in the policy's `router.catalog`.
 - **Calls side by side:** a call lets go of the engine while it waits on the provider, so one `Limitr` serves model
   calls from many threads at once, and a stream doesn't hold up the others. The async client runs engine calls on a
   worker thread, so the event loop keeps going.

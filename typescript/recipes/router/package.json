@@ -4,7 +4,7 @@
     "type": "module",
     "description": "Limitr Router: model calls under a policy's router, standalone (router.chat, router.stream) and through the Anthropic and OpenAI SDKs (router.fetch), against stand-in APIs.",
     "scripts": {
-        "test": "node --no-warnings test.mjs",
+        "test": "node --no-warnings test.mjs && node --no-warnings tutorial.mjs",
         "bench": "node --no-warnings bench.mjs"
     },
     "dependencies": {

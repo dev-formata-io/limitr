@@ -281,14 +281,15 @@ within 30 seconds (a purchase Cloud did complete still arrives with the customer
 ## Events
 
 ```ts
-limitr.addHandler('billing', async (key, value) => {
-    const event = typeof value === 'string' ? JSON.parse(value) : value;
+limitr.addHandler('billing', async (key, event) => {
     if (key === 'meter-overage') await billing.charge(event.customer.id, event.entitlement, event.overage_price);
     if (key === 'customer-set') await db.customers.put(event.id, event);
 });
 ```
 
-- Handlers receive `(name, value)`, where objects arrive as JSON strings. All handlers get every event.
+- Handlers receive `(name, value)`: the event's fields as a plain object (Ex. `value.customer`), as Python's do.
+  All handlers get every event. (Before 0.9 they got JSON text; `JSON.parse(value as string)` still works, since an
+  event's `toString()` gives its JSON, but that goes at 1.0.)
   `removeHandler(name)` and `clearHandlers()` manage them.
 - Handlers are called during the engine call that emitted the event, and async handlers are not awaited: the call
   returns without waiting for them, so don't assume a handler finished when `allow` returns.
@@ -385,7 +386,8 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   installed, in Stof's common format: `{ model: 'anthropic/claude-sonnet-5-5', messages, system?, max_tokens? }`.
   `chat` resolves to `{ text, message, tool_calls, stop, usage }`; `stream` is an async generator of events (`type`:
   `text`, `thinking`, `tool_call`, `usage`, `stop`, ...), and breaking out of it closes the call (the hold is
-  released). Errors are the AI package's (`kind`, `message`, `status`; a refusal is `kind: 'denied'`).
+  released). Errors are a `LimitrRouterError` (exported): `kind` (`'denied'` for a refusal), `message`, `status`,
+  `retry`, `retryAfter` (seconds, when it says), and a refusal's `reason`.
 - **Who a call is for:** the call's options or the `x-limitr-customer` / `x-limitr-feature` headers, then the
   request's own metadata (`metadata.user_id`, `user`), then the router's `customer` / `feature`, then the `default`
   customer, made on the default plan the first time a call needs it. So `await (await Limitr.new()).router()`
@@ -400,7 +402,10 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   proxy, which also prices that host's requests as OpenAI); anywhere else the request's own key is used, for that host
   only. `providers` sets a provider's settings over the catalog's for `chat` and `stream` (Ex. `{ ollama: { url } }`).
 - **Providers:** the catalog (in the limitr skill's `references/router.md`) has the providers' URLs, hosts, and
-  prices; `await router.catalog()` returns it. Local servers (Ollama, vLLM, LM Studio) are free and need
+  prices; `await router.catalog()` returns it. A provider or model it doesn't have goes in the policy's
+  `router.catalog`; a model of your own is a function in `providers` (`{ mine: async function* (call) { yield
+  { type: 'text', text }; yield { type: 'usage', usage: { input, output } }; yield { type: 'stop', stop: 'end' }; } }`),
+  priced in `router.catalog` ("Your own models and providers" in `references/router.md`). Local servers (Ollama, vLLM, LM Studio) are free and need
   `limitr.doc.allowPrivateNetwork()`.
 - **`timeout`**: the longest one call may run (10 minutes by default; `null` for none). Router calls run beside the
   policy's other calls, so a long answer never holds up `allow`.
@@ -420,7 +425,8 @@ operator (state, identity, discovery) over the engine's connection, with nothing
 1. **Not awaiting.** Every method is async; `if (limitr.allow(...))` is always true.
 2. **Re-creating the engine per request.** All state lives in the instance. Create it once.
 3. **`check` then `allow` under concurrency.** Not atomic across requests; use `reserve` / `settle`.
-4. **Reading event payloads without parsing.** Object payloads are JSON strings.
+4. **Parsing event payloads.** Since 0.9 they arrive as objects; `JSON.parse(value)` still works until 1.0, but
+   isn't needed.
 5. **Missing the basis.** On an entitlement with `estimate_basis`, every `reserve` and `settle` needs that field
    in its event data. Without it, the call is metered but not learned from, and the engine logs it.
 6. **High-cardinality `segment` values.** Each one keeps an estimate in memory forever.

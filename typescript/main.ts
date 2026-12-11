@@ -36,7 +36,7 @@ export const LIMITR_SDK_VERSION = '0.9.0';
  * What this SDK can take from Limitr Cloud, sent in hello.
  * 'policy-source': Cloud sends the policy only, and this SDK keeps the engine it ships with.
  */
-const CLOUD_ACCEPTS = ['policy-source', 'meter-seq'];
+const CLOUD_ACCEPTS = ['policy-source', 'meter-seq', 'router-catalog'];
 
 /** Limitr Cloud's operator, from its reply to hello (only for a workspace with Limitr Network). */
 interface CloudNetworkOperator { url: string; key: string; label: string; roles: string[] }
@@ -130,9 +130,36 @@ export interface LimitrCloudInit {
 
 
 /**
- * Internal event handler type.
+ * An event handler: the event's name (Ex. 'meter-overage', 'router-call') and its value, its fields as a plain object
+ * (Ex. `value.customer`, `value.cost`), as Python's handlers get them. `value` is typed `any` so code written for
+ * 0.8, which took the event as JSON text (`JSON.parse(value as string)`), still compiles and runs: an event's
+ * `toString()` gives that text. That is deprecated, and goes at 1.0.
  */
-export type LimitrEventHandler = (key: string, value: unknown) => void | Promise<void>;
+export type LimitrEventHandler = (key: string, value: any) => void | Promise<void>;
+
+
+/**
+ * An event's value as handlers get it: JSON text parsed into a plain object (or array), anything else as it came. An
+ * object or array also gets a hidden `toString()` that gives its JSON text, so a handler written for 0.8
+ * (`JSON.parse(value as string)`) keeps working (deprecated: it goes at 1.0).
+ */
+function eventValue(value: unknown): unknown {
+    let event = value;
+    let text: string | undefined;
+    if (typeof value === 'string' && (value.startsWith('{') || value.startsWith('['))) {
+        try {
+            event = JSON.parse(value);
+            text = value;
+        } catch {
+            return value;
+        }
+    }
+    if (event !== null && typeof event === 'object' && (Array.isArray(event) || Object.getPrototypeOf(event) === Object.prototype)) {
+        const json = text;
+        Object.defineProperty(event, 'toString', { value: () => json ?? JSON.stringify(event), enumerable: false, writable: true, configurable: true });
+    }
+    return event;
+}
 
 
 /**
@@ -224,6 +251,24 @@ export class Limitr {
      * once: calling again only runs `setup`. A document from Limitr Cloud gets the same modules. This is how Limitr
      * is extended (limitr.network() loads the Network module this way), and how you can add your own.
      */
+    /** The router's live catalog from Limitr Cloud (a `router-catalog` record), or undefined until one comes. */
+    protected _routerCatalog: unknown = undefined;
+
+    /**
+     * Give the router module in `doc` the live catalog Limitr Cloud sent, if any (LimitrRouter.set_catalog). The
+     * router module's setup calls it, so a document Cloud replaces gets it too. One that doesn't check out is logged,
+     * and the catalog before it stays.
+     */
+    applyRouterCatalog(doc: StofDoc = this.doc) {
+        if (this._routerCatalog === undefined) return;
+        try {
+            doc.sync_call('LimitrRouter.set_catalog', this._routerCatalog);
+        } catch (error) {
+            console.error(`Limitr Cloud's router catalog wasn't applied: ${error}`);
+        }
+    }
+
+
     async module(name: string, bytes: Uint8Array, setup?: (doc: StofDoc) => void): Promise<void> {
         this.modules.set(name, { bytes, setup });
         await this.gate.run(() => this.loadModule(this.doc, name));
@@ -390,10 +435,12 @@ export class Limitr {
      * sent the event, which has already recorded its usage.
      */
     protected emit(key: string, value: unknown) {
+        if (this.eventHandlers.size === 0) return;
+        const event = eventValue(value);
         for (const [name, handler] of this.eventHandlers) {
             const failed = (error: unknown) => console.error(`Limitr: event handler '${name}' failed on '${key}':`, error);
             try {
-                const result = handler(key, value);
+                const result = handler(key, event);
                 if (result instanceof Promise) result.catch(failed);
             } catch (error) {
                 failed(error);
@@ -2081,6 +2128,11 @@ export class Limitr {
                     this.emit('topup-purchase-failed', record);
                 } else if (record.type === 'policy-source') {
                     await this.loadCloudPolicySource(record);
+                } else if (record.type === 'router-catalog') {
+                    // the model catalog from Limitr Cloud: prices and models without a release (the policy's own
+                    // router.catalog still goes over it); null clears it
+                    this._routerCatalog = record.catalog ?? null;
+                    if (this.modules.has('LimitrRouter')) await this.gate.run(async () => this.applyRouterCatalog(this.doc));
                 } else if (record.type === 'hello') {
                     // the server's reply: what it supports, and its Limitr Network operator for this workspace
                     this.cloudFeatures = new Set(Array.isArray(record.features) ? record.features : []);

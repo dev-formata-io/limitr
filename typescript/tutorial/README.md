@@ -31,7 +31,8 @@ Limitr runs the same way in the browser.
 15. [Feature flags and custom deals](15-feature-flags.md): rollouts, kill switches, and giving or taking features per customer
 
 A second track, [Limitr Network](network/README.md), covers services that sell to agents and to each other, paid
-with signed vouchers instead of API keys.
+with signed vouchers instead of API keys. A third, [Limitr Router](router/README.md), puts the model calls your app
+makes under your policy: budgets, rate limits, model tiers, and your own models, eight short programs.
 
 The policy reference, every engine function, and every event are in the [Limitr skill](../../skill/limitr), which
 is written for people and AI coding agents alike.

@@ -8,7 +8,8 @@ The engine reports every state change as an event. Each event is delivered, in o
 2. **Stof functions whose attributes include the event name**, anywhere in the document:
    `#[meter-overage] fn bill(event: obj) { ... }` (one parameter, or none).
 3. **The host app**, through the `App` library's `event_handler(name, json)` when the SDK registers it. Objects
-   arrive as JSON. SDKs wrap this (Ex. `limitr.addHandler(...)` in TypeScript).
+   arrive as JSON, and the SDKs give handlers them parsed: `limitr.addHandler(...)` in TypeScript (a plain object)
+   and `add_handler(...)` in Python (a dict).
 
 Numbers in event payloads are rounded to 1e-9. Event objects are temporary: the engine drops them after delivery,
 so a handler that keeps data must copy what it needs (Ex. `copy(event.meter)` moved somewhere, or plain values).

@@ -58,7 +58,7 @@ const server = serve(8787, (request) => service.handle(request, async ({ route, 
 const agent = await Limitr.new('policy: {}');
 const network = await agent.network();
 agent.addHandler('receipts', (key, value) => {
-    if (key === 'network-receipt') console.log('  cost:', JSON.parse(value as string).cost);
+    if (key === 'network-receipt') console.log('  cost:', value.cost);
 });
 
 // The agent caps every request at 5 cents, on top of the voucher's dollar.

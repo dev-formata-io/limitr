@@ -116,6 +116,69 @@ fn every_provider_is_complete() {
 }
 
 
+/// LimitrRouter.set_catalog for this policy's router (the API's, on a test policy): throws when it doesn't check out.
+fn set_live(policy: obj, catalog: unknown) {
+    let next = null;
+    if (catalog != null) {
+        next = new {} on policy.router;
+        if (typeof catalog == 'str') parse(catalog, next, 'stof');
+        else parse(<Ai>.json(catalog), next, 'json');
+    }
+    if (!policy.router.set_live(next)) {
+        if (next != null) drop(next);
+        throw(<LimitrValidation>.error_message);
+    }
+}
+
+/// The prices a call to `id` on Anthropic is priced at now (the catalogs as the router reads them), as plain data.
+fn live_prices(policy: obj, id: str) -> map { <Router>.plain_model(policy.router.model('anthropic', id))?.get('prices') }
+
+#[test]
+/// A live catalog (Ex. from Limitr Cloud) goes over the bundled one and under the policy's: a new model and a new
+/// price apply on the next call, one that doesn't check out changes nothing, an update to the policy keeps it, and null
+/// clears it. The live catalog is the policy's router's, so another policy (or test) doesn't see it.
+fn a_live_catalog_goes_between_the_policys_and_the_bundled() {
+    using policy = copy(self.Open);
+    assert(<Router>.load(policy), <LimitrValidation>.error_message);
+    const bundled = <Router>.plain_model(<Router>.bundled().providers.anthropic.models.get('claude-sonnet-5-5')).get('prices');
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), bundled);
+
+    self.set_live(policy, "version: 1.0.0\nproviders: { anthropic: { models: {\n'claude-sonnet-5-5': { label: 'Sonnet 5.5', context: 1000000, prices: { input: 1, output: 5 } }\n'claude-next': { label: 'Next', context: 1000000, prices: { input: 4, output: 20 } }\n} } }");
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), {'input': 1, 'output': 5}, 'a new price');
+    assert_eq(self.live_prices(policy, 'claude-next'), {'input': 4, 'output': 20}, 'a new model');
+    assert(policy.router.plain_catalog().get('anthropic').get('models').get('claude-next') != null, 'in the catalog the SDKs read');
+    assert_eq(policy.router.field('anthropic', 'adapter'), 'anthropic', "the bundled entry's other fields still apply");
+
+    parse("catalog: { providers: { anthropic: { models: { 'claude-sonnet-5-5': { label: 'Ours', context: 1000000, prices: { input: 2, output: 10 } } } } } }", policy.router);
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), {'input': 2, 'output': 10}, "the policy's own price goes over it");
+    policy.router.catalog = null;
+
+    let failed = null;
+    try { self.set_live(policy, "providers: { anthropic: { models: { x: { label: 'X', context: 1, prices: { output: 1 } } } } }"); }
+    catch (error) { failed = error; }
+    assert(`${failed}`.contains("The live catalog model 'anthropic/x' needs prices"), failed);
+    failed = null;
+    try { self.set_live(policy, "version: 2.0.0\nproviders: {}"); }
+    catch (error) { failed = error; }
+    assert(`${failed}`.contains('The live catalog is version 2.0.0'), failed);
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), {'input': 1, 'output': 5}, 'a catalog that failed changed nothing');
+
+    // plain data, as it might come over a socket
+    self.set_live(policy, {'version': '1.0.0', 'providers': {'anthropic': {'models': {'claude-sonnet-5-5': {'label': 'S', 'context': 1000, 'prices': {'input': 3, 'output': 3}}}}}});
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), {'input': 3, 'output': 3});
+
+    // a policy update keeps it
+    const updated = new {};
+    parse("fn before(call: obj) -> unknown { null }", updated);
+    assert(<Router>.take_update(policy, updated), <LimitrValidation>.error_message);
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), {'input': 3, 'output': 3}, 'kept by an update');
+
+    self.set_live(policy, null);
+    assert_eq(self.live_prices(policy, 'claude-sonnet-5-5'), bundled, 'cleared: the bundled prices');
+    assert_null(policy.router.plain_catalog().get('anthropic').get('models').get('claude-next'));
+}
+
+
 #[test]
 /// A call to every model in the catalog is priced as its provider bills it: input, cache reads, and output (a free
 /// provider's at nothing, and a provider with no models, Ex. OpenRouter, by the policy's unknown-model setting).

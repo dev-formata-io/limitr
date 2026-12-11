@@ -61,7 +61,7 @@ import { readFile } from 'node:fs/promises';
 
 const limitr = await Limitr.new(await readFile('policy.yaml', 'utf8'), 'yaml');
 limitr.addHandler('billing', (name, value) => {
-    if (name === 'meter-overage') console.log('bill acme:', JSON.parse(value as string).overage_price);
+    if (name === 'meter-overage') console.log('bill acme:', value.overage_price);
 });
 
 await limitr.ensureCustomer('acme', 'pro');

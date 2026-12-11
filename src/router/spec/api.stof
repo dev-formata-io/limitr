@@ -53,6 +53,32 @@ fn set_hosts(provider: str!, hosts: list!) {
     router.hosts.insert(provider, hosts);
 }
 
+/**
+ * Set the live catalog (Ex. from Limitr Cloud, so prices and models change without a release): Stof text, or plain
+ * data, in the bundled catalog's shape (`version`, `providers.<name>.models.<id>`, ...). It's read between the
+ * policy's `router.catalog` and the bundled catalog, field by field, from the next call on, and kept when the policy
+ * is updated; null clears it. One that doesn't check out (its version, or a model's prices) throws, and the
+ * catalog stays as it was. A provider already set up keeps its URL, adapter, and key name.
+ */
+fn set_catalog(catalog: unknown) {
+    const router = self.router();
+    let next = null;
+    if (catalog != null) {
+        next = new {} on router;
+        try {
+            if (typeof catalog == 'str') parse(catalog, next, 'stof');
+            else parse(<Ai>.json(catalog), next, 'json');
+        } catch (error) {
+            drop(next);
+            throw(`The live catalog isn't a catalog: ${error}`);
+        }
+    }
+    if (!router.set_live(next)) {
+        if (next != null) drop(next);
+        throw(<LimitrValidation>.error_message);
+    }
+}
+
 /// Every provider in the catalog (the policy's and the bundled one's).
 fn providers() -> list { self.router().names() }
 
@@ -65,14 +91,25 @@ fn target(format: str!, base: str!, host: str!, keyed: list = [], carried: str =
     self.router().target(format, base, host, keyed, carried)
 }
 
-/// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): the response.
-async fn chat(request: map!, meta: map = null) -> map { await self.router().chat(request, meta) }
+/// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): `{response}`, or `{error}`
+/// with the AI package's error whole (`kind`, `message`, `retry`, `status`, and for a refusal `reason` and
+/// `retry_after`), for the SDK to throw as its own error.
+async fn chat(request: map!, meta: map = null) -> map {
+    try { return {'response': await self.router().chat(request, meta)}; }
+    catch (error: map) { return {'error': error}; }
+}
 
-/// Open a streamed call in the common format: read it with `next`, stop it with `close`.
-async fn stream(request: map!, meta: map = null) -> obj { await self.router().stream(request, meta) }
+/// Open a streamed call in the common format: `{call}` to read with `next` and stop with `close`, or `{error}`.
+async fn stream(request: map!, meta: map = null) -> map {
+    try { return {'call': await self.router().stream(request, meta)}; }
+    catch (error: map) { return {'error': error}; }
+}
 
-/// The next event of a streamed call, or null once it's over.
-async fn next(call: unknown) -> map { await self.router().next(call) }
+/// The next event of a streamed call: `{event}` (null once it's over), or `{error}`.
+async fn next(call: unknown) -> map {
+    try { return {'event': await self.router().next(call)}; }
+    catch (error: map) { return {'error': error}; }
+}
 
 /// Stop a streamed call early.
 async fn close(call: unknown) -> bool { await self.router().close(call) }

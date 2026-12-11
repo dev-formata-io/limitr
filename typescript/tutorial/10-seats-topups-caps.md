@@ -34,7 +34,7 @@ policy: {
 
 limitr.addHandler('billing', (name, value) => {
     if (name !== 'meter-overage') return;
-    const { customer, overage, entitlement, overage_price } = JSON.parse(value as string);
+    const { customer, overage, entitlement, overage_price } = value;
     console.log(`  bill ${customer.id}: ${overage} ${entitlement} for $${overage_price}`);
 });
 

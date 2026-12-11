@@ -331,6 +331,21 @@ Limitr RoutedBySize: {
     }
 }
 
+/// Requests by the hour, and a budget by the minute.
+Limitr Hourly: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: {
+        calls: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1hr } }
+    } } }
+    router: { requests: 'calls' }
+}
+Limitr SpendPerMinute: {
+    plans: { free: { default: true, entitlements: {
+        spend: { limit: { credit: 'usd', value: 0.0001, resets: true, reset_inc: 1min } }
+    } } }
+    router: { budget: 'spend' }
+}
+
 /// No limits at all: only the request's own meta bounds a call.
 Limitr Unbounded: {
     plans: { free: { default: true } }
@@ -1035,6 +1050,31 @@ fn meta_request(customer: str, model: str, max_tokens: unknown, extra: map) -> m
 }
 
 #[test]
+/// A limit that resets past the retry window (a minute) is a permission error that still says when to try again,
+/// not a rate limit an SDK would retry for nothing.
+async fn a_limit_that_resets_later_is_a_permission_error_with_retry_after() {
+    using policy = <TestRouting>.policy(self.Hourly, ['hourly_1'], [self.reply]);
+    await policy.router.chat(<TestRouting>.request('hourly_1'));
+    const error = await self.refused(policy, <TestRouting>.request('hourly_1'));
+    assert_eq(error?.get('message'), 'out of requests');
+    const reason = error?.get('reason');
+    assert_null(reason?.get('kind'), 'not a rate limit');
+    assert(reason?.get('retry_after') > 60 && reason?.get('retry_after') <= 3600, `retry_after: ${reason?.get('retry_after')}`);
+}
+
+#[test]
+/// A budget that resets within the retry window is a rate limit, with when to try again, like requests and tokens.
+async fn a_budget_by_the_minute_is_a_rate_limit() {
+    using policy = <TestRouting>.policy(self.SpendPerMinute, ['spm_1'], [self.reply]);
+    policy.allow('spm_1', 'spend', 0.0001);
+    const error = await self.refused(policy, self.tier_request('spm_1', 'anthropic/claude-sonnet-5-5', 100));
+    assert_eq(error?.get('message'), 'spending too fast');
+    const reason = error?.get('reason');
+    assert_eq(reason?.get('kind'), 'rate_limit');
+    assert(reason?.get('retry_after') > 0 && reason?.get('retry_after') <= 60, `retry_after: ${reason?.get('retry_after')}`);
+}
+
+#[test]
 /// A request's meta max_cost caps its output so the call costs no more, with no policy limits at all.
 async fn meta_max_cost_caps_the_output() {
     using policy = <TestRouting>.policy(self.Unbounded, ['meta_1'], [self.reply]);
@@ -1058,7 +1098,7 @@ async fn meta_max_cost_picks_the_tier() {
     using policy = <TestRouting>.policy(self.UnboundedTiers, ['meta_3'], [self.reply, self.reply]);
     await policy.router.chat(self.meta_request('meta_3', 'anthropic/claude-opus-5-5', 100, map()));
     assert_eq(<TestRouting>.events(self, 'meta_3')[0].get('model'), 'claude-opus-5-5', 'no max_cost: Opus');
-    // 100 tokens of Opus output is $0.0025; of Sonnet, $0.001
+    // 100 tokens of Opus output is $0.002; of Sonnet, $0.001
     await policy.router.chat(self.meta_request('meta_3', 'anthropic/claude-opus-5-5', 100, {'max_cost': 0.0015}));
     const event = <TestRouting>.events(self, 'meta_3')[1];
     assert_eq(event.get('model'), 'claude-sonnet-5-5');

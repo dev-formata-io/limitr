@@ -87,6 +87,31 @@ def route(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+class LimitrRouterError(ValueError):
+    """
+    A router call that failed or was refused (`chat` and `stream`): the AI package's error. `kind` says what happened:
+    'denied' for a refusal (the policy's, with its `reason`), 'rate_limit', 'overloaded', 'server', 'network',
+    'bad_request', 'auth', ..., and `retry_after` (seconds) when it says when to try again. `detail` is the error whole.
+    """
+
+    def __init__(self, detail: Dict[str, Any]):
+        super().__init__(str(detail.get('message') or detail.get('kind') or 'the router call failed'))
+        self.detail = detail
+        self.kind: str = str(detail.get('kind') or 'server')
+        self.status: Optional[int] = detail.get('status') if isinstance(detail.get('status'), int) else None
+        self.retry: bool = detail.get('retry') is True
+        retry_after = detail.get('retry_after')
+        self.retry_after: Optional[float] = retry_after if isinstance(retry_after, (int, float)) else None
+        self.reason: Any = detail.get('reason')
+
+
+def _answered(answer: Any, key: str) -> Any:
+    """A router API answer ({key} or {error}): the value, or the error raised as a LimitrRouterError."""
+    if isinstance(answer, dict) and answer.get('error') is not None:
+        raise LimitrRouterError(answer['error'])
+    return answer.get(key) if isinstance(answer, dict) else None
+
+
 class LimitrRouter:
     """
     Limitr Router: model calls under the policy's router (policy.router), on the provider's own API. Made by
@@ -94,7 +119,7 @@ class LimitrRouter:
     """
 
     def __init__(self, limitr: 'Limitr', keys: Optional[Dict[str, str]] = None,
-                 hosts: Optional[Dict[str, List[str]]] = None, providers: Optional[Dict[str, Dict[str, Any]]] = None,
+                 hosts: Optional[Dict[str, List[str]]] = None, providers: Optional[Dict[str, Any]] = None,
                  customer: Optional[str] = None, feature: Optional[str] = None, request_keys: bool = True,
                  timeout: Optional[float] = 600):
         self._limitr = limitr
@@ -115,23 +140,27 @@ class LimitrRouter:
              meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         A request in the common format (`model` is 'provider/model', Ex. 'anthropic/claude-sonnet-5-5'): the response
-        (`text`, `message`, `tool_calls`, `stop`, `usage`). Raises ValueError with the AI package's error (a refusal is
-        the kind 'denied', with its reason).
+        (`text`, `message`, `tool_calls`, `stop`, `usage`). Raises LimitrRouterError (a ValueError; a refusal is the
+        kind 'denied', with its `reason` and, when it says, `retry_after`).
         """
-        return self._run('LimitrRouter.chat', [request, self._meta(customer, feature, meta)])
+        return _answered(self._run('LimitrRouter.chat', [request, self._meta(customer, feature, meta)]), 'response')
 
     def stream(self, request: Dict[str, Any], customer: Optional[str] = None, feature: Optional[str] = None,
                meta: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
         """
         A request in the common format, streamed: each event as it arrives (`type`: start, text, thinking, tool_call,
         usage, stop, ...). Stopping early (break, or closing the generator) closes the call, so what the policy held
-        is released.
+        is released. Raises LimitrRouterError, as `chat` does.
         """
-        call = self._run('LimitrRouter.stream', [request, self._meta(customer, feature, meta)])
+        call = _answered(self._run('LimitrRouter.stream', [request, self._meta(customer, feature, meta)]), 'call')
         done = False
         try:
             while True:
-                event = self._run('LimitrRouter.next', [call])
+                try:
+                    event = _answered(self._run('LimitrRouter.next', [call]), 'event')
+                except LimitrRouterError:
+                    done = True   # the call is over: it failed
+                    raise
                 if event is None:
                     done = True
                     return
@@ -242,14 +271,23 @@ class LimitrRouter:
         doc = limitr.doc
         if doc.get('LimitrRouter') is None:
             doc.ai()
-            limitr.module('LimitrRouter', _router(), lambda d: d.call('LimitrRouter.load', []))
+            def setup(d: 'Doc') -> None:
+                d.call('LimitrRouter.load', [])
+                limitr._apply_router_catalog(d)   # a live catalog from Limitr Cloud, if one came
+            limitr.module('LimitrRouter', _router(), setup)
             doc = limitr.doc
         if id(doc) not in self._configured:
             self._configured.append(id(doc))
             for name, hosts in self.hosts.items():
                 doc.call('LimitrRouter.set_hosts', [name, list(hosts)])
-            for name, config in self.providers.items():
-                doc.call('LimitrRouter.configure', [name, dict(config)])
+            for name, given in self.providers.items():
+                settings = {'run': given} if callable(given) else dict(given)
+                if callable(settings.get('run')):
+                    # a model of the app's own: the document calls it as a provider the host runs
+                    doc.ai_provider(name, settings.pop('run'))
+                    settings['adapter'] = 'host'
+                    settings['host'] = name
+                doc.call('LimitrRouter.configure', [name, settings])
             for provider, key in self.keys.items():
                 hosts = doc.call('LimitrRouter.hosts', [provider])
                 doc.secret(provider, key, hosts)

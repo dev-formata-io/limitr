@@ -166,7 +166,7 @@ def test_the_policy_comes_from_cloud(cloud):
         assert policy.plan('free') is not None
         hello = cloud.hellos[0]
         assert hello['sdk'] == '0.9.0' and hello['policy'] == 'active'
-        assert hello['accepts'] == ['policy-source', 'meter-seq'] and len(hello['instance']) == 32
+        assert hello['accepts'] == ['policy-source', 'meter-seq', 'router-catalog'] and len(hello['instance']) == 32
     finally:
         policy.close()
 
@@ -258,6 +258,38 @@ def test_a_published_policy_applies_right_away(cloud):
         assert not policy.allow('ada', 'api', 20)
         cloud.push({'type': 'policy-source', 'source': POLICY.replace('value: 10', 'value: 50'), 'handlers': HANDLERS})
         assert wait_for(lambda: policy.check('ada', 'api', 20))
+    finally:
+        policy.close()
+
+
+def test_a_router_catalog_from_cloud_prices_models_without_a_release(cloud):
+    cloud.customers['ada'] = ada()
+    catalog = {'version': '1.0.0', 'providers': {'anthropic': {'models': {
+        'claude-next': {'label': 'Next', 'context': 1000000, 'prices': {'input': 4, 'output': 20}}}}}}
+    policy = cloud.connect()
+    try:
+        router = policy.router()
+        assert 'claude-next' not in router.catalog()['anthropic']['models']
+        cloud.push({'type': 'router-catalog', 'catalog': catalog})
+        assert wait_for(lambda: 'claude-next' in router.catalog()['anthropic']['models'])
+        assert router.catalog()['anthropic']['models']['claude-next']['prices'] == {'input': 4, 'output': 20}
+        cloud.push({'type': 'router-catalog', 'catalog': {'version': '2.0.0', 'providers': {}}})   # doesn't check out
+        time.sleep(0.3)
+        assert 'claude-next' in router.catalog()['anthropic']['models'], 'the catalog before it stays'
+        cloud.push({'type': 'router-catalog', 'catalog': None})
+        assert wait_for(lambda: 'claude-next' not in router.catalog()['anthropic']['models'])
+    finally:
+        policy.close()
+
+
+def test_a_router_catalog_that_came_first_applies_when_the_router_is_made(cloud):
+    cloud.customers['ada'] = ada()
+    policy = cloud.connect()
+    try:
+        cloud.push({'type': 'router-catalog', 'catalog': {'providers': {'anthropic': {'models': {
+            'claude-next': {'label': 'Next', 'context': 1000000, 'prices': {'input': 4, 'output': 20}}}}}}})
+        time.sleep(0.3)
+        assert 'claude-next' in policy.router().catalog()['anthropic']['models']
     finally:
         policy.close()
 

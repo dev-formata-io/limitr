@@ -42,6 +42,34 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   Models not in the list are left alone, a lambda can give the list for each call, and a request's meta
   `fallback: false` keeps a call on its model. The event's `fell_back_from` says what a moved call asked for. The
   steps (`choose_model`, `tiers_for`, `use_model`, `hold_spend`) are router functions a policy can override.
+- **TypeScript event handlers get objects (breaking, with a bridge):** `addHandler`'s handlers now get each event as a
+  plain object (`value.customer`, `value.cost`), as Python's handlers get dicts, instead of JSON text. Code written
+  for 0.8 keeps working: an event's hidden `toString()` gives its JSON, so `JSON.parse(value as string)` (and the
+  `typeof value === 'string'` check) still read it, and `value` is typed `any`, so `value as string` still compiles.
+  That bridge is deprecated and goes at 1.0; drop the `JSON.parse` when you upgrade.
+- **Router errors you can act on:** `router.chat` and `router.stream` throw a `LimitrRouterError` (TypeScript and
+  Python; in Python it's a `ValueError`) with the AI package's error whole: `kind` (`'denied'` for a refusal),
+  `message`, `status`, `retry`, `retryAfter` / `retry_after`, and a refusal's `reason`. Before, the error was a string
+  with the engine's call chain in it.
+- **A Router tutorial** in both SDKs (`tutorial/router`): eight short programs, from a first call to your own models,
+  each with a spot to paste a key, and run in CI against a stand-in API.
+- **A live catalog from Limitr Cloud:** a `router-catalog` record over the Cloud connection (the SDKs now accept it)
+  gives the router a catalog read between the policy's `router.catalog` and the bundled one, so prices and models
+  change without a release (`LimitrRouter.set_catalog`). It's checked first (one that doesn't is logged, and the one
+  before stays), kept across policy updates, and given to a router made after it came.
+- **Your own models and providers:** a router's `providers` can take a model of your own: a function that takes
+  the call and gives its events (an async generator in TypeScript, a generator in Python), or settings with it as
+  `run`, priced in the policy's `router.catalog` and under the policy's hooks, limits and tiers like any provider. A
+  model the catalog doesn't have is refused saying where its price goes, a catalog price with an unknown name (a
+  typo) is refused when the policy loads, and `src/router/catalog/README.md` is a guide (and template) for adding a
+  provider to the bundled catalog.
+- **A reset schedule named alone** (`reset_sch: 'monthly'`, `'weekly'`, `'quarterly'`, `'yearly'`, `'semiannual'`)
+  starts at the beginning (the 1st, Monday, Jan 1). Validation already took them, but the first call that needed the
+  period failed.
+- **Refusals that reset:** the router's requests, tokens and budget steps refuse a used-up limit as a rate limit (a
+  429 with `retry-after`, which SDKs retry on their own) only when it resets within a minute; one that resets later
+  (Ex. monthly) is a 403 that carries `retry_after`, so an SDK doesn't retry it for nothing. A budget by the minute
+  is now `'spending too fast'` as a rate limit, like requests and tokens.
 - **Request meta (`x-limitr-meta`):** through a provider's SDK, the `x-limitr-meta` header (a JSON object) is the
   call's meta, as `router.chat`'s `meta` is. It only tightens: `max_cost` (USD) caps the output so the call costs no
   more (refusing one whose input alone does, and with `models` passing over tiers that can't fit it whole),

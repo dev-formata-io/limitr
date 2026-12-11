@@ -34,8 +34,7 @@ async function startEngine(): Promise<Limitr> {
     await limitr.loadCustomers(Object.fromEntries(db));
 
     // Save customers as they change.
-    limitr.addHandler('persist', (name, value) => {
-        const event = JSON.parse(value as string);
+    limitr.addHandler('persist', (name, event) => {
         if (name === 'customer-set') {
             // Created or replaced.
             db.set(event.id, event);

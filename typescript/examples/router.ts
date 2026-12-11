@@ -33,9 +33,8 @@ const limitr = await Limitr.new();
 const router = await limitr.router();
 
 // every call ends with a router-call event: who it was for, the model, tokens, cost in USD, and how it ended
-limitr.addHandler('log', (name, value) => {
+limitr.addHandler('log', (name, call) => {
     if (name !== 'router-call') return;
-    const call = typeof value === 'string' ? JSON.parse(value) : value;
     const tokens = call.usage ? `${call.usage.input} in, ${call.usage.output} out` : 'no tokens';
     console.log(`${call.customer} ${call.provider}/${call.model}: ${tokens}, $${(call.cost ?? 0).toFixed(6)}, ${call.outcome}`);
 });

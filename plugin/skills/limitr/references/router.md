@@ -52,9 +52,8 @@ plans: { free: { default: true, entitlements: {
 router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
 ```
 
-- **`requests`:** each call counts one before it's sent. Past a limit that resets, the call is refused as a rate
-  limit (`{message: 'too many requests', retry_after, kind: 'rate_limit'}`: a 429 with `retry-after`, which SDKs
-  retry); past one that doesn't, as a permission error (`'out of requests'`, a 403).
+- **`requests`:** each call counts one before it's sent. Past the limit: `'too many requests'` (see Refusals that
+  reset, below), else `'out of requests'`.
 - **`parallel`:** each call holds one slot of the entitlement while it runs (a stream until it ends or closes) and
   gives it back after, worked or not; nothing is metered. With none free, the call is refused as a rate limit
   (`{message: 'too many calls at once', retry_after: 1, kind: 'rate_limit'}`, a 429 the SDK retries). A governor on
@@ -63,11 +62,11 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
 - **`tokens`, `input_tokens`, `output_tokens`:** an entitlement in tokens (any credit; one with `catalog: 'tokens'`
   makes its overhead follow each model's prices). Before the call, the output is capped at what's left (after the
   input, for `tokens`) and room is held; after, the hold settles at the tokens used (cache reads and writes count as
-  input). An input bigger than what's left is refused. Past the limit: `'too many tokens'` as a rate limit (a 429
-  with `retry_after`) when it resets, `'out of tokens'` (a 403) when it doesn't.
+  input). An input bigger than what's left is refused. Past the limit: `'too many tokens'` (see Refusals that reset),
+  else `'out of tokens'`.
 - **`budget`:** any entitlement whose credit converts from USD through the exchange (`usd`, or a credit with an
   exchange pair). Before the call, its output is capped at what's left (`call.cap(call.tokens_for(...))`) and room
-  is held (`reserve`); `'out of budget'` (a 403) when none fits. After, the hold settles at what the call cost
+  is held (`reserve`); when none fits, `'spending too fast'` (see Refusals that reset), else `'out of budget'`. After, the hold settles at what the call cost
   (`settle`, which also teaches the entitlement's estimate); a call that fails gives the room back. An entitlement
   with no limit is a gate only (nothing capped, held, or metered).
 - **`hold`:** null holds the most a call can cost, so even calls running at once never go over. A quantile (Ex.
@@ -75,6 +74,12 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
   and the cap still keeps each call within what's left, but calls running at once can go past it. Set
   `estimate_basis: 'input'` on the entitlement to predict by the call's input tokens, and `estimate_segment: 'model'`
   for each model apart.
+- **Refusals that reset:** a used-up limit that resets within a minute (`<Router>.RETRY_WINDOW`) is refused as a rate
+  limit (`{message, retry_after, kind: 'rate_limit'}`: a 429 with `retry-after`, which a provider's SDK waits out and
+  retries on its own). One that resets later (Ex. hourly, monthly) is a permission error (a 403) with its quota
+  message (`'out of requests'`, `'out of tokens'`, `'out of budget'`) and `retry_after`, so the app decides whether to
+  wait; one that never resets is that 403 without `retry_after`. (`<Router>.period_refusal(call, entitlement,
+  message, quota)` gives these.)
 - **Order:** requests, then parallel calls, then the model (`models`, below), with tokens then the budget checked on
   each tier (cheap refusals first). A later refusal gives back what earlier steps took (the request, the slot, the
   tokens), so only calls that were sent are counted.
@@ -345,7 +350,8 @@ The bundled catalog (`src/router/catalog`, one file per provider; its `mod.stof`
 it), `key` (the key's name), `free` (every model costs nothing, Ex. a local server), `reports_cost` (its usage says
 what each call cost, in USD: OpenRouter's does), `source` and `checked` (where and when its prices were checked), and
 `models`. Each model has `label`, `aliases` (optional), `context`, `max_output` (optional), `prices` in USD per
-million tokens (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), optional `tiers` (`{ above, prices
+million tokens (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`, `cache_write_12h`; another name is
+refused when the policy loads, so a typo doesn't go unpriced), optional `tiers` (`{ above, prices
 }`: higher prices for a prompt over `above` tokens), and optional `changes` (`{ from: 'YYYY-MM-DD', prices, tiers }`:
 announced prices that apply from their date, UTC). A price can be a function of the call instead of a number (`fn
 input(call: obj) -> float { ... }`), for one that changes: DeepSeek's are, by its peak hours. `router.catalog()` in
@@ -377,6 +383,71 @@ router: {
 ```
 
 A `version` in `router.catalog` must have the router's catalog major version (1), or the policy is refused.
+
+**A live catalog:** with Limitr Cloud, the catalog can change without a release. Cloud sends a `router-catalog`
+record (`{ type: 'router-catalog', catalog }`, the catalog in this shape as plain data or Stof text; `null` clears it)
+and the SDK gives it to the router (`LimitrRouter.set_catalog(catalog)`), which reads it between the policy's
+`router.catalog` and the bundled catalog, from the next call on. It's checked like a policy's catalog: one that
+doesn't check out is logged and the one before stays. A policy update keeps it, a router made after it came gets it,
+and a provider already set up keeps its URL, adapter and key name. A model
+the catalog doesn't have is refused saying where its price goes (`price it in the policy's router.catalog, at
+providers.mine.models.v2.prices, or set router.unknown`).
+
+## Your own models and providers
+
+Three ways in, from the policy and the router's setup, with no release:
+
+- **A model or a price:** the policy's `router.catalog` (above).
+- **A provider the catalog doesn't have**, whose API speaks a format an adapter knows (`openai_chat`, `openai`,
+  `anthropic`, `gemini`, ...): its entry in `router.catalog` and its URL and key in the router's setup. A provider SDK
+  pointed at one of its hosts is priced as it.
+
+  ```stof
+  router: { catalog: { providers: { acme: {
+      adapter: 'openai_chat', hosts: ['llm.acme.dev'], key: 'acme'
+      models: { 'acme-1': { label: 'Acme 1', context: 32000, prices: { input: 3, output: 6 } } }
+  } } } }
+  ```
+
+  ```ts
+  const router = await policy.router({ providers: { acme: { url: 'https://llm.acme.dev/v1' } }, keys: { acme: '...' } });
+  await router.chat({ model: 'acme/acme-1', messages: [...] }, { customer: 'acme-co' });
+  ```
+
+- **A model of your own** (a local model, a vendor's SDK, a company gateway): a function in the router's `providers`
+  that takes the call (`model`, `stream`, and `request` in the common format: `messages`, `system`, `max_tokens`,
+  `tools`, ...) and gives its events as they arrive (an async generator in TypeScript, a generator in Python), or
+  settings with it as `run`. Its models are priced in `router.catalog` like any other (an entry with only `models`);
+  give `usage` so the call is priced and settled. Calls to it go through the policy's hooks, limits, tiers and events
+  like any other, through `chat` and `stream` (an SDK's requests go to hosts, so they can't reach it).
+
+  ```ts
+  const router = await policy.router({ providers: {
+      mine: async function* (call) {
+          const answer = await myModel(call.request.messages, call.request.max_tokens);
+          yield { type: 'text', text: answer.text };
+          yield { type: 'usage', usage: { input: answer.inputTokens, output: answer.outputTokens } };
+          yield { type: 'stop', stop: 'end' };
+      },
+  } });
+  await router.chat({ model: 'mine/v1', messages: [{ role: 'user', content: 'Hi' }] });
+  ```
+
+  ```python
+  def mine(call):
+      answer = my_model(call['request']['messages'], call['request'].get('max_tokens'))
+      yield {'type': 'text', 'text': answer.text}
+      yield {'type': 'usage', 'usage': {'input': answer.input_tokens, 'output': answer.output_tokens}}
+      yield {'type': 'stop', 'stop': 'end'}
+
+  router = policy.router(providers={'mine': mine})
+  ```
+
+  An error is an event too: `{type: 'error', error: {kind, message, retry}}` (`retry: true` for one worth trying
+  again, so retries and fallback apply); an exception is the kind `server`.
+
+To add a provider or a model to the bundled catalog for everyone, see `src/router/catalog/README.md`: one file, one
+import line, and the tests walk it with no test to write.
 
 ## Where a call goes
 

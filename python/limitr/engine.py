@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from .router import LimitrRouter
 
 log = logging.getLogger('limitr')
+_NO_CATALOG = object()   # no router catalog from Limitr Cloud yet
 
 Policy = Union[str, Dict[str, Any], bytes, bytearray]
 Context = Union[str, Dict[str, Any], None]
@@ -152,6 +153,7 @@ class Limitr:
         self._lock = threading.RLock()
         self._handlers: Dict[str, Callable[[str, Any], Any]] = {}
         self._modules: Dict[str, Tuple[bytes, Optional[Callable[[Doc], None]]]] = {}
+        self._router_catalog: Any = _NO_CATALOG   # the router's live catalog from Limitr Cloud (a router-catalog record)
         self._max_execution_time: Optional[float] = 5000
         self._cloud: Optional['CloudConnection'] = None
         self._network: Optional['LimitrNetwork'] = None
@@ -213,6 +215,26 @@ class Limitr:
     # ------------------------------------------------------------------------------------------------------------
     # Policy
     # ------------------------------------------------------------------------------------------------------------
+
+    def _apply_router_catalog(self, doc: Optional[Doc] = None) -> None:
+        """
+        Give the router module in `doc` the live catalog Limitr Cloud sent, if any (LimitrRouter.set_catalog). The
+        router module's setup calls it, so a document Cloud replaces gets it too. One that doesn't check out is
+        logged, and the catalog before it stays.
+        """
+        if self._router_catalog is _NO_CATALOG:
+            return
+        try:
+            (doc or self.doc).call('LimitrRouter.set_catalog', [self._router_catalog])
+        except Exception as error:   # noqa: BLE001 - logged; the catalog before it stays
+            log.error("Limitr Cloud's router catalog wasn't applied: %s", error)
+
+    def _cloud_router_catalog(self, record: Dict[str, Any]) -> None:
+        """A router-catalog record from Limitr Cloud: prices and models without a release (None clears it)."""
+        with self._using():
+            self._router_catalog = record.get('catalog')
+            if 'LimitrRouter' in self._modules:
+                self._apply_router_catalog()
 
     def module(self, name: str, data: bytes, setup: Optional[Callable[[Doc], None]] = None) -> None:
         """
@@ -285,7 +307,7 @@ class Limitr:
         return network
 
     def router(self, keys: Optional[Dict[str, str]] = None, hosts: Optional[Dict[str, List[str]]] = None,
-               providers: Optional[Dict[str, Dict[str, Any]]] = None, customer: Optional[str] = None,
+               providers: Optional[Dict[str, Any]] = None, customer: Optional[str] = None,
                feature: Optional[str] = None, request_keys: bool = True, timeout: Optional[float] = 600) -> 'LimitrRouter':
         """
         Limitr Router: the model calls your app makes, under this policy's router (policy.router: its hooks reserve,
@@ -296,8 +318,11 @@ class Limitr:
         `keys` are provider keys by provider (Ex. {'anthropic': os.environ['ANTHROPIC_API_KEY']}): used, never read,
         and sent only to the provider's hosts (the catalog's, or `hosts`: Ex. {'openai': ['llm-proxy.internal']}).
         `providers` are provider settings over the catalog's, for `chat` and `stream` (Ex. {'ollama': {'url':
-        'http://10.0.0.5:11434/v1'}}); a provider SDK's requests go where the SDK sends them, priced as the provider at
-        that host. `customer` and `feature` say who calls are for when a call doesn't. With `request_keys` (the
+        'http://10.0.0.5:11434/v1'}}), or a provider the catalog doesn't have (with its `adapter`); or a model of your
+        own: a function that takes the call (a dict: `model`, `stream`, `request`) and yields its events (`{'type':
+        'text', 'text': ..}`, then `{'type': 'usage', 'usage': {'input': .., 'output': ..}}` and `{'type': 'stop',
+        'stop': 'end'}`), or settings with it as `run`; price its models in the policy's `router.catalog`. A provider
+        SDK's requests go where the SDK sends them, priced as the provider at that host. `customer` and `feature` say who calls are for when a call doesn't. With `request_keys` (the
         default), a provider SDK's own key, carried by its request, is used (for that host only) when `keys` has none
         for that provider. `timeout` is the longest one router call may run, in seconds (None for no
         limit). Each router has its own defaults; they share the policy.

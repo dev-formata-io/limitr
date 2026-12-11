@@ -76,6 +76,7 @@ which requests are priced as it), `key` (the secret's name), and `models` with p
 checked against the provider's `source` on the date in `checked`. Adding a provider is a file and an import line;
 adding a model or changing a price is a few lines (an announced change goes in the model's `changes`, from its date).
 The SDKs read the catalog from the module (`router.catalog()`), and never keep provider details of their own.
+`src/router/catalog/README.md` is the guide for contributors (a template, and what the tests check).
 
 ## Every change
 

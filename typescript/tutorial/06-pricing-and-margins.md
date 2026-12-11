@@ -46,7 +46,7 @@ await limitr.ensureCustomer('ada');
 
 limitr.addHandler('margin', (name, value) => {
     if (name !== 'meter-overage') return;
-    const { entitlement, meter } = JSON.parse(value as string);
+    const { entitlement, meter } = value;
     const margin = (meter.price_diff - meter.overhead_diff).toFixed(4);
     const charged = meter.price_diff.toFixed(4);
     const cost = meter.overhead_diff.toFixed(4);

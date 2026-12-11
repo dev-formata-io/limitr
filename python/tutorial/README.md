@@ -32,7 +32,8 @@ tests, so what each chapter says it prints is what it prints. The same book in T
 15. [Feature flags and custom deals](15-feature-flags.md): rollouts, kill switches, and giving or taking features per customer
 
 Then the [Limitr Network](network/README.md) track: seven chapters on services that sell to agents and to each
-other, paid with signed vouchers instead of API keys.
+other, paid with signed vouchers instead of API keys. And the [Limitr Router](router/README.md) track: the model calls
+your app makes, under your policy (budgets, rate limits, model tiers, and your own models), in eight short programs.
 
 The policy reference, every engine function, and every event are in the [Limitr skill](../../skill/limitr), which
 is written for people and AI coding agents alike.

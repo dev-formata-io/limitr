@@ -36,9 +36,8 @@ const agent = await Limitr.new('policy: {}');
 const network = await agent.network({ name: 'support_agent' });
 
 // Every response comes with a receipt signed by the service.
-agent.addHandler('receipts', (key, value) => {
+agent.addHandler('receipts', (key, receipt) => {
     if (key !== 'network-receipt') return;
-    const receipt = JSON.parse(value as string);
     console.log(`  receipt: cost ${receipt.cost}, spent ${receipt.spent}, ${receipt.remaining} left`);
 });
 

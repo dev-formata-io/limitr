@@ -274,6 +274,7 @@ async fn unknown_models() {
     try { await policy.router.chat(request); }
     catch (error: map) { refused = error; }
     assert(refused?.get('message').contains("isn't in the catalog"), refused);
+    assert(refused?.get('message').contains("router.catalog, at providers.anthropic.models.claude-unreleased.prices"), 'and says where its price goes');
 
     policy.router.unknown = 'price';
     policy.router.unknown_prices = new { input: 1, output: 2 } on policy.router;
@@ -581,6 +582,11 @@ fn prices_and_plans_are_checked() {
     assert_not(<Router>.check(policy), 'a catalog model with no input price');
     assert(<LimitrValidation>.error_message.contains('anthropic/claude-x'), <LimitrValidation>.error_message);
     policy.router.catalog.providers.anthropic.models.get('claude-x').prices.input = 1;
+    assert(<Router>.check(policy), <LimitrValidation>.error_message);
+    policy.router.catalog.providers.anthropic.models.get('claude-x').prices.cache_reed = 0.1;
+    assert_not(<Router>.check(policy), 'a price the router does not know (a typo)');
+    assert(<LimitrValidation>.error_message.contains("a price 'cache_reed' the router doesn't know"), <LimitrValidation>.error_message);
+    policy.router.catalog.providers.anthropic.models.get('claude-x').prices.remove('cache_reed');
     assert(<Router>.check(policy), <LimitrValidation>.error_message);
     policy.router.vendor_plan = 'vendr';
     assert_not(<Router>.check(policy), 'a vendor plan the policy does not have');

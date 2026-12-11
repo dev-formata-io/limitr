@@ -4,90 +4,11 @@
 // provider in the catalog, so a new provider file is tested here without a new test. The Python SDK has the same
 // tests (python/tests/test_router.py). Run: npm test
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { Limitr } from '@formata/limitr';
+import { Limitr, LimitrRouterError } from '@formata/limitr';
+import { fakeAPI } from './fake-api.mjs';
 
-/**
- * A stand-in provider API: Anthropic Messages, OpenAI Responses and Chat Completions (whole or streamed), and Gemini
- * generateContent, each answering `text` with the usage given. Records each request (path, key, and body).
- */
-function fakeAPI({ input = 1000, output = 100, text = 'Hello there', fail = null } = {}) {
-    const requests = [];
-    const words = text.split(/(?<= )/);
-    const server = http.createServer((req, res) => {
-        let body = '';
-        req.on('data', (chunk) => body += chunk);
-        req.on('end', () => {
-            const params = JSON.parse(body || '{}');
-            const key = req.headers['x-api-key'] ?? req.headers['x-goog-api-key'] ?? req.headers['authorization']?.replace(/^Bearer /, '');
-            requests.push({ path: req.url, key, params });
-            const json = (value, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
-            if (fail) return json({ type: 'error', error: { type: 'rate_limit_error', message: fail } }, 429);
-            const sse = () => res.writeHead(200, { 'content-type': 'text/event-stream' });
-            const send = (event, data) => res.write(`${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
-
-            if (req.url.endsWith('/v1/messages')) {
-                const usage = { input_tokens: input, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
-                const message = { id: 'msg_1', type: 'message', role: 'assistant', model: params.model, content: [{ type: 'text', text }],
-                    stop_reason: 'end_turn', stop_sequence: null, usage };
-                if (!params.stream) return json(message);
-                sse();
-                send('message_start', { type: 'message_start', message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } });
-                send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
-                for (const word of words) send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: word } });
-                send('content_block_stop', { type: 'content_block_stop', index: 0 });
-                send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: output } });
-                send('message_stop', { type: 'message_stop' });
-                return res.end();
-            }
-            if (req.url.endsWith('/responses')) {
-                const item = { id: 'msg_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] };
-                const usage = { input_tokens: input, input_tokens_details: { cached_tokens: 0 }, output_tokens: output,
-                    output_tokens_details: { reasoning_tokens: 0 }, total_tokens: input + output };
-                const response = { id: 'resp_1', object: 'response', created_at: 1796400000, status: 'completed', model: params.model,
-                    output: [item], usage, error: null, incomplete_details: null };
-                if (!params.stream) return json(response);
-                sse();
-                let n = 0;
-                const event = (type, data) => send(type, { type, ...data, sequence_number: n++ });
-                event('response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } });
-                event('response.output_item.added', { output_index: 0, item: { ...item, status: 'in_progress', content: [] } });
-                event('response.content_part.added', { item_id: 'msg_1', output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
-                for (const word of words) event('response.output_text.delta', { item_id: 'msg_1', output_index: 0, content_index: 0, delta: word, logprobs: [] });
-                event('response.output_text.done', { item_id: 'msg_1', output_index: 0, content_index: 0, text, logprobs: [] });
-                event('response.output_item.done', { output_index: 0, item });
-                event('response.completed', { response });
-                return res.end();
-            }
-            if (req.url.endsWith('/chat/completions')) {
-                const usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, prompt_tokens_details: { cached_tokens: 0 } };
-                const base = { id: 'chatcmpl_1', created: 1796400000, model: params.model };
-                if (!params.stream) {
-                    return json({ ...base, object: 'chat.completion', usage,
-                        choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }] });
-                }
-                sse();
-                const chunk = (choices, more = {}) => send(null, { ...base, object: 'chat.completion.chunk', choices, ...more });
-                for (const word of words) chunk([{ index: 0, delta: { role: 'assistant', content: word }, finish_reason: null }]);
-                chunk([{ index: 0, delta: {}, finish_reason: 'stop' }]);
-                chunk([], { usage });
-                send(null, '[DONE]');
-                return res.end();
-            }
-            if (/\/models\/[^/]+:generateContent$/.test(req.url.split('?')[0])) {
-                return json({ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP', index: 0 }],
-                    usageMetadata: { promptTokenCount: input, candidatesTokenCount: output, totalTokenCount: input + output } });
-            }
-            res.writeHead(404).end();
-        });
-    });
-    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
-        const host = `127.0.0.1:${server.address().port}`;
-        resolve({ requests, host, url: `http://${host}`, close: () => server.close() });
-    }));
-}
 
 /** No hooks: every call is allowed and priced (and a model the catalog doesn't have, at a stand-in price). */
 const OPEN = `policy: { plans: { free: { default: true, entitlements: {} } }
@@ -152,7 +73,7 @@ async function setup(source, customers, init = {}) {
     for (const id of customers) await policy.ensureCustomer(id);
     const events = [];
     policy.addHandler('test', (name, value) => {
-        if (name === 'router-call') events.push(typeof value === 'string' ? JSON.parse(value) : value);
+        if (name === 'router-call') events.push(value);
     });
     const router = await policy.router(init);
     return { policy, router, events };
@@ -579,12 +500,201 @@ await test("x-limitr-meta through each SDK: max_cost caps the output, tags reach
     }
 });
 
+await test("a budget by the minute is each SDK's rate limit error with retry-after; one by the month, its permission error with retry-after", async () => {
+    for (const [reset, sdkError, message, longest] of [
+        ['reset_inc: 1min', 'RateLimitError', /spending too fast/, 60],
+        ["reset_sch: 'monthly'", 'PermissionDeniedError', /out of budget/, 31 * 86400],
+    ]) {
+        const BY = `policy: {
+            plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 0.0001, resets: true, ${reset} } } } } }
+            router: { budget: 'spend' }
+        }`;
+        for (const [adapter, provider, model] of [
+            ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
+            ['openai', 'openai', 'gpt-6.2-sol'],
+            ['openai_chat', 'openai', 'gpt-6.2-sol'],
+        ]) {
+            const sdk = adapter === 'anthropic' ? Anthropic : OpenAI;
+            const api = await fakeAPI({ input: 10, output: 5 });
+            const { policy, router } = await setup(BY, ['acme'], { hosts: { [provider]: [api.host] } });
+            await policy.allow('acme', 'spend', 0.0001);
+            await assert.rejects(call(adapter, base(adapter, api.url), router, model), (error) => {
+                assert.ok(error instanceof sdk[sdkError], `${adapter}: a ${error?.constructor?.name}`);
+                assert.match(error.message, message);
+                const wait = Number(error.headers?.get?.('retry-after') ?? error.headers?.['retry-after']);
+                assert.ok(wait > 0 && wait <= longest, `${adapter}: retry-after (${wait})`);
+                return true;
+            });
+            assert.equal(api.requests.length, 0, `${adapter}: never sent`);
+            api.close();
+        }
+    }
+});
+
+await test('a model of your own: a function is a provider, priced from the policy\'s catalog and held to its budget, whole and streamed', async () => {
+    const OWN = `policy: {
+        plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
+        router: {
+            budget: 'spend'
+            catalog: { providers: { mine: { models: { v1: { label: 'Mine v1', context: 8000, prices: { input: 1, output: 2 } } } } } }
+        }
+    }`;
+    const calls = [];
+    async function* mine(call) {
+        calls.push(call);
+        yield { type: 'text', text: 'Hello from ' };
+        yield { type: 'text', text: call.model };
+        yield { type: 'usage', usage: { input: 10, output: 5 } };
+        yield { type: 'stop', stop: 'end' };
+    }
+    const { policy, router, events } = await setup(OWN, ['acme'], { providers: { mine }, customer: 'acme' });
+    const request = { model: 'mine/v1', max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }] };
+    assert.equal((await router.chat(request)).text, 'Hello from v1');
+    assert.equal(calls[0].model, 'v1');
+    assert.equal(calls[0].request.max_tokens, 50, 'the call as the hooks left it');
+    assert.equal(calls[0].request.messages[0].content[0]?.text ?? calls[0].request.messages[0].content, 'Hi');
+    assert.equal(round(events[0].cost), round((10 * 1 + 5 * 2) / 1e6), 'priced from the policy\'s catalog');
+    assert.equal(round(await policy.value('acme', 'spend')), round(events[0].cost), 'and settled on the budget');
+    let text = '';
+    for await (const event of router.stream(request)) if (event.type === 'text') text += event.text;
+    assert.equal(text, 'Hello from v1');
+    assert.equal(calls[1].stream, true);
+    assert.equal(events.length, 2);
+
+    // the settings form, and a model with no price
+    const other = await policy.router({ providers: { mine: { run: mine } }, customer: 'acme' });
+    assert.equal((await other.chat(request)).text, 'Hello from v1');
+    await assert.rejects(other.chat({ ...request, model: 'mine/v2' }), (error) => {
+        assert.match(String(error?.message ?? error), /price it in the policy's router\.catalog, at providers\.mine\.models\.v2\.prices/);
+        return true;
+    });
+    assert.equal(calls.length, 3, 'the unpriced call never ran');
+
+    // an error event worth trying again is retried, like any provider's
+    let tries = 0;
+    async function* flaky() {
+        tries++;
+        if (tries === 1) { yield { type: 'error', error: { kind: 'overloaded', message: 'busy', retry: true } }; return; }
+        yield { type: 'text', text: 'ok' };
+        yield { type: 'usage', usage: { input: 1, output: 1 } };
+        yield { type: 'stop', stop: 'end' };
+    }
+    const retried = await policy.router({ providers: { mine: flaky }, customer: 'acme' });
+    const before = events.length;
+    assert.equal((await retried.chat(request)).text, 'ok');
+    assert.equal(tries, 2);
+    assert.deepEqual(events.slice(before).map((event) => event.outcome), ['error', 'ok']);
+});
+
+await test("a provider the catalog doesn't have, in a format it knows: its settings and catalog entry, for chat and its SDK", async () => {
+    const api = await fakeAPI({ input: 10, output: 5 });
+    const ACME = `policy: {
+        plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
+        router: {
+            budget: 'spend'
+            catalog: { providers: { acme: { adapter: 'openai_chat', hosts: ['${api.host}'], key: 'acme',
+                models: { 'acme-1': { label: 'Acme 1', context: 32000, prices: { input: 3, output: 6 } } } } } }
+        }
+    }`;
+    const { router, events } = await setup(ACME, ['acme'], {
+        providers: { acme: { url: base('openai_chat', api.url) } }, keys: { acme: 'sk-acme' }, customer: 'acme',
+    });
+    assert.equal((await router.chat({ model: 'acme/acme-1', max_tokens: 50, messages: [{ role: 'user', content: 'Hi' }] })).text, 'Hello there');
+    assert.equal(api.requests[0].key, 'sk-acme', "the router's key for it went to its host");
+    assert.equal(round(events[0].cost), round((10 * 3 + 5 * 6) / 1e6), 'priced from its catalog entry');
+
+    // its SDK (OpenAI's, at its host) is priced as it too
+    await call('openai_chat', base('openai_chat', api.url), router, 'acme-1');
+    assert.equal(events[1].provider, 'acme');
+    assert.equal(round(events[1].cost), round((10 * 3 + 5 * 6) / 1e6));
+    api.close();
+});
+
+await test('a router catalog from Limitr Cloud prices models without a release, and one that came first applies when the router is made', async () => {
+    const record = (catalog) => ({ data: JSON.stringify({ type: 'router-catalog', catalog }) });
+    const catalog = { version: '1.0.0', providers: { anthropic: { models: {
+        'claude-next': { label: 'Next', context: 1000000, prices: { input: 4, output: 20 } } } } } };
+    const { policy, router } = await setup(BUDGET, ['acme']);
+    assert.equal((await router.catalog()).anthropic.models['claude-next'], undefined);
+    await policy.cloudMessageReceived(record(catalog));   // as it comes over the Cloud connection
+    assert.deepEqual((await router.catalog()).anthropic.models['claude-next'].prices, { input: 4, output: 20 });
+    const logged = console.error;
+    console.error = () => {};
+    await policy.cloudMessageReceived(record({ version: '2.0.0', providers: {} }));   // doesn't check out
+    console.error = logged;
+    assert.ok((await router.catalog()).anthropic.models['claude-next'], 'the catalog before it stays');
+    await policy.cloudMessageReceived(record(null));
+    assert.equal((await router.catalog()).anthropic.models['claude-next'], undefined, 'cleared');
+
+    const first = await Limitr.new(BUDGET);
+    await first.cloudMessageReceived(record(catalog));
+    assert.ok((await (await first.router()).catalog()).anthropic.models['claude-next'], 'applied when the router is made');
+});
+
+await test("chat and stream throw a LimitrRouterError: a refusal's kind, message and retryAfter, and a model's error", async () => {
+    const PER_MINUTE = `policy: {
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1min } } } } }
+        credits: { request: { label: 'Request' } }
+        router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    }`;
+    async function* mine(call) {
+        if (call.request.messages[0].content[0]?.text === 'fail' || call.request.messages[0].content === 'fail') {
+            yield { type: 'error', error: { kind: 'bad_request', message: 'no thanks', retry: false } };
+            return;
+        }
+        yield { type: 'text', text: 'ok' };
+        yield { type: 'usage', usage: { input: 1, output: 1 } };
+        yield { type: 'stop', stop: 'end' };
+    }
+    const { router } = await setup(PER_MINUTE, ['acme'], { providers: { mine }, customer: 'acme' });
+    const request = (content) => ({ model: 'mine/v1', messages: [{ role: 'user', content }] });
+    await assert.rejects(router.chat(request('fail')), (error) => {
+        assert.ok(error instanceof LimitrRouterError, `a ${error?.constructor?.name}`);
+        assert.equal(error.kind, 'bad_request');
+        assert.equal(error.message, 'no thanks');
+        return true;
+    });
+    await assert.rejects(router.chat(request('Hi')), (error) => {
+        assert.ok(error instanceof LimitrRouterError, `a ${error?.constructor?.name}`);
+        assert.equal(error.kind, 'denied');
+        assert.equal(error.message, 'too many requests');
+        assert.ok(error.retryAfter > 0 && error.retryAfter <= 60, `retryAfter ${error.retryAfter}`);
+        return true;
+    });
+    await assert.rejects((async () => { for await (const _ of router.stream(request('Hi'))) { /* refused */ } })(), (error) => {
+        assert.ok(error instanceof LimitrRouterError);
+        assert.equal(error.kind, 'denied');
+        return true;
+    });
+});
+
+await test("event handlers get plain objects, and code written for JSON text still works (deprecated)", async () => {
+    const policy = await Limitr.new(`policy: {
+        credits: { request: { label: 'Request' } }
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 1, mode: 'soft' } } } } }
+    }`);
+    await policy.ensureCustomer('acme');
+    const seen = [];
+    policy.addHandler('objects', (name, value) => { if (name === 'meter-overage') seen.push(value); });
+    policy.addHandler('legacy', (name, value) => { if (name === 'meter-overage') seen.push(JSON.parse(value)); });
+    await policy.allow('acme', 'calls', 2);
+    assert.equal(seen.length, 2);
+    const [event, parsed] = seen;
+    assert.equal(Object.getPrototypeOf(event), Object.prototype, 'a plain object');
+    assert.equal(event.customer.id, 'acme');
+    assert.equal(event.entitlement, 'calls');
+    assert.deepEqual(parsed, JSON.parse(JSON.stringify(event)), 'JSON.parse(value) gives the same fields');
+    assert.ok(!Object.keys(event).includes('toString'), 'toString is hidden: spreading or JSON.stringify are unaffected');
+    assert.ok(!JSON.stringify(event).includes('toString'), 'and not in its JSON');
+});
+
 await test('two routers on one policy keep their own defaults', async () => {
     const api = await fakeAPI();
     const policy = await Limitr.new(OPEN);
     policy.doc.allowPrivateNetwork();
     for (const id of ['acme', 'beta']) await policy.ensureCustomer(id);
     const customers = [];
+    // written as for 0.8 (events as JSON text): an event's toString() gives its JSON, so this still works until 1.0
     policy.addHandler('test', (name, value) => { if (name === 'router-call') customers.push(JSON.parse(value).customer); });
     const config = { keys: { anthropic: 'sk-router' }, providers: { anthropic: { url: api.url } }, hosts: { anthropic: [api.host] } };
     const [first, second] = [await policy.router({ ...config, customer: 'acme' }), await policy.router({ ...config, customer: 'beta' })];

@@ -57,6 +57,11 @@ Router: {
     /// Prototype-only constant - reference as <Router>.DEFAULT. Who a call is for when nothing (not even `customer`)
     /// names anyone: made on the policy's default plan the first time a call needs it.
     const str DEFAULT: 'default';
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.RETRY_WINDOW. The longest wait a used-up limit is refused as a
+    /// rate limit for (a 429 with `retry-after`, which a provider's SDK waits out and retries on its own); past it, the
+    /// refusal is a permission error (a 403) that still says when to try again, for the app to decide.
+    const RETRY_WINDOW: 60s;
 
     /// Who a call is for when nothing names anyone.
     str customer: null
@@ -145,6 +150,22 @@ Router: {
     obj input_estimates: null
 
     #[no-export]
+    /// The live catalog (Ex. from Limitr Cloud, see LimitrRouter.set_catalog), read between `catalog` and the bundled
+    /// one. An update keeps it.
+    obj live: null
+
+    /// Set the live catalog: a catalog object (checked first: false with <LimitrValidation>.error_message, and the
+    /// catalog stays as it was), or null to clear it.
+    fn set_live(catalog: obj) -> bool {
+        if (!<Router>.check_catalog(catalog, 'The live catalog')) return false;
+        const old = self.live;
+        if (catalog != null) catalog.move(self);
+        self.live = catalog;
+        if (old != null) drop(old);
+        true
+    }
+
+    #[no-export]
     /// Routers an update replaced while their calls were open: each finishes its calls under its own hooks, and is
     /// dropped at a later update once they're done.
     list retired: null
@@ -194,18 +215,7 @@ Router: {
         if (router.vendor_plan != null && policy.plan(router.vendor_plan, default = false) == null) {
             return <LimitrValidation>.error(`The router's vendor_plan '${router.vendor_plan}' isn't a plan in the policy`);
         }
-        const catalog = router.catalog;
-        if (catalog?.version != null && !<Router>.reads(catalog.version)) {
-            const reads = <Router>.bundled().version.major();
-            return <LimitrValidation>.error(`The router's catalog is version ${catalog.version}; this router reads ${reads}.x`);
-        }
-        for (const (provider, entry) in catalog?.providers?.fields() ?? []) {
-            for (const (id, model) in entry?.models?.fields() ?? []) {
-                if (!<Router>.priced(model?.prices)) {
-                    return <LimitrValidation>.error(`The router's catalog model '${provider}/${id}' needs prices with input and output`);
-                }
-            }
-        }
+        if (!<Router>.check_catalog(router.catalog, "The router's catalog")) return false;
         for (const field in ['requests', 'parallel', 'tokens', 'input_tokens', 'output_tokens', 'budget']) {
             const missing = <Router>.unnamed(policy, router.get(field));
             if (missing != null) {
@@ -269,6 +279,33 @@ Router: {
 
 
     #[static]
+    /// Whether a catalog (`what`: Ex. "The router's catalog") checks out: a version this router reads, and every
+    /// model priced with input and output, by price names the router knows. False with <LimitrValidation>.error_message.
+    fn check_catalog(catalog: unknown, what: str) -> bool {
+        if (catalog == null) return true;
+        if (typeof catalog != 'obj') return <LimitrValidation>.error(`${what} must be an object`);
+        if (catalog.version != null && !<Router>.reads(catalog.version)) {
+            const reads = <Router>.bundled().version.major();
+            return <LimitrValidation>.error(`${what} is version ${catalog.version}; this router reads ${reads}.x`);
+        }
+        const kinds = ['input', 'output', 'cache_read', 'cache_write', 'cache_write_1h', 'cache_write_12h'];
+        for (const (provider, entry) in catalog.providers?.fields() ?? []) {
+            for (const (id, model) in entry?.models?.fields() ?? []) {
+                if (!<Router>.priced(model?.prices)) {
+                    return <LimitrValidation>.error(`${what} model '${provider}/${id}' needs prices with input and output`);
+                }
+                for (const (kind, _) in model.prices.fields()) {
+                    if (!kinds.contains(kind)) {
+                        return <LimitrValidation>.error(`${what} model '${provider}/${id}' has a price '${kind}' the router doesn't know (one of ${kinds.join(', ')})`);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+
+    #[static]
     /// Take a new version of the policy's router (Ex. from a published policy): its settings and hooks come from
     /// `updated`, and the Ai this policy runs calls on and the hosts the app gave stay. An update that doesn't check
     /// out changes nothing (false, with <LimitrValidation>.error_message): the router keeps working as it was.
@@ -278,6 +315,11 @@ Router: {
         if (ai != null) ai.move(updated);
         updated.ai = ai;
         updated.hosts = policy.router?.hosts;
+        const live = policy.router?.live;
+        if (live != null) {
+            live.move(updated);
+            updated.live = live;
+        }
         const learned = policy.router?.input_estimates;
         if (learned != null) {
             learned.move(updated);
@@ -321,8 +363,9 @@ Router: {
     fn policy() -> obj { <LimitrValidation>.get_policy(self) }
 
 
-    /// The catalogs this router reads, in order: the policy's (`catalog`), then the bundled one.
-    fn catalogs() -> list { [self.catalog, <Router>.bundled()] }
+    /// The catalogs this router reads, in order: the policy's (`catalog`), the live one (Ex. from Limitr Cloud), then
+    /// the bundled one.
+    fn catalogs() -> list { [self.catalog, self.live, <Router>.bundled()] }
 
 
     /// The catalogs' entries for a provider, the policy's first (a policy's entry may only change some of it).
@@ -614,7 +657,10 @@ Router: {
         const priced = self.unknown == 'price' || (self.unknown == 'reported' && (reported || self.unknown_prices != null));
         if (!priced) {
             const why = self.unknown == 'reported' ? `, and '${call.provider}' doesn't report what a call costs` : '';
-            return `the model '${call.model}' on '${call.provider}' isn't in the catalog${why}`;
+            const fix = call.provider.starts_with('unknown-')
+                ? " (its host isn't a catalog provider's: add the provider, with its hosts and models, to the policy's router.catalog, or set router.unknown)"
+                : ` (price it in the policy's router.catalog, at providers.${call.provider}.models.${call.model}.prices, or set router.unknown)`;
+            return `the model '${call.model}' on '${call.provider}' isn't in the catalog${why}${fix}`;
         }
         call.entry = new { unknown: true, reported, prices: self.unknown_prices } on call;
         null
@@ -912,13 +958,16 @@ Router: {
     }
 
     #[static]
-    /// A refusal for an entitlement that's used up: a rate limit (`retry_after` until it resets) when it resets, else
-    /// `quota`, a permission error.
+    /// A refusal for an entitlement that's used up: `message` as a rate limit when it resets within `RETRY_WINDOW`
+    /// (a 429 with `retry_after`, which the SDK waits out), `quota` with `retry_after` when it resets later (a 403 the
+    /// app decides on), and `quota` alone when it doesn't reset.
     fn period_refusal(call: obj, entitlement: str, message: str, quota: str) -> unknown {
         const resets = call.policy.resets(call.customer, entitlement);
         if (resets == null) return quota;
         const wait = resets - Time::now();
-        {'message': message, 'retry_after': max(1, Num::ceil(wait as s) as int), 'kind': 'rate_limit'}
+        const retry_after = max(1, Num::ceil(wait as s) as int);
+        if (wait > <Router>.RETRY_WINDOW) return {'message': quota, 'retry_after': retry_after};
+        {'message': message, 'retry_after': retry_after, 'kind': 'rate_limit'}
     }
 
     /// Give back the request a refused call counted (it was never sent).
@@ -1037,7 +1086,7 @@ Router: {
         const credit = policy.limit_obj(call.customer, entitlement)?.credit;
         const usd_left = policy.credit_exchange(credit, 'usd', left);
         if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
-        if (!self.trim(call, call.tokens_for(usd_left))) return 'out of budget';
+        if (!self.trim(call, call.tokens_for(usd_left))) return <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget');
 
         const context = self.call_context(call);
         context.output = call.max_tokens();
@@ -1058,7 +1107,7 @@ Router: {
                 if (worst <= room) hold = policy.reserve(call.customer, entitlement, min(amount, worst), context);
             }
         }
-        if (hold == null) return 'out of budget';
+        if (hold == null) return <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget');
         call.data.insert('budget_hold', hold);
         null
     }

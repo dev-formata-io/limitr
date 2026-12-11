@@ -129,6 +129,14 @@ Limitr TestSchedulesPolicy: {
         assert_eq(<Limitr>.reset_period_start(at('2027-03-15'), 'semiannual:8-31'), start('2027-02-28'));
         // the other schedules are Time::start_of_period's
         assert_eq(<Limitr>.reset_period_start(at('2027-03-15'), 'quarterly:1'), start('2027-01-01'));
+        // a schedule named alone starts at the beginning
+        assert_eq(<Limitr>.reset_period_start(at('2027-03-15'), 'monthly'), start('2027-03-01'));
+        assert_eq(<Limitr>.reset_period_start(at('2027-03-17'), 'weekly'), start('2027-03-15'));
+        assert_eq(<Limitr>.reset_period_start(at('2027-05-15'), 'quarterly'), start('2027-04-01'));
+        assert_eq(<Limitr>.reset_period_start(at('2027-05-15'), 'yearly'), start('2027-01-01'));
+        assert_eq(<Limitr>.reset_period_start(at('2027-09-15'), 'semiannual'), start('2027-07-01'));
+        assert_eq(self.next_period_start(at('2027-03-15'), 'monthly'), start('2027-04-01'));
+        assert_eq(self.next_period_start(at('2027-03-15'), 'quarterly'), start('2027-04-01'));
         // the next reset is the next half
         assert_eq(self.next_period_start(at('2027-03-15'), 'semiannual:1-1'), start('2027-07-01'));
         assert_eq(self.next_period_start(at('2027-09-15'), 'semiannual:1-1'), start('2028-01-01'));

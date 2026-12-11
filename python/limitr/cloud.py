@@ -47,7 +47,7 @@ log = logging.getLogger('limitr')
 
 # What this SDK can take from Limitr Cloud, sent in hello. 'policy-source': Cloud sends the policy only, and this SDK
 # keeps the engine it ships with. 'meter-seq': meter messages are numbered and confirmed (see _number_meter_message).
-CLOUD_ACCEPTS = ['policy-source', 'meter-seq']
+CLOUD_ACCEPTS = ['policy-source', 'meter-seq', 'router-catalog']
 
 PING_S = 20.0                       # how often the keeper pings (and reconnects a dropped connection)
 METER_PENDING_S = 5 * 60.0          # how long an unconfirmed meter change is added back onto a customer from Cloud
@@ -597,6 +597,8 @@ class CloudConnection:
             limitr._emit('topup-purchase-failed', record)
         elif kind == 'policy-source':
             limitr._cloud_policy_source(record)
+        elif kind == 'router-catalog':
+            limitr._cloud_router_catalog(record)
         elif kind in ('hello', 'network-operator'):
             self._received_now(data)
         elif kind == 'sdk-unsupported':

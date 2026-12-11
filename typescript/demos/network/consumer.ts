@@ -28,9 +28,8 @@ const agent = await Limitr.new('policy: {}');
 const network = await agent.network({ name: 'demo_agent' }); // a new identity for this run
 
 // Every call comes back with a receipt signed by the provider: what this voucher has spent, and what's left.
-agent.addHandler('spend', (key, value) => {
+agent.addHandler('spend', (key, receipt) => {
     if (key === 'network-receipt') {
-        const receipt = JSON.parse(value as string);
         console.log(`  receipt from ${receipt.label}: spent ${receipt.spent}, ${receipt.remaining} left`);
     }
 });

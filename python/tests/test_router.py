@@ -657,6 +657,140 @@ def test_x_limitr_meta_through_each_sdk_caps_by_max_cost_tags_the_event_and_refu
         api.close()
 
 
+@needs_sdks
+def test_a_budget_by_the_minute_is_each_sdks_rate_limit_error_and_by_the_month_its_permission_error():
+    for reset, error_name, message, longest in [('reset_inc: 1min', 'RateLimitError', 'spending too fast', 60),
+                                                ("reset_sch: 'monthly'", 'PermissionDeniedError', 'out of budget', 31 * 86400)]:
+        by = ("policy: { plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', "
+              "value: 0.0001, resets: true, " + reset + " } } } } } router: { budget: 'spend' } }")
+        for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
+                                         ('openai', 'openai', 'gpt-6.2-sol'),
+                                         ('openai_chat', 'openai', 'gpt-6.2-sol')]:
+            api = FakeAPI(input_tokens=10, output_tokens=5)
+            policy, router, _ = setup(by, ['acme'], hosts={provider: [api.host]})
+            policy.allow('acme', 'spend', 0.0001)
+            sdk = anthropic if adapter == 'anthropic' else openai
+            with pytest.raises(getattr(sdk, error_name), match=message) as caught:
+                call(adapter, base(adapter, api.url), router, model)
+            wait = float(caught.value.response.headers.get('retry-after'))
+            assert 0 < wait <= longest, f'{adapter}: retry-after {wait}'
+            assert api.requests == [], f'{adapter}: never sent'
+            api.close()
+
+
+def test_a_model_of_your_own_is_a_provider_priced_from_the_policys_catalog_and_held_to_its_budget():
+    own = """policy: {
+        plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
+        router: {
+            budget: 'spend'
+            catalog: { providers: { mine: { models: { v1: { label: 'Mine v1', context: 8000, prices: { input: 1, output: 2 } } } } } }
+        }
+    }"""
+    calls = []
+
+    def mine(call):
+        calls.append(call)
+        yield {'type': 'text', 'text': 'Hello from '}
+        yield {'type': 'text', 'text': call['model']}
+        yield {'type': 'usage', 'usage': {'input': 10, 'output': 5}}
+        yield {'type': 'stop', 'stop': 'end'}
+
+    policy, router, events = setup(own, ['acme'], providers={'mine': mine}, customer='acme')
+    request = {'model': 'mine/v1', 'max_tokens': 50, 'messages': [{'role': 'user', 'content': 'Hi'}]}
+    assert router.chat(request)['text'] == 'Hello from v1'
+    assert calls[0]['model'] == 'v1'
+    assert calls[0]['request']['max_tokens'] == 50, 'the call as the hooks left it'
+    assert round(events[0]['cost'], 9) == round((10 * 1 + 5 * 2) / 1e6, 9), "priced from the policy's catalog"
+    assert round(policy.value('acme', 'spend'), 9) == round(events[0]['cost'], 9), 'and settled on the budget'
+    assert ''.join(e['text'] for e in router.stream(request) if e['type'] == 'text') == 'Hello from v1'
+    assert calls[1]['stream'] is True
+    assert len(events) == 2
+
+    # the settings form, and a model with no price
+    other = policy.router(providers={'mine': {'run': mine}}, customer='acme')
+    assert other.chat(request)['text'] == 'Hello from v1'
+    with pytest.raises(Exception, match=r"price it in the policy's router\.catalog, at providers\.mine\.models\.v2\.prices"):
+        other.chat({**request, 'model': 'mine/v2'})
+    assert len(calls) == 3, 'the unpriced call never ran'
+
+    # an error event worth trying again is retried, like any provider's
+    tries = []
+
+    def flaky(call):
+        tries.append(call)
+        if len(tries) == 1:
+            yield {'type': 'error', 'error': {'kind': 'overloaded', 'message': 'busy', 'retry': True}}
+            return
+        yield {'type': 'text', 'text': 'ok'}
+        yield {'type': 'usage', 'usage': {'input': 1, 'output': 1}}
+        yield {'type': 'stop', 'stop': 'end'}
+
+    retried = policy.router(providers={'mine': flaky}, customer='acme')
+    before = len(events)
+    assert retried.chat(request)['text'] == 'ok'
+    assert len(tries) == 2
+    assert [e['outcome'] for e in events[before:]] == ['error', 'ok']
+
+
+@needs_sdks
+def test_a_provider_the_catalog_doesnt_have_in_a_format_it_knows_for_chat_and_its_sdk():
+    api = FakeAPI(input_tokens=10, output_tokens=5)
+    acme = """policy: {
+        plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
+        router: {
+            budget: 'spend'
+            catalog: { providers: { acme: { adapter: 'openai_chat', hosts: ['HOST'], key: 'acme',
+                models: { 'acme-1': { label: 'Acme 1', context: 32000, prices: { input: 3, output: 6 } } } } } }
+        }
+    }""".replace('HOST', api.host)
+    _, router, events = setup(acme, ['acme'], providers={'acme': {'url': base('openai_chat', api.url)}},
+                              keys={'acme': 'sk-acme'}, customer='acme')
+    request = {'model': 'acme/acme-1', 'max_tokens': 50, 'messages': [{'role': 'user', 'content': 'Hi'}]}
+    assert router.chat(request)['text'] == 'Hello there'
+    assert api.requests[0]['key'] == 'sk-acme', "the router's key for it went to its host"
+    assert round(events[0]['cost'], 9) == round((10 * 3 + 5 * 6) / 1e6, 9), 'priced from its catalog entry'
+    call('openai_chat', base('openai_chat', api.url), router, 'acme-1')
+    assert events[1]['provider'] == 'acme'
+    assert round(events[1]['cost'], 9) == round((10 * 3 + 5 * 6) / 1e6, 9)
+    api.close()
+
+
+def test_chat_and_stream_raise_a_limitr_router_error_with_a_refusals_kind_message_and_retry_after():
+    from limitr import LimitrRouterError
+    per_minute = """policy: {
+        plans: { free: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1min } } } } }
+        credits: { request: { label: 'Request' } }
+        router: { requests: 'calls', catalog: { providers: { mine: { models: { v1: { label: 'V1', context: 8000, prices: { input: 1, output: 2 } } } } } } }
+    }"""
+
+    def mine(call):
+        content = call['request']['messages'][0]['content']
+        text = content if isinstance(content, str) else content[0].get('text')
+        if text == 'fail':
+            yield {'type': 'error', 'error': {'kind': 'bad_request', 'message': 'no thanks', 'retry': False}}
+            return
+        yield {'type': 'text', 'text': 'ok'}
+        yield {'type': 'usage', 'usage': {'input': 1, 'output': 1}}
+        yield {'type': 'stop', 'stop': 'end'}
+
+    _, router, _ = setup(per_minute, ['acme'], providers={'mine': mine}, customer='acme')
+
+    def request(content):
+        return {'model': 'mine/v1', 'messages': [{'role': 'user', 'content': content}]}
+
+    with pytest.raises(LimitrRouterError) as failed:
+        router.chat(request('fail'))
+    assert failed.value.kind == 'bad_request' and str(failed.value) == 'no thanks'
+    with pytest.raises(LimitrRouterError) as refused:
+        router.chat(request('Hi'))
+    assert refused.value.kind == 'denied' and str(refused.value) == 'too many requests'
+    assert 0 < refused.value.retry_after <= 60
+    assert isinstance(refused.value, ValueError), 'still a ValueError'
+    with pytest.raises(LimitrRouterError) as streamed:
+        list(router.stream(request('Hi')))
+    assert streamed.value.kind == 'denied'
+
+
 def test_two_routers_on_one_policy_keep_their_own_defaults():
     api = FakeAPI()
     policy = Limitr(OPEN)

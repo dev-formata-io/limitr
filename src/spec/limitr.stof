@@ -73,9 +73,13 @@ Limitr: {
     /**
      * The start of the reset period holding `now` (UTC) for a calendar schedule: Time::start_of_period's schedules,
      * plus 'semiannual:M-D', twice a year on month M day D and six months later (Ex. 'semiannual:1-1' is Jan 1 and
-     * Jul 1; a day past a month's end is its last day). Null for a schedule it doesn't know.
+     * Jul 1; a day past a month's end is its last day). A schedule named alone starts at the beginning: 'monthly' is
+     * 'monthly:1', 'weekly' 'weekly:mon', 'quarterly' 'quarterly:1', 'yearly' and 'semiannual' ':1-1'. Null for a
+     * schedule it doesn't know.
      */
     fn reset_period_start(now: ms!, reset_sch: str) -> ms {
+        const bare = {'monthly': 'monthly:1', 'weekly': 'weekly:mon', 'quarterly': 'quarterly:1', 'yearly': 'yearly:1-1', 'semiannual': 'semiannual:1-1'};
+        reset_sch = bare.get(reset_sch) ?? reset_sch;
         if (!reset_sch.starts_with('semiannual')) return Time::start_of_period(now, reset_sch);
         const year = Time::start_of_period(now, reset_sch.replace('semiannual', 'yearly'));
         if (year == null) return year;
@@ -3128,7 +3132,7 @@ Limitr: {
         // Note: for nth_weekday schedules, returns null if the Nth occurrence
         // doesn't exist in the target month (e.g. 5th Tuesday in a short month).
         // Callers should handle null gracefully.
-        Time::start_of_period(next_ts, reset_sch)
+        <Limitr>.reset_period_start(next_ts, reset_sch)
     }
 
 

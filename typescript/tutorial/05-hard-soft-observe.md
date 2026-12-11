@@ -33,7 +33,7 @@ policy: {
 await limitr.ensureCustomer('ada');
 
 limitr.addHandler('log', (name, value) => {
-    const { overage, overage_price, meter } = JSON.parse(value as string);
+    const { overage, overage_price, meter } = value;
     if (name === 'meter-overage') {
         console.log(`  ${name}: ${overage} over, bill $${overage_price}`);
     }

@@ -15,7 +15,7 @@
 //
 
 
-import type { StofDoc } from "@formata/stof";
+import type { StofDoc, AiProvider } from "@formata/stof";
 import { toPlain } from "@formata/stof";
 import type { Limitr } from "./main.js";
 import { limitrRouter } from "./limitr.js";
@@ -39,10 +39,12 @@ export interface LimitrRouterInit {
 
     /**
      * Provider settings by name, over the catalog's (Ex. { ollama: { url: 'http://10.0.0.5:11434/v1' } }), or a
-     * provider the catalog doesn't have (with its `adapter`). For `chat` and `stream`; a provider SDK's requests go
-     * where the SDK sends them.
+     * provider the catalog doesn't have (with its `adapter`, Ex. { adapter: 'openai_chat', url, key }). Or a model of
+     * your own: a function that takes the call and gives its events (an async generator; see LimitrModel), or
+     * settings with it as `run`. Price its models in the policy's `router.catalog` (Ex. providers.mine.models.v1).
+     * For `chat` and `stream`; a provider SDK's requests go where the SDK sends them.
      */
-    providers?: Record<string, Record<string, unknown>>;
+    providers?: Record<string, Record<string, unknown> | LimitrModel>;
 
     /**
      * Who calls are for when a call doesn't say (below the x-limitr-customer header and a call's own options). With
@@ -64,6 +66,57 @@ export interface LimitrRouterInit {
      * stream and then each part of it. 10 minutes by default (the policy's own limit is for engine calls).
      */
     timeout?: number | null;
+}
+
+
+/**
+ * A model of your own for the router (Ex. a local model, a vendor's SDK, a company gateway): takes the call (`model`,
+ * `stream`, and `request` in the common format: `messages`, `system`, `max_tokens`, `tools`, ...) and gives its events
+ * as they arrive: `{ type: 'text', text }`, then `{ type: 'usage', usage: { input, output } }` and
+ * `{ type: 'stop', stop: 'end' }` (an error: `{ type: 'error', error: { kind, message, retry } }`). Calls to it go
+ * through the policy like any other.
+ */
+export type LimitrModel = AiProvider;
+
+
+/**
+ * A router call that failed or was refused (`chat` and `stream`): the AI package's error. `kind` says what happened:
+ * 'denied' for a refusal (the policy's, with its `reason`), 'rate_limit', 'overloaded', 'server', 'network',
+ * 'bad_request', 'auth', ..., and `retryAfter` (seconds) when it says when to try again.
+ */
+export class LimitrRouterError extends Error {
+    /** What happened (Ex. 'denied' for a refusal). */
+    readonly kind: string;
+    /** The provider's HTTP status, when it answered with one. */
+    readonly status?: number;
+    /** Whether trying again can help. */
+    readonly retry: boolean;
+    /** When to try again, in seconds, when the refusal or the provider said. */
+    readonly retryAfter?: number;
+    /** A refusal's reason as the policy gave it (a message, or `{ message, retry_after, kind }`). */
+    readonly reason?: unknown;
+    /** The error whole, as the AI package gave it. */
+    readonly detail: Record<string, unknown>;
+
+    constructor(detail: Record<string, unknown>) {
+        super(String(detail.message ?? detail.kind ?? 'the router call failed'));
+        this.name = 'LimitrRouterError';
+        this.detail = detail;
+        this.kind = String(detail.kind ?? 'server');
+        this.status = typeof detail.status === 'number' ? detail.status : undefined;
+        this.retry = detail.retry === true;
+        this.retryAfter = typeof detail.retry_after === 'number' ? detail.retry_after : undefined;
+        this.reason = detail.reason;
+    }
+}
+
+
+/** A router API answer (`{ <key> }` or `{ error }`): the value, or the error thrown as a LimitrRouterError. */
+function answered(answer: unknown, key: string): unknown {
+    const map = answer as Map<string, unknown>;
+    const error = map?.get?.('error');
+    if (error != null) throw new LimitrRouterError(toPlain(error) as Record<string, unknown>);
+    return map?.get?.(key);
 }
 
 
@@ -126,25 +179,32 @@ export class LimitrRouter {
 
     /**
      * A request in the common format (`model` is 'provider/model', Ex. 'anthropic/claude-sonnet-5-5'): the response
-     * as a plain object (`text`, `message`, `tool_calls`, `stop`, `usage`). Throws the AI package's error (an object
-     * with `kind`, `message`, `retry`, and `status`; a refusal is the kind 'denied', with its `reason`).
+     * as a plain object (`text`, `message`, `tool_calls`, `stop`, `usage`). Throws a LimitrRouterError (a refusal is
+     * the kind 'denied', with its `reason` and, when it says, `retryAfter`).
      */
     async chat(request: Record<string, unknown>, options: LimitrRouteOptions = {}): Promise<Record<string, unknown>> {
-        const response = await this.run('LimitrRouter.chat', [request, this.meta(options)]);
+        const response = answered(await this.run('LimitrRouter.chat', [request, this.meta(options)]), 'response');
         return toPlain(response) as Record<string, unknown>;
     }
 
 
     /**
      * A request in the common format, streamed: each event as it arrives (`type`: start, text, thinking, tool_call,
-     * usage, stop, ...). Stopping early (break) closes the call, so what the policy held is released.
+     * usage, stop, ...). Stopping early (break) closes the call, so what the policy held is released. Throws a
+     * LimitrRouterError, as `chat` does.
      */
     async *stream(request: Record<string, unknown>, options: LimitrRouteOptions = {}): AsyncGenerator<Record<string, unknown>, void, undefined> {
-        const call = await this.run('LimitrRouter.stream', [request, this.meta(options)]);
+        const call = answered(await this.run('LimitrRouter.stream', [request, this.meta(options)]), 'call');
         let done = false;
         try {
             for (;;) {
-                const event = await this.run('LimitrRouter.next', [call]);
+                let event: unknown;
+                try {
+                    event = answered(await this.run('LimitrRouter.next', [call]), 'event');
+                } catch (error) {
+                    done = true;   // the call is over: it failed
+                    throw error;
+                }
                 if (event == null) { done = true; return; }
                 yield toPlain(event) as Record<string, unknown>;
             }
@@ -292,15 +352,26 @@ export class LimitrRouter {
         let doc = this.limitr.doc;
         if (!READY.has(doc)) {
             await doc.ai();
-            await this.limitr.module('LimitrRouter', limitrRouter(), (d) => d.sync_call('LimitrRouter.load'));
+            await this.limitr.module('LimitrRouter', limitrRouter(), (d) => {
+                d.sync_call('LimitrRouter.load');
+                this.limitr.applyRouterCatalog(d);   // a live catalog from Limitr Cloud, if one came
+            });
             doc = this.limitr.doc;
             READY.add(doc);
         }
         if (!this.configured.has(doc)) {
             this.configured.add(doc);
             for (const [name, hosts] of Object.entries(this.init.hosts ?? {})) doc.sync_call('LimitrRouter.set_hosts', name, hosts);
-            for (const [name, config] of Object.entries(this.init.providers ?? {})) {
-                doc.sync_call('LimitrRouter.configure', name, new Map<string, unknown>(Object.entries(config)));
+            for (const [name, given] of Object.entries(this.init.providers ?? {})) {
+                const settings: Record<string, unknown> = typeof given === 'function' ? { run: given } : { ...given };
+                if (typeof settings.run === 'function') {
+                    // a model of the app's own: the document calls it as a provider the host runs
+                    doc.aiProvider(name, settings.run as AiProvider);
+                    delete settings.run;
+                    settings.adapter = 'host';
+                    settings.host = name;
+                }
+                doc.sync_call('LimitrRouter.configure', name, new Map<string, unknown>(Object.entries(settings)));
             }
             for (const [provider, key] of Object.entries(this.init.keys ?? {})) {
                 const hosts = doc.sync_call('LimitrRouter.hosts', provider) as string[];
