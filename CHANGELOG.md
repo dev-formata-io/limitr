@@ -42,6 +42,10 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   Models not in the list are left alone, a lambda can give the list for each call, and a request's meta
   `fallback: false` keeps a call on its model. The event's `fell_back_from` says what a moved call asked for. The
   steps (`choose_model`, `tiers_for`, `use_model`, `hold_spend`) are router functions a policy can override.
+- **Refusals that no wait fixes say so:** a call whose input alone is more than a resetting token or budget limit's
+  whole amount is refused as a 403 that names the limit (before, a 429 that an SDK retried forever), and a call that a
+  customer's cap or the governor held back while the entitlement had room says so (`held back by a cap or the
+  governor`), without the entitlement's reset time as `retry_after`.
 - **TypeScript event handlers get objects (breaking, with a bridge):** `addHandler`'s handlers now get each event as a
   plain object (`value.customer`, `value.cost`), as Python's handlers get dicts, instead of JSON text. Code written
   for 0.8 keeps working: an event's hidden `toString()` gives its JSON, so `JSON.parse(value as string)` (and the

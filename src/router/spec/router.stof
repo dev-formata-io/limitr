@@ -1010,6 +1010,31 @@ Router: {
         null
     }
 
+    /// What's left of an entitlement by its own limit (the limit, less what's used and held), not counting a cap or the
+    /// governor: null with no limit.
+    fn own_room(call: obj, entitlement: str) -> float {
+        const limit = call.policy.limit_obj(call.customer, entitlement)?.value;
+        if (limit == null) return null;
+        (limit as float) - (call.policy.value(call.customer, entitlement) ?? 0) - (call.policy.held(call.customer, entitlement) ?? 0)
+    }
+
+    /// Why a call is refused tokens: held back by a cap or the governor when the entitlement's own limit has the
+    /// `needed` tokens (a 403: the entitlement's reset says nothing about them), else used up (see period_refusal).
+    fn token_refusal(call: obj, entitlement: str, needed: float) -> unknown {
+        const own = self.own_room(call, entitlement);
+        if (own != null && own >= needed) return 'out of tokens: held back by a cap or the governor';
+        <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens')
+    }
+
+    /// Why a call is refused budget: held back by a cap or the governor when the entitlement's own limit pays for the
+    /// call with `tokens` of output (a 403), else used up (see period_refusal).
+    fn budget_refusal(call: obj, entitlement: str, credit: str, tokens: float) -> unknown {
+        const own = self.own_room(call, entitlement);
+        const own_usd = own == null ? null : call.policy.credit_exchange(credit, 'usd', own);
+        if (own_usd != null && call.tokens_for(own_usd) >= tokens) return 'out of budget: held back by a cap or the governor';
+        <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget')
+    }
+
     /// Hold one token field's tokens: cap the output at what's left, and trim it to what fits when something tighter
     /// than the entitlement (Ex. a cap or the governor) leaves less.
     fn hold_token_field(call: obj, field: str) -> unknown {
@@ -1022,10 +1047,17 @@ Router: {
         const input: float = call.input;
         const prompt = field == 'output_tokens' ? 0.0 : input;
         const output = field != 'input_tokens';
+        const whole = policy.resets(call.customer, entitlement) != null ? policy.limit_obj(call.customer, entitlement)?.value : null;
+        if (whole != null && prompt + (output ? 1 : 0) > (whole as float)) {
+            // more than the whole limit: no reset will make room, so it isn't a rate limit to wait out
+            return `the call's input (${prompt as int} tokens) is more than the '${entitlement}' limit allows`;
+        }
         const left = policy.allowance(call.customer, entitlement);
         if (left != null && output) {
             const room = Num::floor(left - prompt) as int;
-            if (room < 1 || !self.trim(call, room)) return <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens');
+            if (room < 1 || !self.trim(call, room)) {
+                return self.token_refusal(call, entitlement, prompt + (call.data.get('whole') == true ? call.max_tokens() : 1));
+            }
         }
         const context = self.call_context(call);
         context.output = call.max_tokens();
@@ -1044,7 +1076,7 @@ Router: {
                 hold = policy.reserve(call.customer, entitlement, prompt + call.max_tokens(), context);
             }
         }
-        if (hold == null) return <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens');
+        if (hold == null) return self.token_refusal(call, entitlement, prompt + (output ? 1 : 0));
         let holds = call.data.get('token_holds');
         if (holds == null) {
             holds = [];
@@ -1086,7 +1118,15 @@ Router: {
         const credit = policy.limit_obj(call.customer, entitlement)?.credit;
         const usd_left = policy.credit_exchange(credit, 'usd', left);
         if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
-        if (!self.trim(call, call.tokens_for(usd_left))) return <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget');
+        const whole = policy.resets(call.customer, entitlement) != null ? policy.limit_obj(call.customer, entitlement)?.value : null;
+        const whole_usd = whole == null ? null : policy.credit_exchange(credit, 'usd', whole as float);
+        if (whole_usd != null && call.tokens_for(whole_usd) < 1) {
+            // more than the whole limit: no reset will make room, so it isn't a rate limit to wait out
+            return `the call's input costs more than the '${entitlement}' limit allows`;
+        }
+        if (!self.trim(call, call.tokens_for(usd_left))) {
+            return self.budget_refusal(call, entitlement, credit, call.data.get('whole') == true ? call.max_tokens() : 1);
+        }
 
         const context = self.call_context(call);
         context.output = call.max_tokens();
@@ -1107,7 +1147,7 @@ Router: {
                 if (worst <= room) hold = policy.reserve(call.customer, entitlement, min(amount, worst), context);
             }
         }
-        if (hold == null) return <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget');
+        if (hold == null) return self.budget_refusal(call, entitlement, credit, 1);
         call.data.insert('budget_hold', hold);
         null
     }

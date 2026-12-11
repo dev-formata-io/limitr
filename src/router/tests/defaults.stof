@@ -735,7 +735,8 @@ async fn tokens_cap_hold_and_settle() {
 }
 
 #[test]
-/// Input and output apart: the output is capped at the output allowance; an input bigger than what's left is refused.
+/// Input and output apart: the output is capped at the output allowance; an input bigger than the whole limit is refused
+/// as a permission error, since no reset makes room for it (not a rate limit an SDK would retry forever).
 async fn input_and_output_tokens_apart() {
     using policy = <TestRouting>.policy(self.SplitTokens, ['split_1'], [{'text': 'ok', 'usage': {'input': 20, 'output': 30}}]);
     await policy.router.chat(<TestRouting>.request('split_1'));
@@ -746,7 +747,8 @@ async fn input_and_output_tokens_apart() {
     let long = 'Summarize:';
     for (let i = 0; i < 20; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
     const error = await self.refused(policy, <TestRouting>.request('split_1', long));
-    assert_eq(error?.get('message'), 'too many tokens', 'its input is more than the 80 input tokens left');
+    assert(error?.get('message')?.contains("is more than the 'itpm' limit allows"), error);
+    assert_null(error?.get('retry_after'), 'no wait would help, and not a rate limit');
     assert_eq(policy.held('split_1', 'otpm'), 0, 'and nothing stays held on output');
 }
 
@@ -773,11 +775,29 @@ async fn a_budget_refusal_gives_back_the_tokens() {
 #[test]
 /// A governor tighter than the token limit trims the call to what it allows instead of refusing it.
 async fn a_governor_trims_the_tokens() {
-    using policy = <TestRouting>.policy(self.GovernedTokens, ['governed_tokens_1'], [self.reply]);
+    using policy = <TestRouting>.policy(self.GovernedTokens, ['governed_tokens_1'], [{'text': 'ok', 'usage': {'input': 20, 'output': 279}}]);
     await policy.router.chat(<TestRouting>.request('governed_tokens_1'));
     const capped = <TestRouting>.sent(policy)[0].get('max_tokens');
     const input = <TestRouting>.events(self, 'governed_tokens_1')[0].get('input');
     assert(capped < 300 && capped >= 300 - input - 1, `trimmed to the governor's 300 less the input: ${capped}`);
+
+    // the governor is spent while the minute's limit has room: the refusal says so, without the minute's reset time
+    const error = await self.refused(policy, <TestRouting>.request('governed_tokens_1'));
+    assert_eq(error?.get('message'), 'out of tokens: held back by a cap or the governor');
+    assert_null(error?.get('retry_after'), "the minute's reset says nothing about the governor");
+}
+
+#[test]
+/// A budget by the minute that one call's input alone costs more than is refused as a permission error: no reset
+/// makes room for it, so it isn't a rate limit an SDK would retry forever.
+async fn a_call_bigger_than_a_resetting_budget_is_a_permission_error() {
+    using policy = <TestRouting>.policy(self.SpendPerMinute, ['spm_2'], []);
+    let long = 'Summarize:';
+    for (let i = 0; i < 100; i += 1) long += ' the quick brown fox jumps over the lazy dog.';
+    const error = await self.refused(policy, <TestRouting>.request('spm_2', long));
+    assert_eq(error?.get('message'), "the call's input costs more than the 'spend' limit allows");
+    assert_null(error?.get('retry_after'));
+    assert_eq(<TestRouting>.sent(policy).len(), 0);
 }
 
 #[test]
@@ -794,7 +814,8 @@ async fn a_spend_cap_trims_the_budget() {
     assert(capped > 350 && capped < 400, `trimmed to the cap's $0.004 (about 400 tokens at $10 per million): ${capped}`);
     assert(policy.value('spend_cap_1', 'spend') <= 0.0041);
     const error = await self.refused(policy, <TestRouting>.request('spend_cap_1'));
-    assert_eq(error?.get('message'), 'out of budget', 'the cap is spent');
+    assert_eq(error?.get('message'), 'out of budget: held back by a cap or the governor', 'the cap is spent, not the budget');
+    assert_null(error?.get('retry_after'), "the budget's reset says nothing about the cap");
 }
 
 #[test]

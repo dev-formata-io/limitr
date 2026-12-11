@@ -79,7 +79,11 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
   retries on its own). One that resets later (Ex. hourly, monthly) is a permission error (a 403) with its quota
   message (`'out of requests'`, `'out of tokens'`, `'out of budget'`) and `retry_after`, so the app decides whether to
   wait; one that never resets is that 403 without `retry_after`. (`<Router>.period_refusal(call, entitlement,
-  message, quota)` gives these.)
+  message, quota)` gives these.) Two 403s never carry `retry_after`, since waiting for the entitlement's reset
+  wouldn't help: a call whose input alone is more than a resetting limit's whole amount (`the call's input (N tokens)
+  is more than the 'tpm' limit allows`, or `the call's input costs more than the 'spend' limit allows`), and a call
+  the entitlement had room for that a customer's cap or the governor held back (`out of tokens: held back by a cap or
+  the governor`, `out of budget: ...`).
 - **Order:** requests, then parallel calls, then the model (`models`, below), with tokens then the budget checked on
   each tier (cheap refusals first). A later refusal gives back what earlier steps took (the request, the slot, the
   tokens), so only calls that were sent are counted.
