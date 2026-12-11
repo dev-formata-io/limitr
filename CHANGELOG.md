@@ -29,6 +29,11 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   them. A key given here goes only to its provider's hosts (the catalog's, or `hosts`), and wins over the one an SDK's
   request carries there; anywhere else, the request's own key is used, for that host only. `router.catalog()` gives
   the catalog as plain data (providers, models, and prices), the policy's entries over the bundled ones.
+- **`catalog` credits:** a credit with `catalog: 'tokens'` (or one kind: `'input'`, `'output'`, `'cache_read'`,
+  `'cache_write'`) takes its overhead from the call's prices instead of a fixed rate: the call's context carries
+  `prices` (USD per million tokens by kind) and its token counts, and each unit costs the call's rate for its kind.
+  Limitr Router passes them from its model catalog (`self.call_context(call)` in a hook), so one token credit costs
+  what each model's tokens do, and margin follows. The customer's price stays the credit's own.
 - **Default router hooks:** `router: { requests: 'calls', budget: 'spend' }` limits requests and spend with no hooks
   written. `requests` counts one per call (a 429 with `retry-after` past a limit that resets, a 403 past one that
   doesn't); `budget` caps each call's output at what's left, holds room for it, settles at what it cost, and gives

@@ -711,7 +711,7 @@ Router: {
         if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
         call.cap(call.tokens_for(usd_left));
 
-        const context = self.estimate_context(call);
+        const context = self.call_context(call);
         let amount = policy.credit_exchange('usd', credit, call.worst_case());
         if (self.hold != null) {
             const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
@@ -730,7 +730,7 @@ Router: {
         const policy = call.policy;
         const credit = policy.limit_obj(call.customer, entitlement)?.credit;
         const cost = credit != null ? policy.credit_exchange('usd', credit, call.cost ?? 0) ?? 0 : call.cost ?? 0;
-        policy.settle(call.customer, entitlement, call.data.remove('budget_hold'), cost, self.estimate_context(call));
+        policy.settle(call.customer, entitlement, call.data.remove('budget_hold'), cost, self.call_context(call));
     }
 
     /// Give back the budget's hold (the call didn't run to the end).
@@ -767,15 +767,40 @@ Router: {
         found
     }
 
-    /// What the budget's estimates learn from and predict by: the call's input tokens, model, provider, and feature
-    /// (counts and names only: never the request or answer). One per call.
-    fn estimate_context(call: obj) -> obj {
-        let context = call.data.get('estimate_context');
+    /// What the engine gets with a call's usage (counts, names, and prices only: never the request or answer): the
+    /// call's token counts, model, provider, and feature, which estimates learn from and predict by, and the model's
+    /// `prices` (USD per million tokens by kind), which `catalog` credits take their overhead from. Before the call the
+    /// counts are its input and capped output; after it, what the provider reported. One per call.
+    fn call_context(call: obj) -> obj {
+        let context = call.data.get('call_context');
         if (context == null) {
-            context = new { input: call.input, model: call.model, provider: call.provider, feature: call.feature } on call;
-            call.data.insert('estimate_context', context);
+            context = new { input: call.input, output: call.max_tokens(), model: call.model, provider: call.provider, feature: call.feature } on call;
+            context.prices = self.call_prices(call, map(('input', call.input)));
+            call.data.insert('call_context', context);
+        }
+        const usage = call.usage;
+        if (usage != null && context.reported != true) {
+            context.reported = true;
+            context.input = usage.get('input') ?? 0;
+            context.output = usage.get('output') ?? 0;
+            context.cache_read = usage.get('cache_read') ?? 0;
+            context.cache_write = usage.get('cache_write') ?? 0;
+            context.prices = self.call_prices(call, usage);
         }
         context
+    }
+
+    /// The model's price for each kind of token the call can use (USD per million, at `usage`'s tier), or null when
+    /// it has none (Ex. an unknown model priced by what its provider reports).
+    fn call_prices(call: obj, usage: map) -> map {
+        const prices = call.prices_for(usage);
+        if (prices == null) return null;
+        const rates = map();
+        for (const kind in ['input', 'output', 'cache_read', 'cache_write']) {
+            const rate = call.rate(prices, kind);
+            if (rate != null) rates.insert(kind, rate as float);
+        }
+        rates
     }
 
 

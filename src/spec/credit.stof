@@ -33,6 +33,21 @@ Credit: {
     /// Informational: whether usage of this credit resets (the engine doesn't read it; a limit's own resets decide).
     bool resets: false;
 
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Credit>.CATALOG. What a `catalog` credit's unit can be.
+    const list CATALOG: ['tokens', 'input', 'output', 'cache_read', 'cache_write'];
+
+    #[schema((target: obj, target_val: str): bool => {
+        target_val == null || <Credit>.CATALOG.contains(target_val) ? true :
+        <LimitrValidation>.error(`Credit "${target.label}" has catalog '${target_val}': it must be one of ${<Credit>.CATALOG}`)
+    })]
+    /// Overhead from the call's prices (Ex. a model catalog's, which Limitr Router passes): a unit is a token of this
+    /// kind, priced at the call's rate for it ('input', 'output', 'cache_read', 'cache_write'), or 'tokens', a token of
+    /// any kind, priced at the blend of the kinds the call used. The call's context carries `prices` (USD per million
+    /// tokens by kind; cache kinds without one use input's) and its token counts (`input`, `output`, `cache_read`,
+    /// `cache_write`). A context without prices uses overhead() as usual.
+    str catalog: null;
+
     /// A currency from the exchange table (Ex. 'usd'), made a credit by the limit or topup that uses it: a cap in it
     /// still counts every credit that converts into it, as a cap in a currency does.
     bool from_exchange: false;
@@ -71,6 +86,41 @@ Credit: {
      */
     fn overhead(units: float, context?: obj) -> float {
         (units * self.overhead_cost).remove_units()
+    }
+
+
+    /**
+     * USD for `units` of a `catalog` credit at the prices in `context`, or null when it isn't one or the context has
+     * no prices (see `catalog`).
+     */
+    fn catalog_cost(units: float, context?: obj) -> float {
+        if (self.catalog == null || context == null) return null;
+        const prices = context.get('prices');
+        if (prices == null) return null;
+        const amount = (units as float).remove_units();
+        if (self.catalog != 'tokens') {
+            const rate = <Credit>.catalog_rate(prices, self.catalog);
+            return rate != null ? amount * rate / 1_000_000 : null;
+        }
+        let tokens = 0.0;
+        let usd = 0.0;
+        for (const kind in ['input', 'output', 'cache_read', 'cache_write']) {
+            const count: float = context.get(kind) ?? 0;
+            const rate = <Credit>.catalog_rate(prices, kind);
+            if (count > 0 && rate != null) {
+                tokens += count;
+                usd += count * rate;
+            }
+        }
+        tokens > 0 ? amount * (usd / tokens) / 1_000_000 : null
+    }
+
+
+    #[static]
+    /// The price of a kind of token in `prices` (USD per million): a cache kind without one costs what input does.
+    fn catalog_rate(prices: unknown, kind: str!) -> float {
+        const rate = prices.get(kind) ?? (kind.starts_with('cache') ? prices.get('input') : null);
+        rate != null ? (rate as float) : null
     }
 
 

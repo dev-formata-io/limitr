@@ -42,6 +42,11 @@ Limitr TestOverheadPolicy: {
             }
         }
 
+        // overhead from the call's prices (a catalog's): a token of any kind, or of one kind
+        tokens: { price: { amount: 0.00001 }, overhead_cost: 0.000001, catalog: 'tokens' }
+        output_tokens: { catalog: 'output' }
+        read_tokens: { catalog: 'cache_read' }
+
         // a cost function with a bug: falls back to the fixed rate
         broken: {
             overhead_cost: 0.1
@@ -58,6 +63,9 @@ Limitr TestOverheadPolicy: {
                 fixed_monthly: { limit: { credit: 'fixed', mode: 'hard', value: 100, resets: true, reset_inc: 30days } }
                 ai: { limit: { credit: 'ai_token', mode: 'soft', value: 1000000 } }
                 broken: { limit: { credit: 'broken', mode: 'soft', value: 100 } }
+                catalog_tokens: { limit: { credit: 'tokens', mode: 'soft', value: 10000000 } }
+                catalog_output: { limit: { credit: 'output_tokens', mode: 'soft', value: 10000000 } }
+                catalog_read: { limit: { credit: 'read_tokens', mode: 'soft', value: 10000000 } }
             }
         }
     }
@@ -113,6 +121,54 @@ Limitr TestOverheadPolicy: {
         assert(self.allow(id, 'fixed_soft', 4, false));
         assert(self.allow(id, 'fixed_soft', 2, false));
         assert_eq(self.meter_overhead(id, 'fixed_soft'), 3);
+    }
+
+
+    #[test]
+    /**
+     * A `catalog` credit takes its overhead from the call's prices: a token of one kind at that kind's rate, or a
+     * token of any kind at the blend of what the call used. Without prices in the context, overhead_cost as usual.
+     */
+    fn test_catalog_credits() {
+        const id = 'catalog_1';
+        self.create_customer(id);
+        // $2 input, $10 output, $0.2 cache reads per million tokens
+        const sonnet = new { prices: map(('input', 2.0), ('output', 10.0), ('cache_read', 0.2)), input: 1000, output: 500, cache_read: 4000 };
+        assert(self.allow(id, 'catalog_tokens', 5500, sonnet));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_tokens'), 12), 0.0078);   // 0.002 + 0.005 + 0.0008
+        assert(self.allow(id, 'catalog_output', 500, sonnet));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_output'), 12), 0.005);     // the output tokens only
+
+        // the same credit, another model's prices: the overhead follows the call
+        const opus = new { prices: map(('input', 4.0), ('output', 20.0)), input: 1000, output: 500 };
+        assert(self.allow(id, 'catalog_output', 500, opus));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_output'), 12), 0.015);     // + 0.01
+
+        // a cache kind without its own price costs what input does
+        assert(self.allow(id, 'catalog_read', 1000, opus));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_read'), 12), 0.004);
+
+        // part of a call (Ex. a hold) at the blended rate: 1,000 of the 5,500 tokens above
+        assert(self.allow(id, 'catalog_tokens', 1000, sonnet));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_tokens'), 12), Num::round(0.0078 + (0.0078 / 5500 * 1000), 12));
+
+        // no prices: overhead_cost; the customer's price is the credit's own, whatever the model
+        const before = self.meter_overhead(id, 'catalog_tokens');
+        assert(self.allow(id, 'catalog_tokens', 1000, using new { input: 1000 }));
+        assert_eq(Num::round(self.meter_overhead(id, 'catalog_tokens') - before, 12), 0.001);
+        drop(sonnet, opus);
+    }
+
+
+    #[test]
+    /**
+     * `catalog` is checked: it names a kind of token, or 'tokens'.
+     */
+    fn test_catalog_is_checked() {
+        using holder = new {};
+        parse("Limitr policy: { credits: { odd: { catalog: 'pixels' } } }", holder, 'stof');
+        assert_not(holder.policy.valid());
+        assert(<LimitrValidation>.error_message.contains("catalog 'pixels'"), <LimitrValidation>.error_message);
     }
 
 

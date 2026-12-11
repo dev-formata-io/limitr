@@ -3122,6 +3122,8 @@ Limitr: {
         if (overhead != null) return (overhead as float).remove_units();
         if (credit == null || units == 0) return 0;
         try {
+            const priced = credit.catalog_cost(units, context);
+            if (priced != null) return (self.exchange.to_runes(priced, 'usd') ?? priced).remove_units();
             const cost = credit.overhead(units, context);
             if (cost != null) return (cost as float).remove_units();
         } catch (e, message: str) {

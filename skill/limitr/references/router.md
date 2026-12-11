@@ -73,7 +73,21 @@ router: { requests: 'calls', budget: 'spend' }
 section and it runs instead, while the rest still run: `limit_requests(call)` and `hold_budget(call)` (each returns
 null or a refusal), `give_back_requests(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`,
 `after` or `error` to replace a whole hook (its steps then don't run unless it calls them, Ex.
-`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `budget`, `budget_hold`). `before` is always followed by `after` or `error`, so a hold made in `before` can always be
+`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `budget`, `budget_hold`).
+
+**Metering tokens by hand:** `self.call_context(call)` is what the steps give the engine with a call's usage: its
+token counts, model, provider, feature, and the model's `prices` from the catalog. Pass it to `allow` or `settle` and
+a credit with `catalog` takes its overhead from those prices (see the policy reference), so margin follows the model:
+
+```stof
+credits: { token: { label: 'Token', catalog: 'tokens' } }
+router: {
+    fn after(call: obj) {
+        const usage = call.usage;
+        call.policy.allow(call.customer, 'tokens', usage.get('input') + usage.get('output'), self.call_context(call));
+    }
+}
+``` `before` is always followed by `after` or `error`, so a hold made in `before` can always be
 settled or released. A refusal from `before` reaches the caller as the AI package's `denied` error (through a
 provider's SDK, the provider's 403). A refusal can say when to try again: return `{message, retry_after}` (seconds),
 and `retry_after` is on the `denied` error and a `retry-after` header on the 403 (the SDK's error carries it). SDKs

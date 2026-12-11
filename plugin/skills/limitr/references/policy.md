@@ -35,6 +35,15 @@ Limitr repo. `!` marks a field that can't be null. Number fields typed `float | 
 | `tiers` | list | null | `PriceTier`s for tiered, volume, and stairstep. Sorted by `up_to` and checked by `valid()`: exactly one open-ended tier (`up_to` null, last), and no two tiers with the same `up_to`. |
 | `stof_units` | str! | `'float'` | Stof units meters keep (Ex. `'MB'`, `'s'`). `'float'` means no conversion. |
 | `from_exchange` | bool | false | Set on a credit made from the exchange table (below); a cap in it counts every convertible credit. |
+| `catalog` | str | null | Overhead from the call's prices: `'input'`, `'output'`, `'cache_read'`, `'cache_write'` (a token of that kind), or `'tokens'` (any kind, at the blend the call used). |
+
+A `catalog` credit's overhead follows the call: its context carries `prices` (USD per million tokens by kind; a
+cache kind without one costs what input does) and the call's token counts (`input`, `output`, `cache_read`,
+`cache_write`), and each unit costs the call's rate for its kind. Limitr Router passes that context (a hook gets it
+with `self.call_context(call)`), from the model catalog, so the same credit costs more on Opus than on Haiku. Any app
+can pass its own. Without prices in the context, `overhead()` applies as usual. The credit's customer `price` is its
+own, whatever the model: for prices that differ by model, bill the call's USD cost (Ex. a `budget` in `usd` with a
+price per dollar) or use an entitlement per model.
 
 A currency in the exchange table (`usd` is always there) is a credit without declaring one: a limit or topup with
 `credit: 'usd'` makes the `usd` credit (label `USD`, unit `usd`) when the policy is checked, and so does a customer
