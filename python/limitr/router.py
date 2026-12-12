@@ -39,6 +39,8 @@ import uuid
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
+from pystof import StofError
+
 if TYPE_CHECKING:
     from pystof import Doc
     from .engine import Limitr
@@ -121,11 +123,6 @@ class LimitrRouterError(ValueError):
         self.reason: Any = detail.get('reason')
 
 
-def _answered(answer: Any, key: str) -> Any:
-    """A router API answer ({key} or {error}): the value, or the error raised as a LimitrRouterError."""
-    if isinstance(answer, dict) and answer.get('error') is not None:
-        raise LimitrRouterError(answer['error'])
-    return answer.get(key) if isinstance(answer, dict) else None
 
 
 class LimitrRouter:
@@ -159,7 +156,7 @@ class LimitrRouter:
         (`text`, `message`, `tool_calls`, `stop`, `usage`). Raises LimitrRouterError (a ValueError; a refusal is the
         kind 'denied', with its `reason` and, when it says, `retry_after`).
         """
-        return _answered(self._run('LimitrRouter.chat', [request, self._meta(customer, feature, meta)]), 'response')
+        return self._run('LimitrRouter.chat', [request, self._meta(customer, feature, meta)])
 
     def run(self, request: Dict[str, Any], customer: Optional[str] = None, feature: Optional[str] = None,
             meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -198,7 +195,7 @@ class LimitrRouter:
             with _TOOL_RUNS_LOCK:
                 _TOOL_RUNS[run_id] = own
         try:
-            return _answered(self._run('LimitrRouter.run', [body, self._meta(customer, feature, meta), specs, run_id]), 'run')
+            return self._run('LimitrRouter.run', [body, self._meta(customer, feature, meta), specs, run_id])
         finally:
             with _TOOL_RUNS_LOCK:
                 _TOOL_RUNS.pop(run_id, None)
@@ -213,7 +210,7 @@ class LimitrRouter:
             tools = router.tools(customer='acme', format='anthropic')
             message = client.messages.create(model=..., max_tokens=..., messages=messages, tools=[*my_tools, *tools])
         """
-        return _answered(self._run('LimitrRouter.tools', [customer if customer is not None else self.customer, format]), 'tools')
+        return self._run('LimitrRouter.tools', [customer if customer is not None else self.customer, format])
 
     def run_tools(self, answer: Any, customer: Optional[str] = None, format: str = 'common') -> List[Dict[str, Any]]:
         """
@@ -224,7 +221,7 @@ class LimitrRouter:
         the router's own `tool_result` parts. Calls to your own tools are left for you; a policy tool the customer
         can't use is refused, with why.
         """
-        return _answered(self._run('LimitrRouter.run_tools', [_plain_answer(answer), customer if customer is not None else self.customer, format]), 'results')
+        return self._run('LimitrRouter.run_tools', [_plain_answer(answer), customer if customer is not None else self.customer, format])
 
     def stream(self, request: Dict[str, Any], customer: Optional[str] = None, feature: Optional[str] = None,
                meta: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
@@ -233,12 +230,12 @@ class LimitrRouter:
         usage, stop, ...). Stopping early (break, or closing the generator) closes the call, so what the policy held
         is released. Raises LimitrRouterError, as `chat` does.
         """
-        call = _answered(self._run('LimitrRouter.stream', [request, self._meta(customer, feature, meta)]), 'call')
+        call = self._run('LimitrRouter.stream', [request, self._meta(customer, feature, meta)])
         done = False
         try:
             while True:
                 try:
-                    event = _answered(self._run('LimitrRouter.next', [call]), 'event')
+                    event = self._run('LimitrRouter.next', [call])
                 except LimitrRouterError:
                     done = True   # the call is over: it failed
                     raise
@@ -393,11 +390,18 @@ class LimitrRouter:
         return doc
 
     def _run(self, path: str, args: List[Any]) -> Any:
-        """Run a router function with the router's time limit (seconds; None for none)."""
+        """
+        Run a router function with the router's time limit (seconds; None for none). When the engine throws the AI
+        package's error (a dict with `kind`), it's raised as a LimitrRouterError.
+        """
         doc = self.ready()
-        if self.timeout is None:
-            return doc.call(path, args, timeout=float('inf'))
-        return doc.call(path, args, timeout=self.timeout)
+        try:
+            return doc.call(path, args, timeout=float('inf') if self.timeout is None else self.timeout)
+        except StofError as error:
+            value = getattr(error, 'value', None)
+            if isinstance(value, dict) and 'kind' in value:
+                raise LimitrRouterError(value) from None
+            raise
 
 
 def _plain_answer(answer: Any) -> Any:

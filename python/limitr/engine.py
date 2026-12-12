@@ -181,7 +181,9 @@ class Limitr:
     def _register_handler(self) -> None:
         """The engine's events reach this instance's handlers. Held weakly (the document holds the handler)."""
         emit = weakref.WeakMethod(self._emit)
-        self.doc.lib('App', 'event_handler', lambda key, value: _call_weak(emit, key, value))
+        # async: a handler runs while the engine call waits for it, with the engine let go, so it can call this policy
+        # (Ex. read a customer's usage when a limit is reached); events still reach handlers before the call returns
+        self.doc.lib('App', 'event_handler', lambda key, value: _call_weak(emit, key, value), True)
 
     @contextmanager
     def _using(self) -> Iterator[None]:
@@ -384,8 +386,9 @@ class Limitr:
     def add_handler(self, name: str, handler: Callable[[str, Any], Any]) -> None:
         """
         Add an event handler by name: `handler(event_name, value)`, called for every event (objects arrive as dicts).
-        Handlers run during the engine call that sent the event, so don't call this policy from one (queue the work
-        instead). A handler that raises is logged and skipped; a coroutine is scheduled on the running event loop.
+        Handlers run before the engine call that sent the event returns, while it waits for them, so a handler can call
+        this policy (Ex. read a customer's usage, or give a topup, when a limit is reached). A handler that raises is
+        logged and skipped; a coroutine is scheduled on the running event loop.
         """
         self._handlers[name] = handler
 

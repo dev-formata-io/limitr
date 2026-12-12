@@ -16,7 +16,7 @@
 
 
 import type { StofDoc, AiProvider } from "@formata/stof";
-import { toPlain } from "@formata/stof";
+import { StofError, toPlain } from "@formata/stof";
 import type { Limitr } from "./main.js";
 import { limitrRouter } from "./limitr.js";
 
@@ -112,11 +112,11 @@ export class LimitrRouterError extends Error {
 
 
 /** A router API answer (`{ <key> }` or `{ error }`): the value, or the error thrown as a LimitrRouterError. */
-function answered(answer: unknown, key: string): unknown {
-    const map = answer as Map<string, unknown>;
-    const error = map?.get?.('error');
-    if (error != null) throw new LimitrRouterError(toPlain(error) as Record<string, unknown>);
-    return map?.get?.(key);
+/** A failed router call as a LimitrRouterError, when the engine threw the AI package's error (a map with `kind`). */
+function routerError(error: unknown): unknown {
+    const value = error instanceof StofError ? error.value : undefined;
+    if (value instanceof Map && value.has('kind')) return new LimitrRouterError(toPlain(value) as Record<string, unknown>);
+    return error;
 }
 
 
@@ -264,7 +264,7 @@ export class LimitrRouter {
      * the kind 'denied', with its `reason` and, when it says, `retryAfter`).
      */
     async chat(request: Record<string, unknown>, options: LimitrRouteOptions = {}): Promise<Record<string, unknown>> {
-        const response = answered(await this.invoke('LimitrRouter.chat', [request, this.meta(options)]), 'response');
+        const response = await this.invoke('LimitrRouter.chat', [request, this.meta(options)]);
         return toPlain(response) as Record<string, unknown>;
     }
 
@@ -275,13 +275,13 @@ export class LimitrRouter {
      * LimitrRouterError, as `chat` does.
      */
     async *stream(request: Record<string, unknown>, options: LimitrRouteOptions = {}): AsyncGenerator<Record<string, unknown>, void, undefined> {
-        const call = answered(await this.invoke('LimitrRouter.stream', [request, this.meta(options)]), 'call');
+        const call = await this.invoke('LimitrRouter.stream', [request, this.meta(options)]);
         let done = false;
         try {
             for (;;) {
                 let event: unknown;
                 try {
-                    event = answered(await this.invoke('LimitrRouter.next', [call]), 'event');
+                    event = await this.invoke('LimitrRouter.next', [call]);
                 } catch (error) {
                     done = true;   // the call is over: it failed
                     throw error;
@@ -384,7 +384,7 @@ export class LimitrRouter {
         ])) : [];
         if (own) TOOL_RUNS.set(id, own);
         try {
-            const run = answered(await this.invoke('LimitrRouter.run', [body, this.meta(options), specs, id]), 'run');
+            const run = await this.invoke('LimitrRouter.run', [body, this.meta(options), specs, id]);
             return toPlain(run) as LimitrRun;
         } finally {
             TOOL_RUNS.delete(id);
@@ -402,7 +402,7 @@ export class LimitrRouter {
      */
     async tools(options: LimitrToolOptions = {}): Promise<any[]> {   // any: each goes in an SDK's typed `tools` as it is
         const customer = options.customer ?? this.init.customer ?? null;
-        return toPlain(answered(await this.invoke('LimitrRouter.tools', [customer, options.format ?? 'common']), 'tools')) as any[];
+        return toPlain(await this.invoke('LimitrRouter.tools', [customer, options.format ?? 'common'])) as any[];
     }
 
 
@@ -416,7 +416,7 @@ export class LimitrRouter {
      */
     async runTools(answer: unknown, options: LimitrToolOptions = {}): Promise<any[]> {
         const customer = options.customer ?? this.init.customer ?? null;
-        return toPlain(answered(await this.invoke('LimitrRouter.run_tools', [answer ?? {}, customer, options.format ?? 'common']), 'results')) as any[];
+        return toPlain(await this.invoke('LimitrRouter.run_tools', [answer ?? {}, customer, options.format ?? 'common'])) as any[];
     }
 
 
@@ -599,6 +599,10 @@ export class LimitrRouter {
     /** Run a router function as its own process, with the router's time limit, beside the policy's other calls. */
     private async invoke(path: string, args: unknown[]): Promise<unknown> {
         const doc = await this.ready();
-        return await doc.procCall(path, args, { timeout: this.timeout }).result;
+        try {
+            return await doc.procCall(path, args, { timeout: this.timeout }).result;
+        } catch (error) {
+            throw routerError(error);   // the AI package's error, as a LimitrRouterError
+        }
     }
 }

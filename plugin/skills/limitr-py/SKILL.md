@@ -242,8 +242,9 @@ limitr.add_handler('billing', billing)
 
 - Handlers receive `(name, value)`; objects arrive as dicts (as TypeScript's arrive as plain objects). All handlers get every
   event. `remove_handler(name)` and `clear_handlers()` manage them.
-- Handlers run during the engine call that sent the event, on that thread: keep them quick, and don't call the same
-  Limitr instance from one (queue the work instead). A coroutine handler is scheduled on the running event loop.
+- Handlers run before the engine call that sent the event returns, on that thread, while the call waits for them:
+  keep them quick. A handler can call the same Limitr instance (Ex. read usage, or upgrade a customer, when a limit
+  is reached). A coroutine handler is scheduled on the running event loop.
 - A handler that raises is logged (the `limitr` logger) and skipped; the call that sent the event isn't affected.
 - Event names and payloads are in the limitr skill (`references/events.md`). Meter events carry the call's cost
   (`meter.overhead_diff`) and list price (`meter.price_diff`) in runes.

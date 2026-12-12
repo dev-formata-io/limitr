@@ -91,53 +91,43 @@ fn target(format: str!, base: str!, host: str!, keyed: list = [], carried: str =
     self.router().target(format, base, host, keyed, carried)
 }
 
-/// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): `{response}`, or `{error}`
-/// with the AI package's error whole (`kind`, `message`, `retry`, `status`, and for a refusal `reason` and
-/// `retry_after`), for the SDK to throw as its own error.
-async fn chat(request: map!, meta: map = null) -> map {
-    try { return {'response': await self.router().chat(request, meta)}; }
-    catch (error: map) { return {'error': error}; }
-}
+/// A request in the common format, and who it's for (`meta`: Ex. `customer`, `feature`): the response. A failure
+/// throws the AI package's error whole (`kind`, `message`, `retry`, `status`, and for a refusal `reason` and
+/// `retry_after`), which the SDKs get as the thrown value (StofError) and throw as their own LimitrRouterError.
+async fn chat(request: map!, meta: map = null) -> map { await self.router().chat(request, meta) }
 
 /// The policy's tools `customer` may use (null: the router's customer, or the default one), in a provider's tool
-/// format ('anthropic', 'openai', 'openai_chat', 'gemini', or 'common'): `{tools}`, or `{error}`.
-fn tools(customer: str = null, format: str = 'common') -> map {
-    try { return {'tools': self.router().tools_for(customer, format)}; }
-    catch (error) { return {'error': typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)}; }
+/// format ('anthropic', 'openai', 'openai_chat', 'gemini', or 'common'). A failure throws an AI package error.
+fn tools(customer: str = null, format: str = 'common') -> list {
+    try { return self.router().tools_for(customer, format); }
+    catch (error) { throw(typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)); }
 }
 
-/// Run the policy's tool calls in a provider's answer for `customer`: `{results}` in that format, or `{error}`.
-async fn run_tools(answer: map!, customer: str = null, format: str = 'common') -> map {
-    try { return {'results': await self.router().run_tools(answer, customer, format)}; }
-    catch (error) { return {'error': typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)}; }
+/// Run the policy's tool calls in a provider's answer for `customer`: the results in that format. A failure throws
+/// an AI package error.
+async fn run_tools(answer: map!, customer: str = null, format: str = 'common') -> list {
+    try { return await self.router().run_tools(answer, customer, format); }
+    catch (error) { throw(typeof error == 'map' ? error : <Ai>.failure('bad_request', error as str)); }
 }
 
-/// Open a streamed call in the common format: `{call}` to read with `next` and stop with `close`, or `{error}`.
-async fn stream(request: map!, meta: map = null) -> map {
-    try { return {'call': await self.router().stream(request, meta)}; }
-    catch (error: map) { return {'error': error}; }
-}
+/// Open a streamed call in the common format: the call, to read with `next` and stop with `close`. A failure throws
+/// the AI package's error, as `chat` does.
+async fn stream(request: map!, meta: map = null) -> obj { await self.router().stream(request, meta) }
 
-/// The next event of a streamed call: `{event}` (null once it's over), or `{error}`.
-async fn next(call: unknown) -> map {
-    try { return {'event': await self.router().next(call)}; }
-    catch (error: map) { return {'error': error}; }
-}
+/// The next event of a streamed call (null once it's over). A failure throws the AI package's error.
+async fn next(call: unknown) -> map { await self.router().next(call) }
 
 /// Stop a streamed call early.
 async fn close(call: unknown) -> bool { await self.router().close(call) }
 
 /// A request run as an agent (see Router.run), with `tools` the host runs (`name`, `description`, `schema`), each
 /// called as the host's `LimitrTools.run(id, name, args)`: `{run}` (`text`, `messages`, `usage`, `turns`,
-/// `tool_calls`, `stop`, and `error` when it stopped on one), or `{error}` when it couldn't start.
+/// `tool_calls`, `stop`, and `error` when it stopped on one). When it can't start, it throws the AI package's error.
 async fn run(request: map!, meta: map = null, tools: list = null, id: str = null) -> map {
-    try {
-        const run = await self.router().run(request, meta, tools, id);
-        const out = map();
-        for (const field in ['text', 'messages', 'usage', 'turns', 'tool_calls', 'stop', 'error', 'model']) out.insert(field, run.get(field));
-        return {'run': out};
-    }
-    catch (error: map) { return {'error': error}; }
+    const run = await self.router().run(request, meta, tools, id);
+    const out = map();
+    for (const field in ['text', 'messages', 'usage', 'turns', 'tool_calls', 'stop', 'error', 'model']) out.insert(field, run.get(field));
+    out
 }
 
 /// A request in a provider's own format (`format`: 'anthropic', 'openai', 'openai_chat', or 'gemini'), answered in

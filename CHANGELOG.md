@@ -63,6 +63,9 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   and the run comes back with its text, conversation, usage over every call, turns, tool calls, and why it stopped
   (`'denied'` when the policy refused a turn, which ends the run instead of throwing). A tool can call the policy
   that's running it (in Python too: the package now needs Stof 0.14.5).
+- **Python event handlers can call the policy:** a handler runs while the engine call that sent the event waits for
+  it (still before that call returns), so it can read or change the policy, Ex. upgrade a customer when a limit is
+  reached. Before, a call back into the engine from a handler raised.
 - **Tools from the policy, the app, or a request, in every way in:** a policy's `tools` section holds `#[tool]`
   functions (at any depth, so tools can be parsed into it), and a capability is a tool too unless it says
   `tool: false`. Any tool can name an `entitlement`: a feature gate (nothing is counted) that decides who's offered it

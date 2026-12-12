@@ -219,6 +219,36 @@ def test_a_failing_handler_never_breaks_the_call(policy, caplog):
     assert policy.remove_handler('broken')
 
 
+def test_a_handler_can_call_the_policy_that_sent_the_event():
+    # handlers run while the engine call waits for them (an async library function, Stof 0.14.5), so one can read or
+    # change the policy, and its event still arrives before the call returns
+    policy = Limitr("""
+    policy: {
+        credits: { call: { label: 'Call' } }
+        plans: {
+            free: { default: true, entitlements: { calls: { limit: { credit: 'call', value: 2 } } } }
+            pro: { entitlements: { calls: { limit: { credit: 'call', value: 100 } } } }
+        }
+    }""")
+    policy.ensure_customer('ann')
+    seen = []
+
+    def handler(name, value):
+        if name == 'meter-changed':
+            seen.append(policy.value('ann', 'calls'))
+        if name == 'meter-limit':
+            policy.set_customer_plan('ann', 'pro')   # a write from inside the event: an upgrade at the limit
+            seen.append('upgraded')
+
+    policy.add_handler('back', handler)
+    assert policy.allow('ann', 'calls', 1)
+    assert seen == [1.0], 'read the policy inside the event, before allow returned'
+    assert policy.allow('ann', 'calls', 1)
+    assert not policy.allow('ann', 'calls', 1), 'the limit, which upgrades ann from the handler'
+    assert seen[-1] == 'upgraded'
+    assert policy.allow('ann', 'calls', 1), 'on pro now'
+
+
 # -- the rest ------------------------------------------------------------------------------------------------------
 
 def test_exchange_and_credits(policy):
