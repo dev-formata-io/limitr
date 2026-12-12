@@ -1,156 +1,269 @@
-# Limitr for Python
+<h1 align="center">
+    <a href="https://limitr.dev">
+        <picture>
+            <source height="120" media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/White-Transparent-Limitr-ComboMark.svg">
+            <source height="120" media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/Green-Transparent-Limitr-ComboMark.svg">
+            <img height="120" alt="Limitr" src="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/Green-Transparent-Limitr-ComboMark.svg">
+        </picture>
+    </a>
+    <br>
+    <a href="https://www.npmjs.com/package/@formata/limitr"><img alt="npm" src="https://img.shields.io/npm/v/@formata/limitr?color=d8b4d0"></a>
+    <a href="https://pypi.org/project/limitr/"><img alt="PyPI" src="https://img.shields.io/pypi/v/limitr?color=3e8368"></a>
+    <a href="https://www.npmjs.com/package/@formata/limitr"><img alt="downloads" src="https://img.shields.io/npm/dt/%40formata%2Flimitr?label=downloads&color=6e3f6b"></a>
+    <a href="https://github.com/dev-formata-io/limitr/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-585b52"></a>
+    <a href="https://limitr.dev/docs/introduction"><img alt="docs" src="https://img.shields.io/badge/docs-limitr.dev-e8a33d"></a>
+    <a href="https://discord.gg/AUyAUnxAZJ"><img alt="discord" src="https://img.shields.io/badge/chat-discord-4fa07f"></a>
+</h1>
 
-**Most flexible usage billing & limits for AI.** Credits, metering, caps, and custom deals for every user and agent,
-in one policy that runs in your app and changes live.
+<h3 align="center">Connect, control, and monetize AI in your app.</h3>
 
-Limitr decides what each customer can use and what it costs. You write your plans, limits, and prices in one
-policy file. Before your app does something a customer pays for (a model call, an export, an API request), it asks
-Limitr: is this allowed? Limitr answers, counts the usage, and tells you what to bill and what it cost you. It runs
-inside your app, and [Limitr Cloud](https://limitr.dev) is the hosted side when you want it.
+<p align="center">
+    An open-source AI router that knows your customers: budgets, rate limits, usage-based pricing, model tiers, and fallback for every
+    model call, per customer, from one policy. It runs inside your app, under the SDK you already use.
+</p>
 
+<p align="center">
+    <a href="https://limitr.dev/docs/introduction">Docs</a> · <a href="https://limitr.dev">Limitr Cloud</a> · <a href="https://discord.gg/AUyAUnxAZJ">Discord</a> · <a href="https://x.com/cjcbuilds">@cjcbuilds</a>
+</p>
+
+Limitr is in production at AI companies. For example, one with over $7M in revenue rolled it out to a Fortune 500
+customer's 100,000+ users. It's downloaded more than 2,000 times a week.
+
+## Budgets, rate limits, and model tiers per customer
+
+```bash
+pip install limitr anthropic     # or: npm i @formata/limitr @anthropic-ai/sdk
 ```
-pip install limitr
-```
 
-## Quick start
+Each customer gets $10 of model calls a month and 30 calls a minute. A call asking for Opus runs on Opus while the
+customer's budget can afford it, then steps down to Sonnet, then Haiku, instead of failing. If a model's provider is
+down, the call moves to the next one.
 
-Here's a policy, `policy.yaml`. AI tokens cost the customer $20 per million and cost you $8. The free plan gets 50k
-tokens a month. The pro plan gets 2M, can go over (and pay for it), and can export PDFs:
+```python
+import anthropic
+from limitr import Limitr
 
-```yaml
+policy = Limitr("""
 policy:
   credits:
-    ai_token: { price: { amount: 0.00002 }, overhead_cost: 0.000008 }
+    call: { label: Call }
   plans:
     free:
       default: true
       entitlements:
-        chat: { limit: { credit: ai_token, value: 50000, resets: true } }
-    pro:
-      entitlements:
-        chat: { limit: { credit: ai_token, mode: soft, value: 2000000, resets: true } }
-        export_pdf: {}   # no limit: a feature flag
+        spend: { limit: { credit: usd, value: 10, resets: true, reset_sch: monthly } }
+        calls: { limit: { credit: call, value: 30, resets: true, reset_inc: 1min } }
+  router:
+    budget: spend
+    requests: calls
+    models: [anthropic/claude-opus-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-haiku-5-5]
+""", format='yaml')
+policy.ensure_customer('acme')
+
+# the one changed line: your Anthropic client, under the policy
+client = anthropic.Anthropic(http_client=policy.router().http_client())
+
+message = client.messages.create(
+    model='claude-opus-5-5', max_tokens=1024, messages=[{'role': 'user', 'content': 'Hello!'}],
+    extra_headers={'x-limitr-customer': 'acme'},
+)
 ```
 
+<details>
+<summary>The same in TypeScript</summary>
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+import { Limitr } from '@formata/limitr';
+
+const policy = await Limitr.new(`
+policy:
+  credits:
+    call: { label: Call }
+  plans:
+    free:
+      default: true
+      entitlements:
+        spend: { limit: { credit: usd, value: 10, resets: true, reset_sch: monthly } }
+        calls: { limit: { credit: call, value: 30, resets: true, reset_inc: 1min } }
+  router:
+    budget: spend
+    requests: calls
+    models: [anthropic/claude-opus-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-haiku-5-5]
+`, 'yaml');
+await policy.ensureCustomer('acme');
+
+// the one changed line: your Anthropic client, under the policy
+const anthropic = new Anthropic({ fetch: (await policy.router()).fetch });
+
+const message = await anthropic.messages.create(
+    { model: 'claude-opus-5-5', max_tokens: 1024, messages: [{ role: 'user', content: 'Hello!' }] },
+    { headers: { 'x-limitr-customer': 'acme' } },
+);
+```
+
+</details>
+
+Every call is priced from an open model catalog, capped to what's left of the budget, and settled at what it really
+cost. When a customer is over a limit, the call is refused before it reaches Anthropic, as the SDK's own error: a 429
+with `retry-after` for the per-minute limit (which the SDK retries on its own), or a 403 when the month's budget is
+gone. Your keys stay in your app, and prompts go only to the provider.
+
+Policies are [Stof](https://stof.dev), a superset of JSON that can also hold code (see [your rules](#what-it-controls)).
+YAML, JSON, and TOML load too, as above.
+
+**Let your coding agent wire it up:** `npx skills add dev-formata-io/limitr` gives Claude Code, Cursor, Codex, and
+others the Limitr skills. Then ask it to put your model calls under Limitr.
+
+## Or try it in 2 minutes
+
+No policy, no customers. Put the router under your client, and every call is priced and reported:
+
 ```python
+import anthropic
 from limitr import Limitr
 
-limitr = Limitr(open('policy.yaml').read(), 'yaml')
-limitr.add_handler('billing', lambda name, event: print('bill acme:', event['overage_price']) if name == 'meter-overage' else None)
+limitr = Limitr()
+def log(name, call):
+    if name == 'router-call':
+        print(f"{call['model']}: {call['usage']['input']} in, {call['usage']['output']} out, ${call['cost']}")
+limitr.add_handler('log', log)
 
-limitr.ensure_customer('acme', 'pro')
-limitr.allow('acme', 'export_pdf')        # True
-limitr.allow('acme', 'chat', 2_100_000)   # True, 100k over the limit, so it prints "bill acme: 2.0"
-
-limitr.ensure_customer('ada')             # no plan given, so ada is on free
-d = limitr.check('ada', 'chat', 60_000, detail=True)
-print(d['allowed'], d['reason'], d['remaining'])   # False limit 50000.0
+client = anthropic.Anthropic(http_client=limitr.router().http_client())
+client.messages.create(model='claude-sonnet-5-5', max_tokens=256, messages=[{'role': 'user', 'content': 'Hi!'}])
+# claude-sonnet-5-5: 9 in, 12 out, $0.000138
 ```
 
-Policies can also be JSON, TOML, a dict, or [Stof](https://stof.dev) (the default, for functions and rules of your
-own). The [tutorial](https://github.com/dev-formata-io/limitr/tree/main/python/tutorial) goes from here in 15 short,
-runnable chapters.
+It works the same with the OpenAI SDK (`openai.OpenAI(http_client=router.http_client())`), with async clients
+(`router.async_http_client()`), and with no SDK at all (`router.chat`, `router.stream`). In TypeScript, it's
+`new Anthropic({ fetch: router.fetch })`. Add a policy when you want limits.
 
-## LLM calls: reserve, then settle
+## Why not a gateway?
 
-A call's size is only known when it's done, and calls run at the same time. Hold room first, then record what the call
-really used:
+Gateways like LiteLLM, Portkey, and Bifrost are proxy servers your model calls go through. Limitr is a library your
+app runs.
+
+| | Limitr | A gateway |
+| --- | --- | --- |
+| Where it runs | In your app's process | A separate server in front of your providers |
+| Per-call network hop | None | One more, to the gateway |
+| Who a call is for | Your customers, plans, and entitlements | API keys you issue (virtual keys) |
+| Budgets and limits per customer | From the same policy as the rest of your product | Per key, kept in the gateway's database |
+| Pricing, credits, and billing | In the same policy: what each call costs you and what you charge | Cost tracking; billing is a separate system |
+| Changing how it routes | Replace any step of the router in the policy | Configuration and plugins |
+| From any language | TypeScript and Python in process; any client through `router.listen` | Any language over HTTP |
+
+A gateway is a good fit when many apps in many languages share one set of provider keys. Limitr is built for the
+other case: your product's model calls, decided by who your customer is and what they pay for.
+
+## What it controls
+
+**Model calls.** Anthropic, OpenAI, Google Gemini, xAI, DeepSeek, Groq, Mistral, Cerebras, Together AI, Fireworks AI,
+OpenRouter, and local models (Ollama, vLLM, LM Studio), each priced from the open catalog. Your own model, a vendor's
+SDK, or a company gateway can be a provider too.
+
+**Tools and agents.** Tools from the policy or your app, offered only to customers whose plan includes them.
+`router.run` runs an agent's tool loop with every turn under the policy, and `router.listen` puts Claude Code and the
+Claude Agent SDK under it too.
+
+**Credits your customers see.** Define the credits your product runs on (tokens, requests, dollars, or your own
+units), price them, include them in plans, and sell top-ups. Limitr keeps every customer's balance and spends it on
+anything you meter, model calls included, so "500 credits a month, then buy more" is a few lines of policy.
+
+**The rest of your product.** The same policy holds plans, seats, feature flags, and rollouts, and prices everything
+you meter at what you charge and what it costs you, so margin per customer, feature, and model is just there:
 
 ```python
-hold = limitr.reserve('ada', 'chat', 4096)         # or leave the value out to hold the predicted size
-if not hold:
-    return 'out of tokens'
-res = client.messages.create(model=model, max_tokens=4096, messages=messages)
-limitr.settle('ada', 'chat', hold, res.usage.input_tokens + res.usage.output_tokens,
-              {'model': model, 'input': res.usage.input_tokens, 'output': res.usage.output_tokens})
+# with export_pdf and api_calls in the customer's plan
+policy.allow('acme', 'export_pdf')        # a feature flag: True or False
+policy.allow('acme', 'api_calls', 1)      # metered, priced, and limited like any model call
 ```
 
-## Events and state
+**Your rules.** Every step of the router is a function the policy can replace: route by plan, by margin, or by your
+own model's pick. Policy code runs sandboxed, with no network, files, or environment unless your app allows them.
 
-```python
-limitr.add_handler('billing', lambda name, event: print(name, event))   # objects arrive as dicts
+## How it runs
 
-saved = limitr.customers()          # all customer state: store it anywhere
-restored = Limitr(policy_source)
-restored.load_customers(saved)
+```
+  ┌─ your app, one process ──────────────┐                ┌─ Limitr Cloud, optional ──┐
+  │                                      │                │                           │
+  │  your code                           │                │  publish prices live      │
+  │     │  a model call, via your SDK    │ policy, prices │  billing and invoices     │
+  │     v                                │<───────────────│  contracts and forecasts  │
+  │  Limitr router <──> Limitr engine    │                │  Limitr Analyst           │
+  │     │               your policy and  │───────────────>│  every customer's usage   │
+  │     │               your customers   │ usage, events  │                           │
+  │     │                                │                │                           │
+  └─────┼────────────────────────────────┘                └───────────────────────────┘
+        │  straight to the provider, with your keys
+        v
+  your model providers
 ```
 
-Event handlers run during the call that sent the event, so don't call the policy from one; queue the work instead.
+Limitr isn't a proxy or a service your app calls. The router and the engine run inside your app, like any library:
+each call is decided right there, against your policy and your customers, and goes straight to the provider with your
+own keys. Nothing else is in the path of a call.
+
+The engine is free and open source, and runs on its own. You keep the policy in your repo and customer data in your
+own database ([how](https://github.com/dev-formata-io/limitr/blob/main/python/tutorial/11-running-it-in-your-app.md)).
 
 ## Limitr Cloud
 
-The same calls, with the policy, customer state, ledgers, invoices, contracts, and Limitr Analyst managed in
-[Limitr Cloud](https://limitr.dev):
+**The engine decides every call. [Limitr Cloud](https://limitr.dev) runs the business around it.** It's fully managed
+and turn-key: connect with one changed line (`Limitr.cloud(token)`) and get the billing, contracts, forecasting,
+and change management you'd otherwise build and run yourself. It works from the side, over one background connection,
+so it's never in the path of a call.
 
-```python
-import os
-from limitr import Limitr
+|  | The open-source engine | With Limitr Cloud |
+|---|---|---|
+| **Prices and rules** | A file in your repo, changed with a deploy | Edited live, tested on real traffic, published to every server, rolled back in a click |
+| **Billing** | Yours to build | A ledger of every call, invoices through your own Stripe (or Maxio, Chargebee, ACH), revenue recognition |
+| **Custom deals** | Code per customer | Custom contracts, commitments, and renewals, with live usage rules and prices per account |
+| **Forecasting** | Yours to build | Forecasts of usage, revenue, and commitments, from real usage |
+| **Margin** | Your own queries | Limitr Analyst simulates a change across accounts, features, and vendors before you make it |
+| **Change management** | Pull requests | Every change versioned and rolled out across all your codebases, accounts, vendors, and users |
 
-limitr = Limitr.cloud(os.environ['LIMITR_TOKEN'])   # None if Cloud refuses the token (it logs why)
+Start on the free plan, and Limitr never takes a share of your revenue. If you leave, the same policy keeps running on
+the open-source engine. [Start free](https://cloud.limitr.dev/?signup) or see [pricing](https://limitr.dev/pricing).
 
-limitr.ensure_customer('ada')       # loaded from Cloud if it has her, else created here
-if limitr.allow('ada', 'chat', 1200):
-    ...
+## Learn it
 
-limitr.close()                      # on shutdown: sends the usage still batched
-```
+- **Router tutorial:** eleven short programs, from a first call to agents and the Claude Agent SDK, in
+  [Python](https://github.com/dev-formata-io/limitr/tree/main/python/tutorial/router) and
+  [TypeScript](https://github.com/dev-formata-io/limitr/tree/main/typescript/tutorial/router).
+- **Main tutorial:** policies, plans, pricing, and running it in your app, in
+  [Python](https://github.com/dev-formata-io/limitr/tree/main/python/tutorial) and
+  [TypeScript](https://github.com/dev-formata-io/limitr/tree/main/typescript/tutorial).
+- **[Docs](https://limitr.dev/docs/introduction)**, and the [changelog](https://github.com/dev-formata-io/limitr/blob/main/CHANGELOG.md).
+- **For coding agents:** `npx skills add dev-formata-io/limitr` gives Claude Code, Cursor, Codex, and others the
+  Limitr skills (policies, the router, both SDKs), so your agent writes Limitr right.
 
-The policy follows what you publish in Cloud, live. A customer the engine hasn't seen is loaded from Cloud the first
-time a call needs it, and usage goes back to Cloud over a WebSocket, batched (`batch_ms`, 250 by default). Calls are
-refused while the connection is down (`deny_unconnected=True`, the default), and it reconnects on its own.
+[Limitr Network](https://github.com/dev-formata-io/limitr/tree/main/src/network) lets your services sell to agents,
+paid with signed vouchers instead of API keys. The engine can also be used
+from [Stof](https://stof.dev) directly.
 
-## Limitr Network
+## Get involved
 
-Services that sell to agents, and agents that pay for them, with signed vouchers instead of API keys. A service
-publishes its plans and routes from its policy, and serves them with one handler:
+- **Add a provider or a model.** A provider is one file and one import line, and the tests check it with no test to
+  write: see the [catalog guide](https://github.com/dev-formata-io/limitr/blob/main/src/router/catalog/README.md).
+  Prices go stale fast, so corrections are always welcome.
+- **Tell us what you need.** [Open an issue](https://github.com/dev-formata-io/limitr/issues), or come talk on
+  [Discord](https://discord.gg/AUyAUnxAZJ).
+- **Using Limitr in your product?** We'd like to hear about it, and help:
+  [book a call with the founders](https://calendly.com/d/ctjd-5gm-qqc/limitr-demo-with-founders).
 
-```python
-network = weather.network(secret_key=os.environ['WEATHER_SECRET_KEY'])
-app = network.wsgi(lambda call: {'city': call.query.get('city'), 'forecast': 'sunny'})   # gunicorn, Flask, Django
-```
+## License
 
-An agent signs a voucher (up to this much, on this plan, until then) and gets the service's routes as tools:
+Apache 2.0. See [LICENSE](https://github.com/dev-formata-io/limitr/blob/main/LICENSE).
 
-```python
-agent = Limitr('policy: {}')
-tools = agent.network().connect('https://weather.example', 'agent', 0.03, time.time() * 1000 + 3_600_000)
-agent.claude_tools()                                          # pass to Claude as `tools`
-agent.run_capability('acme_weather_forecast', {'city': 'Boston'})
-```
+<br/><br/><br/>
 
-The [Network tutorial](https://github.com/dev-formata-io/limitr/tree/main/python/tutorial/network) covers metering,
-a provider's own tools, operators and budgets, and identity and discovery, and
-[`demos/network`](https://github.com/dev-formata-io/limitr/tree/main/python/demos/network) runs a provider and an agent
-in two processes. It's the same protocol as the TypeScript SDK's, so either side can be either language.
-
-## Limitr Router
-
-Every model call your app makes, under the policy's `router` hooks (allow, reserve, cap, or refuse before the call;
-settle what it cost after), in one line on the provider's SDK you already use:
-
-```python
-router = limitr.router(customer='acme', feature='chat')
-client = anthropic.Anthropic(http_client=router.http_client())   # async: router.async_http_client()
-```
-
-Or with no provider SDK: `router.chat(request)` and `router.stream(request)` call the provider directly. Each call ends
-with a `router-call` event (tokens, cost in USD, outcome), and nothing from a prompt or answer is kept unless the
-policy asks. The hooks and the model catalog are in the
-[router reference](https://github.com/dev-formata-io/limitr/blob/main/skill/limitr/references/router.md).
-One `Limitr` serves model calls from many threads at once: a call lets go of the engine while it waits on the provider.
-
-## Notes
-
-- Every method is one engine call, run one at a time (a lock guards the document), so a single `allow` is safe across
-  threads. Use `reserve` and `settle` when concurrent calls must not overspend together.
-- Method names match the TypeScript SDK in snake_case (`ensureCustomer` is `ensure_customer`), and options are
-  keyword arguments (`allow(customer, entitlement, value, detail=True)`).
-- Skills teach your coding agent to use Limitr: `limitr-py` (this SDK), `limitr` (policies, every engine function,
-  and every event), `limitr-network`, and `stof`. Install them in your project with
-  `npx skills add dev-formata-io/limitr` (needs Node.js; works with Claude Code, Cursor, Codex, and most other
-  agents). They're also zips on the [latest release](https://github.com/dev-formata-io/limitr/releases/latest) (for Claude Desktop and
-  claude.ai), and in the Limitr plugin for Claude Code (`/plugin marketplace add dev-formata-io/limitr`).
-
-Docs: [limitr.dev](https://limitr.dev). Policy semantics: the [policy reference](https://limitr.dev/docs/reference/policy).
-Source: [github.com/dev-formata-io/limitr](https://github.com/dev-formata-io/limitr). Chat:
-[Discord](https://discord.gg/AUyAUnxAZJ). Apache 2.0.
+<h3 align="center">
+    <a href="https://limitr.dev">
+        <picture>
+            <source width="100%" media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/White-Transparent-Limitr-ComboMark.svg">
+            <source width="100%" media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/Green-Transparent-Limitr-ComboMark.svg">
+            <img width="100%" alt="Limitr" src="https://raw.githubusercontent.com/dev-formata-io/limitr/main/content/Green-Transparent-Limitr-ComboMark.svg">
+        </picture>
+    </a>
+</h3>

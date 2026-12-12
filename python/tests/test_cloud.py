@@ -304,9 +304,12 @@ def test_disconnected_calls_are_refused_then_it_reconnects(cloud):
         assert wait_for(lambda: not policy.connected, 2)
         d = policy.allow('ada', 'api', 1, detail=True)
         assert d['allowed'] is False and d['reason'] == 'unconnected'
+        hellos = len(cloud.hellos)
         cloud.refuse = False
         assert wait_for(lambda: policy.connected, 5)      # it reconnects on its own
-        assert cloud.hellos[-1]['customers'] == ['ada']   # saying which customers it holds
+        # saying which customers it holds (Cloud records the hello on its own thread: wait for it)
+        assert wait_for(lambda: len(cloud.hellos) > hellos, 5)
+        assert cloud.hellos[-1]['customers'] == ['ada']
         assert policy.allow('ada', 'api', 1)
     finally:
         policy.close()
