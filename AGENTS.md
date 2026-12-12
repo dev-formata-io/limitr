@@ -30,8 +30,9 @@ Regenerate after any change to `src/` (the SDKs carry the compiled engine), and 
 The engine's `ver version` in `src/spec/limitr.stof` is the version. A release sets the same one in: `pkg.stof`,
 `typescript/package.json` (and its lock file), `typescript/main.ts` (`LIMITR_SDK_VERSION`), `python/pyproject.toml`,
 `python/limitr/__init__.py` (`__version__`), `python/limitr/engine.py` (`SDK_VERSION`),
-`plugin/.claude-plugin/plugin.json`, the `stof add` line in `README.md`, and a `## <version>` section in
-`CHANGELOG.md`. `release.yml` checks all of them. The engine version also shows in the skills' `policy.md` and the
+`plugin/.claude-plugin/plugin.json`, and a `## <version>` section in `CHANGELOG.md`.
+`.github/check-versions.sh` checks all of them, in CI on every push and again before a release. The release notes
+get the `stof add` line for `limitr.pkg` from `release.yml`, with the version filled in. The engine version also shows in the skills' `policy.md` and the
 Cloud test (`python/tests/test_cloud.py`).
 
 ## Stof, the dependency

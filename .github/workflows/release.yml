@@ -41,18 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Versions match
-        run: |
-          v=$(grep -m1 'ver version:' src/spec/limitr.stof | sed -E 's/.*ver version: *([0-9.]+).*/\1/')
-          echo "releasing $v"
-          grep -q "version: $v" pkg.stof || { echo "pkg.stof is not $v"; exit 1; }
-          grep -q "\"version\": \"$v\"" typescript/package.json || { echo "typescript/package.json is not $v"; exit 1; }
-          grep -q "^version = \"$v\"" python/pyproject.toml || { echo "python/pyproject.toml is not $v"; exit 1; }
-          grep -q "__version__ = '$v'" python/limitr/__init__.py || { echo "python/limitr/__init__.py is not $v"; exit 1; }
-          grep -q "\"version\": \"$v\"" plugin/.claude-plugin/plugin.json || { echo "plugin.json is not $v"; exit 1; }
-          grep -q "LIMITR_SDK_VERSION = '$v'" typescript/main.ts || { echo "typescript/main.ts LIMITR_SDK_VERSION is not $v"; exit 1; }
-          grep -q "SDK_VERSION = '$v'" python/limitr/engine.py || { echo "python/limitr/engine.py SDK_VERSION is not $v"; exit 1; }
-          grep -q "^## $v" CHANGELOG.md || { echo "CHANGELOG.md has no $v section"; exit 1; }
-          grep -q "releases/download/v$v/limitr.pkg" README.md || { echo "README.md's stof add line is not v$v"; exit 1; }
+        run: bash .github/check-versions.sh
       - name: Install the stof CLI
         run: curl --proto '=https' --tlsv1.2 -LsSf "$STOF_CLI" | sh
       - name: Engine tests
@@ -193,6 +182,7 @@ jobs:
           v=$(grep -m1 'ver version:' src/spec/limitr.stof | sed -E 's/.*ver version: *([0-9.]+).*/\1/')
           if ! gh release view "v$v" > /dev/null 2>&1; then
             awk -v h="## $v" '$0 == h { f = 1; next } /^## / { if (f) exit } f' CHANGELOG.md > notes.md
+            printf '\n### Using the engine from Stof\n\n```bash\nstof add https://github.com/%s/releases/download/v%s/limitr.pkg limitr\n```\n\nThen `import '"'"'@limitr'"'"';` in a Stof document. `limitr.bstf` is the engine as one document, for a host that loads Stof itself.\n' "$GITHUB_REPOSITORY" "$v" >> notes.md
             gh release create "v$v" --target "$GITHUB_SHA" --title "Limitr $v" --notes-file notes.md --latest
           fi
           have=$(gh release view "v$v" --json assets -q '.assets[].name')
