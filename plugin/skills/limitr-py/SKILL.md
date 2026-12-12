@@ -332,8 +332,8 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
   written in Python, `{'weather': {'description', 'schema', 'entitlement'?, 'run': lambda args: ...}}`. Each turn is a
   call under the policy. It returns `{text, messages, usage, turns, tool_calls, stop, error, model}`, with `stop` as
   in TypeScript (`'end'`, `'denied'` when the policy refused a turn, a limit, ...); a refusal ends the run instead of
-  raising. A tool that raises gives the model the error. For now, a Python tool can't call back into the same policy
-  during the run. The request's `'limits': {'turns', 'tool_calls', 'time'}` (time in ms).
+  raising. A tool that raises gives the model the error. A tool runs while the run waits for it, so it can
+  call the same policy (Ex. read a customer's usage). The request's `'limits': {'turns', 'tool_calls', 'time'}` (time in ms).
 - **`router.listen(port=0, host='127.0.0.1', upstream=None)`** starts a server on this machine, on a thread of its
   own, for clients you can't give `http_client()`, such as the Claude Agent SDK (Claude Code runs as a process of its
   own): `ClaudeAgentOptions(env={'ANTHROPIC_BASE_URL': server.url, 'ANTHROPIC_CUSTOM_HEADERS': 'x-limitr-customer:

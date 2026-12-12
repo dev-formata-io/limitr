@@ -172,8 +172,8 @@ class LimitrRouter:
         narrows them), and `tools` can add a dict of tools written in Python, by name: each a dict with
         `description`, `schema` (a JSON schema for its arguments), `run`, a function that takes the arguments as a
         dict, and optionally `entitlement` (a feature gate: without it, the tool isn't offered, or a call is refused). What it returns goes back to the model (a str as it is, anything else as JSON); what it
-        raises goes back as an error the model can act on. A tool runs on the thread making the call, and can't call
-        this policy (its document is busy with the run).
+        raises goes back as an error the model can act on. A tool runs on the thread making the call, while the run
+        waits for it, so it can call this policy too (Ex. `policy.value(customer, 'refunds')`).
 
             run = router.run({
                 'model': 'anthropic/claude-sonnet-5-5',
@@ -368,7 +368,9 @@ class LimitrRouter:
             def setup(d: 'Doc') -> None:
                 d.call('LimitrRouter.load', [])
                 limitr._apply_router_catalog(d)   # a live catalog from Limitr Cloud, if one came
-                d.lib('LimitrTools', 'run', _run_tool)   # the tools router.run's requests give, written in Python
+                # the tools router.run's requests give, written in Python: async, so a tool runs with the document let
+                # go and can call this policy (Ex. read a customer's usage) while the run waits for it
+                d.lib('LimitrTools', 'run', _run_tool, True)
             limitr.module('LimitrRouter', _router(), setup)
             doc = limitr.doc
         if id(doc) not in self._configured:

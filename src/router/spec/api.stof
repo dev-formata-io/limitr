@@ -146,9 +146,7 @@ async fn run(request: map!, meta: map = null, tools: list = null, id: str = null
 async fn forward(format: str!, body: unknown, meta: map = null, provider: str = null) -> map {
     const router = self.router();
     const options = router.forward_options(format, body, provider, meta);
-    // a Stof whose forward takes options (after 0.14.4) gets them; before it, the router's copy of forward does
-    if (<Ai>.forward.params().len() >= 6) return await router.ai.forward(format, body, router, provider, meta, options);
-    await <Router>.forward_with(router.ai, format, body, router, provider, meta, options)
+    await router.ai.forward(format, body, router, provider, meta, options)
 }
 
 

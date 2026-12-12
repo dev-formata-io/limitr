@@ -1298,38 +1298,6 @@ Router: {
         options
     }
 
-    #[static]
-    /// Ai.forward with `options` (request fields over the body's own), for a Stof whose forward doesn't take them yet
-    /// (0.14.4 and before): the same steps, so forwarded calls behave the same either way. Remove once Limitr needs
-    /// a Stof whose forward takes options.
-    async fn forward_with(ai: obj, format: str, body: unknown, handlers: unknown, provider: str, meta: map, options: map) -> map {
-        const adapter = <Ai>.adapters.get(format);
-        if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
-        const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
-        if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
-        const decoded = <Ai>.forwarded(format, adapter, parsed, provider, meta);
-        for (const (key, value) in options ?? map()) {
-            if (key != 'stream' && key != 'forwarded') decoded.insert(key, value);
-        }
-        const streamed = decoded.get('stream') == true;
-        decoded.remove('stream');
-        const request = <Ai>.owned(decoded);
-        try {
-            if (!streamed) {
-                const response = await ai.chat(request, handlers);
-                const text = response.parent()?.raw ?? adapter.encode(response); // the provider's own answer, when passed through
-                drop(request);
-                return {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': text};
-            }
-            const call = await ai.stream(request, handlers);
-            call.forward = {'format': format, 'state': map(), 'request': request};
-            return {'status': 200, 'headers': {'content-type': 'text/event-stream', 'cache-control': 'no-cache'}, 'stream': call};
-        } catch (error) {
-            drop(request);
-            return <Ai>.forward_error(adapter, typeof error == 'map' ? error : <Ai>.failure('server', error as str));
-        }
-    }
-
     /**
      * A request run as an agent (the AI package's `agent`): the model is called, the tools it asks for run, their
      * results go back, and it repeats until the model is done or a limit is reached (`limits`: `turns`,

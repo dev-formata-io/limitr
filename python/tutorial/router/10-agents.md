@@ -67,8 +67,8 @@ It's sunny and 21°C in Boston, so a t-shirt is all you need.
 
 The model sees `weather` and `what_to_wear` side by side, and may call both. A tool's `run` in your app gets the
 model's arguments as a dict: a database query, a call to another service, anything. What it returns goes back to the
-model (a string as it is, anything else as JSON). When it raises, the model sees the error and the run goes on. For now, it can't call back into the same policy
-during the run. Give
+model (a string as it is, anything else as JSON). When it raises, the model sees the error and the run goes on. It runs while the run waits for it, so it can call
+the same policy too (Ex. read the customer's usage). Give
 it an `'entitlement'` and it's gated like the policy's tools. A tool of yours with the same name as one of the
 policy's wins. `'policy_tools': False` on the request offers none of the policy's, and a list of names offers only
 those.

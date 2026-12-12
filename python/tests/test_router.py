@@ -930,6 +930,8 @@ def test_router_run_is_an_agent_loop_under_the_policy_with_tools_written_in_pyth
 
     def weather(args):
         asked.append(args['city'])
+        # a tool can call the policy that's running it (it runs while the run waits): here, the turns counted so far
+        assert policy.value('acme', 'calls') == 1, 'read mid-run'
         return f"Sunny in {args['city']}"
 
     run = router.run(request(weather))

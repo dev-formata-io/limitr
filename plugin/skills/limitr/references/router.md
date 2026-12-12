@@ -229,9 +229,7 @@ The AI package retries and falls back; the router's hooks run on every try.
   retries, with no SDK to do it. With `models`, it also gives the models after the call's as its `fallback`.
   `forward_options` is a function on the router: a policy can override it (Ex. to keep retries for an SDK set to
   `maxRetries: 0`).
-- **Stof versions:** the options reach the request through `ai.forward`'s `options` in a Stof that has them (after
-  0.14.4), and through the router's own copy of `forward` before that (`<Router>.forward_with`), so forwarded calls
-  behave the same either way.
+- The options reach the request through `ai.forward`'s `options` (Stof 0.14.5 and later).
 
 ## The call (RouterCall)
 

@@ -32,8 +32,7 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
 - **Calls through a provider's SDK are retried by the SDK, not the router as well:** a forwarded request gets
   `retries: 0` (`router.forward_options`, which a policy can override), so a rate limit or an outage is retried once
   by the SDK (honouring `retry-after`) instead of up to three times by the router for each of the SDK's tries.
-  `router.chat` and `router.stream` keep the AI package's retries and `fallback` models. On a Stof whose
-  `ai.forward` takes `options` (after 0.14.4) the router uses it; before that, its own copy of `forward`.
+  `router.chat` and `router.stream` keep the AI package's retries and `fallback` models.
 - **Model tiers (`router.models`):** models listed best first ('provider/model'); a call to one of them runs on the
   first, from its own model down, that its tokens and budget entitlements can give the whole `max_tokens` it asked
   for, each tier priced at its own prices, and trimmed on the first that fits at all when none fits whole. Per tier
@@ -62,7 +61,8 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
   runs the tools it asks for, sends the results back, and repeats until the model is done, with each turn a call under
   the policy. The tools are written in the app's own language (`tools: { weather: { description, schema, run } }`),
   and the run comes back with its text, conversation, usage over every call, turns, tool calls, and why it stopped
-  (`'denied'` when the policy refused a turn, which ends the run instead of throwing).
+  (`'denied'` when the policy refused a turn, which ends the run instead of throwing). A tool can call the policy
+  that's running it (in Python too: the package now needs Stof 0.14.5).
 - **Tools from the policy, the app, or a request, in every way in:** a policy's `tools` section holds `#[tool]`
   functions (at any depth, so tools can be parsed into it), and a capability is a tool too unless it says
   `tool: false`. Any tool can name an `entitlement`: a feature gate (nothing is counted) that decides who's offered it
@@ -194,8 +194,8 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
 
 - **Events whose value is a map reach the app as JSON text**, like events whose value is an object (they arrived as
   a JavaScript `Map` or a Python `dict`). The engine's own events are objects, so they're unchanged.
-- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.4` and the Python SDK on `stof>=0.14.4,<0.15`,
-  and the engine is compiled with the stof CLI 0.17.4. The engine and the SDK APIs are unchanged, and every existing
+- **Stof 0.14:** the TypeScript SDK depends on `@formata/stof` `^0.14.5` and the Python SDK on `stof>=0.14.5,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.5. The engine and the SDK APIs are unchanged, and every existing
   test passes as before. What the SDKs get from Stof:
   - **Faster decisions:** Stof 0.13's runtime is 2 to 3 times faster on most benchmarks, with collections in about half
     the memory; 2,000 Limitr decisions went from 2.5 s to 1.3 s.
@@ -210,6 +210,9 @@ same compiled spec, so this changelog covers the spec and the SDKs together. The
     from 111 s to about 15 s.
   - **Rate limit refusals (0.14.4):** a `before` refusal with `kind: 'rate_limit'` reaches a provider's SDK as its
     429, which the SDK retries on its own.
+  - **Forwarded options, thrown values, and Python callbacks (0.14.5):** `ai.forward` takes the router's request
+    options (its retries and fallback), a failed call carries what the engine threw, and a Python tool can call back
+    into the policy that's running it.
 - **Two Stof changes can affect a policy's own Stof code** (its functions, not its fields), as of Stof 0.13; the
   engine itself needed no change:
   - **Indexing is by key:** `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`, so `m[0]` on a map or an object is

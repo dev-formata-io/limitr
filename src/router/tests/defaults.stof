@@ -902,11 +902,11 @@ async fn a_forwarded_call_is_left_to_the_sdk_to_retry() {
     const meta = {'customer': 'forward_retry_1'};
     const options = policy.router.forward_options('anthropic', body);
     assert_eq(options, {'retries': 0});
-    const answer = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, meta, options);
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, meta, options);
     assert_eq(answer.get('status'), 529, 'the overload goes back to the SDK, which retries it');
     assert_eq(<TestRouting>.sent(policy).len(), 1, 'tried once in the router');
     assert_eq(policy.held('forward_retry_1', 'spend'), 0);
-    const again = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, meta, options);
+    const again = await policy.router.ai.forward('anthropic', body, policy.router, null, meta, options);
     assert_eq(again.get('status'), 200, "the SDK's retry");
 
     // without options (Ex. a host calling ai.forward itself), the Ai retries as it always has
@@ -930,7 +930,7 @@ async fn forward_options_can_fall_back() {
     ]);
     const body = {'model': 'claude-sonnet-5-5', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Hi'}]};
     const options = {'retries': 0, 'fallback': ['anthropic/claude-haiku-5-5']};
-    const answer = await <Router>.forward_with(policy.router.ai, 'anthropic', body, policy.router, null, {'customer': 'forward_fallback_1'}, options);
+    const answer = await policy.router.ai.forward('anthropic', body, policy.router, null, {'customer': 'forward_fallback_1'}, options);
     assert_eq(answer.get('status'), 200);
     const events = <TestRouting>.events(self, 'forward_fallback_1');
     assert_eq(events.map((event: map): str => event.get('outcome')), ['error', 'ok']);
