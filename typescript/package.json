@@ -1,7 +1,7 @@
 {
     "name": "@formata/limitr",
     "version": "0.9.0",
-    "description": "Limits, credits, and billing inside your AI product: an open-source engine that decides what each customer can do, what it costs you, and what to bill, on every call, in-process.",
+    "description": "Connect, control, and monetize AI in your app. An open-source AI router that knows your customers: budgets, rate limits, usage-based pricing, credits, and model fallback per customer, from one policy, inside your app.",
     "author": "Formata, Inc. (https://limitr.dev)",
     "type": "module",
     "main": "./dist/main.js",
@@ -46,6 +46,12 @@
         "typescript": "^5.3.3"
     },
     "keywords": [
+        "ai-router",
+        "llm-router",
+        "ai-gateway",
+        "anthropic",
+        "openai",
+        "ai-agents",
         "limitr",
         "pricing",
         "usage-based-pricing",
