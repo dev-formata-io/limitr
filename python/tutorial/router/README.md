@@ -20,6 +20,8 @@ pip install limitr anthropic
 9. [Tools](09-tools.md): the policy's tools and your own, gated by entitlement, through a provider's SDK
 10. [Agents](10-agents.md): `router.run`, the tool loop done for you, with the policy's tools and yours
 11. [The Claude Agent SDK](11-claude-agent-sdk.md): `router.listen`, for clients you can't give an HTTP client, and the hooks for tools
+12. [Charging for it](12-charging-for-it.md): soft limits, prices that follow the cost, and each call's bill
+13. [Provider limits](13-provider-limits.md): caps across every customer, and stepping down a tier when they're crossed
 
 Model answers differ run to run, so each chapter shows what its program prints "something like". The router's full
 reference is the limitr skill's `references/router.md`.

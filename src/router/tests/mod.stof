@@ -20,3 +20,4 @@ import './router' as TestRouter;
 import './catalog' as TestCatalogs;
 import './defaults' as TestRouterDefaults;
 import './tools' as TestRouterTools;
+import './modes' as TestRouterModes;

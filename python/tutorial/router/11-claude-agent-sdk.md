@@ -25,7 +25,7 @@ policy: {
             entitlements: { spend: { limit: { credit: 'usd', value: 1, resets: true, reset_sch: 'daily' } } }
         }
     }
-    router: { budget: 'spend' }
+    router: { cost: 'spend' }
 }""")
 policy.ensure_customer('acme')
 

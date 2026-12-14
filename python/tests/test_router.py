@@ -233,7 +233,7 @@ policy: {
         calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } }
         spend: { limit: { credit: 'usd', value: 0.01 } }
     } } }
-    router: { requests: 'calls', budget: 'spend' }
+    router: { requests: 'calls', cost: 'spend' }
 }'''
 
 
@@ -612,7 +612,7 @@ def test_declared_models_a_call_the_asked_tier_cant_afford_whole_runs_on_the_nex
         } } }
         router: {
             models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
-            budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+            cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
         }
     }'''
     for stream in (False, True):
@@ -668,7 +668,7 @@ def test_a_budget_by_the_minute_is_each_sdks_rate_limit_error_and_by_the_month_i
     for reset, error_name, message, longest in [('reset_inc: 1min', 'RateLimitError', 'spending too fast', 60),
                                                 ("reset_sch: 'monthly'", 'PermissionDeniedError', 'out of budget', 31 * 86400)]:
         by = ("policy: { plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', "
-              "value: 0.0001, resets: true, " + reset + " } } } } } router: { budget: 'spend' } }")
+              "value: 0.0001, resets: true, " + reset + " } } } } } router: { cost: 'spend' } }")
         for adapter, provider, model in [('anthropic', 'anthropic', 'claude-sonnet-5-5'),
                                          ('openai', 'openai', 'gpt-6.2-sol'),
                                          ('openai_chat', 'openai', 'gpt-6.2-sol')]:
@@ -688,7 +688,7 @@ def test_a_model_of_your_own_is_a_provider_priced_from_the_policys_catalog_and_h
     own = """policy: {
         plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
         router: {
-            budget: 'spend'
+            cost: 'spend'
             catalog: { providers: { mine: { models: { v1: { label: 'Mine v1', context: 8000, prices: { input: 1, output: 2 } } } } } }
         }
     }"""
@@ -744,7 +744,7 @@ def test_a_provider_the_catalog_doesnt_have_in_a_format_it_knows_for_chat_and_it
     acme = """policy: {
         plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
         router: {
-            budget: 'spend'
+            cost: 'spend'
             catalog: { providers: { acme: { adapter: 'openai_chat', hosts: ['HOST'], key: 'acme',
                 models: { 'acme-1': { label: 'Acme 1', context: 32000, prices: { input: 3, output: 6 } } } } } }
         }

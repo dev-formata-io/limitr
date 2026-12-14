@@ -63,7 +63,7 @@ policy: {
         calls: { limit: { credit: 'request', value: 2, resets: true, reset_inc: 1min } }
         spend: { limit: { credit: 'usd', value: 0.01 } }
     } } }
-    router: { requests: 'calls', budget: 'spend' }
+    router: { requests: 'calls', cost: 'spend' }
 }`;
 
 /** A policy, its customers, and a router (with `init`); the policy's router-call events land in `events`. */
@@ -444,7 +444,7 @@ await test("declared models: a call the asked tier can't afford whole runs on th
         } } }
         router: {
             models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
-            budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+            cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
         }
     }`;
     for (const stream of [false, true]) {
@@ -507,7 +507,7 @@ await test("a budget by the minute is each SDK's rate limit error with retry-aft
     ]) {
         const BY = `policy: {
             plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 0.0001, resets: true, ${reset} } } } } }
-            router: { budget: 'spend' }
+            router: { cost: 'spend' }
         }`;
         for (const [adapter, provider, model] of [
             ['anthropic', 'anthropic', 'claude-sonnet-5-5'],
@@ -535,7 +535,7 @@ await test('a model of your own: a function is a provider, priced from the polic
     const OWN = `policy: {
         plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
         router: {
-            budget: 'spend'
+            cost: 'spend'
             catalog: { providers: { mine: { models: { v1: { label: 'Mine v1', context: 8000, prices: { input: 1, output: 2 } } } } } }
         }
     }`;
@@ -591,7 +591,7 @@ await test("a provider the catalog doesn't have, in a format it knows: its setti
     const ACME = `policy: {
         plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
         router: {
-            budget: 'spend'
+            cost: 'spend'
             catalog: { providers: { acme: { adapter: 'openai_chat', hosts: ['${api.host}'], key: 'acme',
                 models: { 'acme-1': { label: 'Acme 1', context: 32000, prices: { input: 3, output: 6 } } } } } }
         }

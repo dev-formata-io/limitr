@@ -24,7 +24,7 @@ policy: {
             entitlements: { spend: { limit: { credit: 'usd', value: 1, resets: true, reset_sch: 'daily' } } }
         }
     }
-    router: { budget: 'spend' }
+    router: { cost: 'spend' }
 }`);
 await policy.ensureCustomer('acme');
 policy.addHandler('report', (name, event) => {

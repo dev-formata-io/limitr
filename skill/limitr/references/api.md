@@ -21,7 +21,10 @@ arguments: `policy.add_customer_cap('org_1', 50, id = 'monthly', resets = true, 
 | `check_increment(id, entitlement, cap = null)` / `check_decrement(...)` | bool | |
 
 `value` can be a string with units. `event` is true, false, an object, or a Stof/JSON string (event data and cost
-function context). `cap` is a `Cap` or a map of credit to ceiling. `overhead` is the actual cost in runes.
+function context). An object event with a `bills` list gets this call's line on each entitlement it meters (`customer`,
+`entitlement`, `credit`, `mode`, `value`, `cost`, `price`, `overage`, `billed`: what it bills, the overage after
+grants), from `allow` and `settle`: Limitr Router's call context does. `cap` is a `Cap` or a map of credit to
+ceiling. `overhead` is the actual cost in runes.
 `check`, `allow` (unless `force`), and `features` apply an entitlement's `enabled` rule to usage (value >= 0) and
 send `feature-checked` for `track: true` entitlements.
 

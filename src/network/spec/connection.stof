@@ -461,7 +461,10 @@ NetworkConnection: {
                 remaining: self.remaining,
                 budget_remaining: self.budget_remaining,
             };
-            await <Event>.send('network-receipt', event);
+            // the receipt checked out: a listener that fails can't undo that (Ex. Stof 0.14.5's funcs() can briefly find a
+            // dropped toolbox's untrusted #[network-receipt] function, unsealed, while it's removed)
+            try await <Event>.send('network-receipt', event);
+            catch (e, why) err(`Limitr Network: a network-receipt listener failed: ${why}`);
         } catch (e, why) {
             return ok ? `the receipt doesn't check out: ${why}` : null;
         }

@@ -470,3 +470,156 @@ fn tiers_must_each_cover_their_own_range() {
     assert_not(same.valid());
     assert(<LimitrValidation>.error_message.contains('up_to 10'), <LimitrValidation>.error_message);
 }
+
+
+// ── Prices that follow the cost (overhead_mul), and currencies ──────────────────
+//
+// A price is an `amount` per unit, or `overhead_mul`: each unit's cost (its overhead for the call) times it. A
+// currency (an exchange pair that ends in runes, Ex. usd) costs its value, and a credit's own price wins over its
+// exchange value when it bills.
+
+overages: []
+
+#[meter-overage]
+fn record_overage(event: obj) {
+    self.overages.push_back(map(
+        ('customer', event.customer.id), ('entitlement', event.entitlement), ('overage', event.overage),
+        ('overage_price', event.overage_price), ('price_diff', event.meter?.price_diff), ('overhead_diff', event.meter?.overhead_diff),
+    ));
+}
+
+/// This customer's overage events so far.
+fn overage_of(customer: str) -> list { self.overages.filter((event: map): bool => event.get('customer') == customer) }
+
+/// A policy from `source` (credits and plans), checked, with `customer` on its default plan.
+fn priced_policy(source: str, customer: str) -> obj {
+    const policy = new Limitr {};
+    parse(source, policy);
+    assert(policy.valid(), <LimitrValidation>.error_message);
+    policy.create_customer(customer);
+    policy
+}
+
+#[test]
+/// overhead_mul prices each unit at its cost times the multiple: storage that costs 2 cents a unit bills 3 cents.
+fn overhead_mul_bills_cost_times_the_multiple() {
+    using policy = self.priced_policy("
+        credits: { gb: { overhead_cost: 0.02, price: { overhead_mul: 1.5 } } }
+        plans: { p: { default: true, entitlements: { storage: { limit: { credit: 'gb', mode: 'soft', value: 0 } } } } }
+    ", 'mul_1');
+    assert(policy.allow('mul_1', 'storage', 10));
+    const events = self.overage_of('mul_1');
+    assert_eq(events.len(), 1);
+    assert_eq(Num::round(events[0].get('overhead_diff'), 9), 0.2, 'what it cost you');
+    assert_eq(Num::round(events[0].get('overage_price'), 9), 0.3, 'billed at cost times 1.5');
+    assert_eq(Num::round(events[0].get('price_diff'), 9), 0.3);
+
+    const breakdown = policy.customer_local_margin_breakdown('mul_1').get('entitlements').get('storage');
+    assert_eq(Num::round(breakdown.get('revenue'), 9), 0.3, 'the margin report prices the period the same way');
+    assert_eq(breakdown.get('margin'), 33.33);
+}
+
+#[test]
+/// With a catalog credit, the cost follows each call's model, so an overhead_mul price keeps the same margin on any
+/// model: a token on a model at $2/$10 a million and one at $20/$100 both bill 1.2x what they cost.
+fn overhead_mul_keeps_the_margin_on_every_model() {
+    using policy = self.priced_policy("
+        credits: { token: { catalog: 'tokens', price: { overhead_mul: 1.2 } } }
+        plans: { p: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } } } }
+    ", 'mul_2');
+    // a call's context, as the router passes it: its token counts and the model's prices (USD per million)
+    using small = new { input: 10, output: 5 };
+    small.prices = map(('input', 2), ('output', 10));
+    using large = new { input: 10, output: 5 };
+    large.prices = map(('input', 20), ('output', 100));
+    assert(policy.allow('mul_2', 'tokens', 15, small));
+    assert(policy.allow('mul_2', 'tokens', 15, large));
+    const events = self.overage_of('mul_2');
+    assert_eq(events.len(), 2);
+    assert_eq(Num::round(events[0].get('overhead_diff'), 9), 0.00007);
+    assert_eq(Num::round(events[0].get('overage_price'), 9), 0.000084);
+    assert_eq(Num::round(events[1].get('overhead_diff'), 9), 0.0007);
+    assert_eq(Num::round(events[1].get('overage_price'), 9), 0.00084);
+}
+
+#[test]
+/// Tiers can follow the cost too: the first 100 units at 1.5x their cost, the rest at 1.1x.
+fn overhead_mul_works_in_tiers() {
+    using policy = self.priced_policy("
+        credits: { unit: { overhead_cost: 0.01, pricing_model: 'tiered', tiers: [
+            { up_to: 100, price: { overhead_mul: 1.5 } },
+            { price: { overhead_mul: 1.1 } },
+        ] } }
+        plans: { p: { default: true, entitlements: { units: { limit: { credit: 'unit', mode: 'soft', value: 0 } } } } }
+    ", 'mul_3');
+    assert(policy.allow('mul_3', 'units', 150));
+    assert_eq(Num::round(self.overage_of('mul_3')[0].get('overage_price'), 9), 2.05, '100 x $0.015 + 50 x $0.011');
+}
+
+#[test]
+/// Grants cover overage first, and only what's past them is billed, at cost times the multiple.
+fn overhead_mul_bills_only_past_the_grant() {
+    using policy = self.priced_policy("
+        credits: { gb: { overhead_cost: 0.02, price: { overhead_mul: 1.5 } } }
+        plans: { p: { default: true, entitlements: { storage: { limit: { credit: 'gb', mode: 'soft', value: 0 } } } } }
+    ", 'mul_4');
+    const customer = policy.customer('mul_4');
+    const grant = new Grant { id: 'gb-grant', credit: 'gb', starting_value: 4, value: 4, created_on: Time::now(), granted_on: Time::now() } on customer.grants;
+    customer.grants.insert(grant.id, grant);
+    assert(policy.allow('mul_4', 'storage', 10));
+    const events = self.overage_of('mul_4');
+    assert_eq(events.len(), 1);
+    assert_not(grant.exists(), 'the grant covered 4, and is used up');
+    assert_eq(Num::round(events[0].get('overage_price'), 9), 0.18, 'the other 6 at $0.03');
+}
+
+#[test]
+/// A currency costs its value: $2 on a usd entitlement costs $2 and, unpriced, bills $2; a coin of a tenth of a cent
+/// costs a tenth of a cent.
+fn a_currency_costs_its_value() {
+    using policy = self.priced_policy("
+        exchange: { coin: { value: 0.001, currency: 'usd' } }
+        credits: { coin: { label: 'Coin' } }
+        plans: { p: { default: true, entitlements: {
+            spend: { limit: { credit: 'usd', mode: 'soft', value: 0 } }
+            coins: { limit: { credit: 'coin', mode: 'soft', value: 0 } }
+        } } }
+    ", 'cur_1');
+    assert(policy.allow('cur_1', 'spend', 2));
+    assert(policy.allow('cur_1', 'coins', 1000));
+    const events = self.overage_of('cur_1');
+    assert_eq(Num::round(events[0].get('overhead_diff'), 9), 2, '$2 costs $2');
+    assert_eq(Num::round(events[0].get('overage_price'), 9), 2, 'and bills $2 at its exchange value');
+    assert_eq(Num::round(events[1].get('overhead_diff'), 9), 1, '1,000 coins cost $1');
+}
+
+#[test]
+/// A credit's own price wins over its exchange value: usd priced at 1.2x its cost bills $2.40 for $2 spent.
+fn a_currency_with_its_own_price_bills_at_it() {
+    using policy = self.priced_policy("
+        credits: { usd: { label: 'USD', unit: 'usd', price: { overhead_mul: 1.2 } } }
+        plans: { p: { default: true, entitlements: { spend: { limit: { credit: 'usd', mode: 'soft', value: 0 } } } } }
+    ", 'cur_2');
+    assert(policy.allow('cur_2', 'spend', 2));
+    const event = self.overage_of('cur_2')[0];
+    assert_eq(Num::round(event.get('overhead_diff'), 9), 2);
+    assert_eq(Num::round(event.get('overage_price'), 9), 2.4);
+}
+
+#[test]
+/// A price is an amount or an overhead_mul, never both; never negative; and a stairstep band's price is a flat fee,
+/// so it can't follow a unit's cost.
+fn overhead_mul_must_be_valid() {
+    for (const pair in [
+        ["credits: { tok: { overhead_cost: 1, price: { amount: 1, overhead_mul: 1.2 } } }", 'not both'],
+        ["credits: { tok: { overhead_cost: 1, price: { overhead_mul: -1 } } }", 'negative overhead_mul'],
+        ["credits: { tok: { overhead_cost: 1, pricing_model: 'stairstep', tiers: [{ price: { overhead_mul: 1.2 } }] } }", 'flat fee'],
+        ["credits: { tok: { price: { overhead_mul: 1.2 } } }", 'needs a cost'],
+        ["credits: { tok: { pricing_model: 'tiered', tiers: [{ price: { overhead_mul: 1.2 } }] } }", 'needs a cost'],
+    ]) {
+        using policy = new Limitr {};
+        parse(pair[0] + " plans: { p: { default: true, entitlements: { e: { limit: { credit: 'tok', value: 1 } } } } }", policy);
+        assert_not(policy.valid(), pair[1]);
+        assert(<LimitrValidation>.error_message.contains(pair[1]), <LimitrValidation>.error_message);
+    }
+}

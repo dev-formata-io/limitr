@@ -329,8 +329,10 @@ policy: {
   `[{ up_to, price: { amount } }]`, last tier with no `up_to`). Tiers apply to billable units, the units past the
   limit, and the engine prices each call from where the customer already is this period.
 - **Overhead** is what the provider charges you, in runes: `overhead_cost` per unit, or a credit `overhead()` cost
-  function, or the actual cost passed to `allow`. For AI models, prefer a credit per model and direction
-  (`sonnet_input`, `sonnet_output`), each with its own price and `overhead_cost`. To give customers one balance
+  function, or the actual cost passed to `allow`. A price is an `amount` per unit, or `overhead_mul`: each unit's cost
+  times it (Ex. 1.2, cost plus 20%), so the margin holds whatever the cost. For model calls through Limitr Router,
+  prefer one `catalog: 'tokens'` credit priced with `overhead_mul` (see references/patterns.md). By hand, a credit
+  per model and direction (`sonnet_input`, `sonnet_output`), each with its own price and `overhead_cost`. To give customers one balance
   across models, add an abstract credit (Ex. `ai_credit`, no price) with an exchange pair, and grant it: it pays for
   every model at its own price, no code needed. A cost function is for metering one unit across models whose cost per
   call varies (see references/patterns.md). Each call's overhead is recorded on `Meter.overhead` for the
@@ -441,6 +443,12 @@ to refuse), `after(call)` settles it with its `usage` and `cost` in USD from the
 releases what `before` held. The hooks call the engine like any policy code (`call.policy.reserve(call.customer,
 ...)`), so every design here applies. Each call ends with a `router-call` event, with counts and money but no prompt
 or answer text unless the policy sets `content: true`. Everything is in `references/router.md`.
+
+Most policies need no hooks: the router's fields name the entitlements a call is metered on (`requests`, `tokens`,
+`cost`, `time`, `parallel`; one, a list, or by model), each limit's `mode` decides what happens (hard caps and
+refuses, soft bills past what's included, observe only meters), each credit's `price` is what the customer pays, and
+the `vendor` block puts limits across every customer of a provider. Each call's event carries its bill (`billed`,
+`margin`, `bills`).
 
 ## Memory: never grow the document per call
 

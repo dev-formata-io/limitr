@@ -143,7 +143,9 @@ Credit: {
     #[schema((target: obj, target_val: obj): bool => {
         const model = target.pricing_model ?? 'flat';
         if (model != 'flat') return target_val == null ? true : <LimitrValidation>.error(`A '${model}' credit pricing model requires 'price' to be null and a 'tiers' list of prices`);
-        target_val == null ? true : <Price>.schemafy(target_val)
+        if (target_val == null) return true;
+        if (!<Price>.schemafy(target_val)) return false;
+        target_val.overhead_mul == null || <Credit>.costed(target) ? true : <LimitrValidation>.error(<Credit>.UNCOSTED)
     })]
     /// Optional price for this credit (what you charge per credit).
     Price price: null;
@@ -181,6 +183,28 @@ Credit: {
     const float UNBOUNDED_QUANTITY: 1e15;
 
 
+    /// One unit's price at `price`: its amount, or with overhead_mul, the unit's cost (`rate`, runes; the credit's
+    /// overhead_cost without one) times overhead_mul.
+    fn unit_price(price: Price!, rate?: float) -> float {
+        if (price.overhead_mul == null) return price.amount;
+        ((rate ?? self.overhead_cost ?? 0) as float) * price.overhead_mul
+    }
+
+
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Credit>.UNCOSTED. Why an overhead_mul price is refused on a credit that has no cost.
+    const str UNCOSTED: "A price with overhead_mul bills each unit's cost times it, so its credit needs a cost: a catalog, an overhead_cost (also the fallback of an overhead() of its own), or a currency in the exchange (Ex. usd)";
+
+    #[static]
+    /// Whether a credit has a cost for an overhead_mul price to follow: a catalog, an overhead_cost, or a currency (an
+    /// exchange pair in its policy).
+    fn costed(credit: obj) -> bool {
+        if (credit.get('catalog') != null || ((credit.get('overhead_cost') ?? 0) as float) > 0) return true;
+        const policy = credit.parent()?.parent();
+        policy?.get('exchange')?.get_pair(Obj::name(credit)) != null
+    }
+
+
     /// Does this credit have a price (flat price or pricing tiers)?
     fn priced() -> bool {
         if (self.pricing_model == 'flat') return self.price != null;
@@ -193,21 +217,21 @@ Credit: {
      * Returns null if this credit has no price.
      * Assumes tiers are sorted (valid() sorts & validates them).
      */
-    fn total_price(n: float) -> float {
+    fn total_price(n: float, rate?: float) -> float {
         n = n.remove_units();
-        if (self.pricing_model == 'flat') return self.price != null ? n * self.price.amount : null;
+        if (self.pricing_model == 'flat') return self.price != null ? n * self.unit_price(self.price, rate) : null;
         if (self.tiers == null || self.tiers.empty()) return null;
 
         const model = self.pricing_model;
-        if (n <= 0) return model == 'stairstep' ? 0 : n * self.tiers.front().price.amount;
+        if (n <= 0) return model == 'stairstep' ? 0 : n * self.unit_price(self.tiers.front().price, rate);
 
         if (model == 'tiered') {
             // Graduated: each band's units at that band's rate
             let total = 0;
             let prev = 0;
             for (const tier: PriceTier in self.tiers) {
-                if (tier.up_to == null || n <= tier.up_to) return total + (n - prev) * tier.price.amount;
-                total += (tier.up_to - prev) * tier.price.amount;
+                if (tier.up_to == null || n <= tier.up_to) return total + (n - prev) * self.unit_price(tier.price, rate);
+                total += (tier.up_to - prev) * self.unit_price(tier.price, rate);
                 prev = tier.up_to;
             }
             return total;
@@ -215,7 +239,7 @@ Credit: {
 
         // Volume & stairstep: the band n falls into decides the price
         const tier: PriceTier = self.band(n);
-        model == 'volume' ? n * tier.price.amount : tier.price.amount
+        model == 'volume' ? n * self.unit_price(tier.price, rate) : self.unit_price(tier.price, rate)
     }
 
 
@@ -234,20 +258,20 @@ Credit: {
      * Negative quantities are refunds at the same position (decrements).
      * Note: for volume pricing, crossing into a cheaper band can make this negative.
      */
-    fn price_of(quantity: float, offset: float = 0) -> float {
+    fn price_of(quantity: float, offset: float = 0, rate?: float) -> float {
         quantity = quantity.remove_units();
         offset = offset.remove_units();
         if (!self.priced()) return null;
-        if (self.pricing_model == 'flat') return quantity * self.price.amount;
+        if (self.pricing_model == 'flat') return quantity * self.unit_price(self.price, rate);
         if (self.pricing_model == 'tiered') {
             // walk the bands directly (exact slices, no large-total subtraction)
-            if (quantity < 0) return 0 - self.price_of(-quantity, offset + quantity);   // a refund: the units it gives back
+            if (quantity < 0) return 0 - self.price_of(-quantity, offset + quantity, rate);   // a refund: the units it gives back
             let total = 0;
             let cur = offset;
             const end = offset + quantity;
             if (cur < 0) {
                 const included = min(end, 0) - cur;
-                total += included * self.tiers.front().price.amount;
+                total += included * self.unit_price(self.tiers.front().price, rate);
                 cur = min(end, 0);
             }
             let prev = 0;
@@ -256,7 +280,7 @@ Credit: {
                 const top = tier.up_to;
                 if (top == null || cur < top) {
                     const slice_end = top == null ? end : min(end, top);
-                    total += (slice_end - max(cur, prev)) * tier.price.amount;
+                    total += (slice_end - max(cur, prev)) * self.unit_price(tier.price, rate);
                     cur = slice_end;
                 }
                 if (top != null) prev = top;
@@ -264,7 +288,7 @@ Credit: {
             return total;
         }
         // volume & stairstep price on the total, so the marginal is a difference of totals
-        self.total_price(offset + quantity) - self.total_price(offset)
+        self.total_price(offset + quantity, rate) - self.total_price(offset, rate)
     }
 
 
@@ -276,17 +300,17 @@ Credit: {
      * bound (stairstep top band) - every further unit is already paid for.
      * Negative runes are converted linearly at the first unit rate.
      */
-    fn quantity_for(runes: float, offset: float = 0) -> float {
+    fn quantity_for(runes: float, offset: float = 0, rate?: float) -> float {
         runes = runes.remove_units();
         offset = offset.remove_units();
         if (!self.priced()) return null;
-        if (self.pricing_model == 'flat') return self.price.amount > 0 ? runes / self.price.amount : null;
+        if (self.pricing_model == 'flat') return self.unit_price(self.price, rate) > 0 ? runes / self.unit_price(self.price, rate) : null;
         if (runes == 0) return 0;
 
         const model = self.pricing_model;
         if (runes < 0) {
-            const rate = self.tiers.front().price.amount;
-            return model != 'stairstep' && rate > 0 ? runes / rate : null;
+            const first = self.unit_price(self.tiers.front().price, rate);
+            return model != 'stairstep' && first > 0 ? runes / first : null;
         }
 
         let cur = offset;
@@ -306,16 +330,16 @@ Credit: {
             let slope = 0;
             let entry = 0;
             if (cur < 0) {
-                slope = model == 'stairstep' ? 0 : self.tiers.front().price.amount;
+                slope = model == 'stairstep' ? 0 : self.unit_price(self.tiers.front().price, rate);
             } else {
                 const tier: PriceTier = self.band(next ?? (cur + 1));
                 if (model == 'tiered') {
-                    slope = tier.price.amount;
+                    slope = self.unit_price(tier.price, rate);
                 } else if (model == 'volume') {
-                    slope = tier.price.amount;
-                    entry = cur * tier.price.amount - self.total_price(cur); // reprice everything so far
+                    slope = self.unit_price(tier.price, rate);
+                    entry = cur * self.unit_price(tier.price, rate) - self.total_price(cur, rate); // reprice everything so far
                 } else {
-                    entry = tier.price.amount - self.total_price(cur); // pay this band's flat fee
+                    entry = self.unit_price(tier.price, rate) - self.total_price(cur, rate); // pay this band's flat fee
                 }
             }
 

@@ -17,16 +17,21 @@ Limitr policy: {
         unknown: 'refuse'       // a model the catalog doesn't have: 'refuse' it, 'price' it at unknown_prices, or
                                 // 'reported': price it at what its provider says it cost (Ex. OpenRouter)
         unknown_prices: null    // USD per million tokens: { input, output, cache_read?, cache_write? }
-        vendor_plan: null       // a plan for vendor customers ('vendor:<provider>'), made on a provider's first call
         content: false          // put the request and answer text on router-call events
         catalog: null           // catalog entries over the bundled ones (same shape, below)
 
-        requests: null          // the default hooks (below): an entitlement each call counts one of
-        parallel: null          // an entitlement whose limit is how many calls may run at once
-        tokens: null            // an entitlement a call's tokens go on (input_tokens, output_tokens: each kind apart)
-        budget: null            // an entitlement a call's cost goes on, capped and held before the call
-        hold: null              // what a budget holds: null (the most a call can cost) or a quantile (Ex. 0.95)
+        // what a call is metered in, and on which entitlements (each: a name, a list, by model, or a function)
+        requests: null          // 1 per call
+        tokens: null            // its tokens (input_tokens, output_tokens: each kind apart)
+        cost: null              // its cost in USD (`budget` is the same field)
+        time: null              // how long it took
+        parallel: null          // a slot while it runs
+        vendor: null            // { plan, and the same fields }: limits across every customer of a provider
+        vendor_plan: null       // shorthand for vendor: { plan }
+
+        hold: null              // what a cost entitlement holds: null (the most a call can cost) or a quantile (Ex. 0.95)
         models: null            // model tiers, best first: a call runs on the first it can afford (Model tiers, below)
+        overage: 'first'        // with models and a soft limit past what it includes: 'first' or 'last' tier
 
         fn before(call: obj) -> unknown { ... }   // replaces the default before: a reason (str or {message, retry_after}) refuses the call; null lets it go
         fn after(call: obj) { ... }               // replaces the default after, for a call that worked
@@ -38,10 +43,56 @@ Limitr policy: {
 Every field is optional, and so is the section: with none, every call (of a model the catalog has) is allowed,
 priced, and reported.
 
+## Control, billing, or both: one rule
+
+Limitr controls, bills, or both, and four things decide it. Nothing else needs combining:
+
+| Question | Where it's set | Values |
+| --- | --- | --- |
+| What a call is metered in | The router's fields | `requests` (1 a call), `tokens` (`input_tokens`, `output_tokens`), `cost` (USD), `time` (its duration), `parallel` (slots) |
+| What happens at the limit | The limit's `mode` | hard: caps and refuses · soft: never does, bills what's past the included amount · observe: meters only |
+| What the customer pays | The credit's `price` | `amount` per unit, or `overhead_mul` (the unit's cost times it: Ex. 1.2) |
+| Whose limit | The section's fields, or the `vendor` block | the call's customer (their plan; a `scope: 'org'` entitlement meters on their org) · `vendor.plan`'s vendor customer, across every customer of a provider |
+
+Caps (a customer's spend cap, an org's shared cap) and the governor apply in every mode. Grants and top-ups cover
+usage first: past a soft limit, only what they don't cover is billed; on a hard limit of 0, they're prepaid credits.
+
+Limits that only control (rate limits) take a credit with no cost and no price, so a call's cost is counted once, on
+the entitlement that bills it: two costed credits on the same tokens would each record the call's cost, and a margin
+report would count it twice. A soft limit in `usd` (or any currency) with no `price` of its own bills at exactly what
+it cost you; give it a price (`overhead_mul`) to charge more.
+
+```stof
+credits: {
+    call: { label: 'Call' }
+    tok: { label: 'Token' }                                                       // control only: no cost
+    token: { label: 'Token', catalog: 'tokens', price: { overhead_mul: 1.2 } }   // they pay your cost plus 20%
+}
+plans: {
+    pro: { default: true, entitlements: {
+        rpm: { limit: { credit: 'call', value: 30, resets: true, reset_inc: 1min } }               // hard: control
+        tpm: { limit: { credit: 'tok', value: 100000, resets: true, reset_inc: 1min } }            // hard: control
+        tokens: { limit: { credit: 'token', mode: 'soft', value: 1000000, resets: true, reset_sch: 'monthly' } }  // soft: 1M included, then billed
+    } }
+    anthropic: { entitlements: {
+        provider_spend: { limit: { credit: 'usd', value: 5000, resets: true, reset_sch: 'monthly' } }   // your provider cost, capped
+    } }
+}
+router: {
+    requests: 'rpm'
+    tokens: ['tpm', 'tokens']
+    vendor: { plan: 'anthropic', cost: 'provider_spend' }
+}
+```
+
+Each call's `router-call` event carries its bill: `bills` (each entitlement's line: `customer`, `entitlement`,
+`credit`, `mode`, `value`, `cost`, `price`, `overage`, `billed`), `billed` (what it bills in all: overage past what's
+included, after grants), and `margin` (billed less the call's cost). A call within what's included bills 0.
+
 ## The default hooks
 
-Most policies need a request limit, a cap on calls at once, a budget, or some of them, so the router has them built
-in: name the entitlements and write no hooks.
+Most policies need a request limit, a cap on calls at once, a cost limit, or some of them, so the router has them
+built in: name the entitlements and write no hooks.
 
 ```stof
 plans: { free: { default: true, entitlements: {
@@ -49,10 +100,34 @@ plans: { free: { default: true, entitlements: {
     concurrent: { limit: { credit: 'call', value: 5 } }
     spend: { limit: { credit: 'usd', value: 5, resets: true, reset_sch: 'monthly' } }
 } } }
-router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
+router: { requests: 'calls', parallel: 'concurrent', cost: 'spend' }
 ```
 
-- **`requests`:** each call counts one before it's sent. Past the limit: `'too many requests'` (see Refusals that
+Each step follows its entitlement's limit mode, as the engine does:
+
+- **Hard** (the default) controls: a call is capped at what's left and refused past it (as below).
+- **Soft** bills: the limit is what's included, and a call is never capped or refused by it. What it uses past
+  the limit is overage, priced by the credit (`meter-overage`'s `overage_price`, after grants), and its cost follows
+  the model with a `catalog` credit. With `models`, the included amount picks the tier while it covers one (see
+  Model tiers). Ex. pay as you go: a soft limit of 0.
+- **Observe** meters: a call is never capped or refused, and what it uses is recorded.
+- **Caps** (a customer's spend cap, an overhead cap, an org's shared cap) and the governor still apply in every mode:
+  a call is trimmed to what they allow, or refused when nothing fits (`'out of tokens: held back by a cap or the
+  governor'`).
+- **Lists:** a field naming several entitlements meters on each, each by its own mode (Ex. `tokens: ['tpm',
+  'monthly']`: a hard per-minute rate trims, a soft monthly allowance bills). A refusal gives back what the ones
+  before it took.
+- **`time`:** after a call that was sent (it worked, failed, or was stopped), how long it took goes on each entitlement, in its credit's `stof_units` (Ex.
+  's', 'min', 'hr'; seconds without). It can't size a call before it runs, so a hard limit refuses only once nothing
+  is left (`'out of time'`); the call that ran is always metered in full.
+- **`vendor`:** `{ plan, requests, tokens, input_tokens, output_tokens, cost, time, parallel }`. Each provider gets a
+  vendor customer on `plan` ('vendor:<provider>'), and the block's fields meter on it, for every customer's call:
+  limits across everyone (Ex. your monthly spend with Anthropic). The section's fields meter on the call's customer
+  only, and the block's on the vendor only: nothing is matched by name. Every name is checked against its plan when
+  the policy loads.
+
+- **`requests`:** each call holds one before it's sent, counted (and billed) once it's sent: a refused call counts and
+  bills nothing; one that was sent and failed still counts. Past the limit: `'too many requests'` (see Refusals that
   reset, below), else `'out of requests'`.
 - **`parallel`:** each call holds one slot of the entitlement while it runs (a stream until it ends or closes) and
   gives it back after, worked or not; nothing is metered. With none free, the call is refused as a rate limit
@@ -64,7 +139,7 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
   input, for `tokens`) and room is held; after, the hold settles at the tokens used (cache reads and writes count as
   input). An input bigger than what's left is refused. Past the limit: `'too many tokens'` (see Refusals that reset),
   else `'out of tokens'`.
-- **`budget`:** any entitlement whose credit converts from USD through the exchange (`usd`, or a credit with an
+- **`cost`** (or `budget`, the same field): any entitlement whose credit converts from USD through the exchange (`usd`, or a credit with an
   exchange pair). Before the call, its output is capped at what's left (`call.cap(call.tokens_for(...))`) and room
   is held (`reserve`); when none fits, `'spending too fast'` (see Refusals that reset), else `'out of budget'`. After, the hold settles at what the call cost
   (`settle`, which also teaches the entitlement's estimate); a call that fails gives the room back. An entitlement
@@ -84,11 +159,13 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
   is more than the 'tpm' limit allows`, or `the call's input costs more than the 'spend' limit allows`), and a call
   the entitlement had room for that a customer's cap or the governor held back (`out of tokens: held back by a cap or
   the governor`, `out of budget: ...`).
-- **Order:** requests, then parallel calls, then the model (`models`, below), with tokens then the budget checked on
-  each tier (cheap refusals first). A later refusal gives back what earlier steps took (the request, the slot, the
-  tokens), so only calls that were sent are counted.
+- **Order:** every step runs on the model (and provider) the call will run on, so with `models` each tier is checked
+  whole (below): requests, time, parallel calls, the meta's `max_cost`, tokens, then cost (cheap refusals first). A
+  later refusal gives back what earlier steps took (the request, the slot, the tokens), so only calls that were sent
+  are counted. A by-model field names its entitlement for the tier being checked, and the `vendor` block's meter on
+  that tier's provider.
 - **Trimmed to fit:** when something tighter than the entitlement leaves less room (a customer's cap, a shared or
-  overhead cap, the governor), the tokens and budget steps cap the call's output at what fits instead of refusing it,
+  overhead cap, the governor), the tokens and cost steps cap the call's output at what fits instead of refusing it,
   using the engine's `fit` (the most of a value that `check` allows); a call whose input alone doesn't fit is refused.
 - **Which entitlement:** a name; an object of names by model (`{ 'anthropic/claude-opus*': 'opus_spend', '*':
   'spend' }`: 'provider/model' or 'model', a trailing `*` matches a prefix, `*` anything else); or a function of the
@@ -97,14 +174,16 @@ router: { requests: 'calls', parallel: 'concurrent', budget: 'spend' }
   plan lacks one is refused, saying so (`the customer has no 'spend'`).
 
 **Overriding:** the defaults are functions on the router, like a `#[type]`'s. Define one of the same name in the
-section and it runs instead, while the rest still run: `limit_requests(call)`, `hold_parallel(call)`,
-`hold_tokens(call)` and `hold_budget(call)` (each returns null or a refusal), `choose_model(call)`, `tiers_for(call)`,
-`use_model(call, model, max_tokens)`, `hold_spend(call)` and `limit_cost(call)` (see Model tiers and Request meta),
-`give_back_requests(call)`,
-`release_parallel(call)`, `settle_tokens(call)`, `release_tokens(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`,
-`after` or `error` to replace a whole hook (its steps then don't run unless it calls them, Ex.
-`self.hold_budget(call)`). The steps keep what they took in `call.data` (`requests`, `parallel`, `parallel_hold`, `token_holds`, `budget`,
-`budget_hold`).
+section and it runs instead, while the rest still run: `limit_requests(call)`, `limit_time(call)`,
+`hold_parallel(call)`, `hold_tokens(call)` and `hold_budget(call)` (the cost step; each returns null or a refusal),
+`choose_model(call)`, `tiers_for(call)`, `use_model(call, model, max_tokens)`, `hold_spend(call)` and `limit_cost(call)`
+(see Model tiers and Request meta), `give_back_requests(call)`, `settle_requests(call)`, `release_parallel(call)`, `meter_time(call)`,
+`settle_tokens(call)`, `release_tokens(call)`, `settle_budget(call)`, `release_budget(call)`. Define `before`, `after`
+or `error` to replace a whole hook (its steps then don't run unless it calls them, Ex. `self.hold_budget(call)`).
+`self.targets(call, field)` is who a field meters on, and which entitlements (`[[customer, entitlement], ...]`, the
+vendor's after the customer's). The steps keep what they took in `call.data`, one entry per entitlement:
+`requests`, `parallel` and `budget` (`[customer, entitlement, hold]`), `token_holds`
+(`[field, entitlement, hold, customer]`).
 
 **Metering tokens by hand:** `self.call_context(call)` is what the steps give the engine with a call's usage: its
 token counts, model, provider, feature, and the model's `prices` from the catalog. Pass it to `allow` or `settle` and
@@ -141,7 +220,7 @@ A call already open (Ex. a stream) finishes under the hooks it started with.
 ## Model tiers (`models`)
 
 `models` lists models best first, as 'provider/model'. A call to one of them runs on the first, from its own model
-down, that its entitlements can afford, so the tokens and budget limits and caps a policy already has become the
+down, that its entitlements can afford, so the tokens and cost limits and caps a policy already has become the
 routing: a customer runs on the best model they have room for, and moves down a tier instead of being refused.
 
 ```stof
@@ -151,20 +230,25 @@ plans: { free: { default: true, entitlements: {
 } } }
 router: {
     models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
-    budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+    cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
 }
 ```
 
 - **First fit, whole first:** each tier from the call's model down is priced at its own catalog prices, its input
-  counted for its own vocabulary, and checked with the tokens and budget steps. A tier fits when it can give the call
+  counted for its own vocabulary, and checked with the tokens and cost steps. A tier fits when it can give the call
   the whole `max_tokens` it asked for. When no tier can, the call runs trimmed on the first tier that fits at all
   (the output capped at what's left, as without tiers). A call with no `max_tokens` fits wherever it fits at all, so
   it stays on its own model, trimmed. When nothing fits, it's refused as the first tier, with the first tier's reason.
+- **Soft limits:** a tier fits a soft `tokens` or `cost` limit only while what's left of its included amount covers
+  the whole call (never trimmed to it). When it covers no tier, the call runs past it, billed as overage, on the first
+  tier the hard limits allow (`overage: 'first'`, the default: the model it asked for, when they allow it) or the last
+  (`overage: 'last'`, usually the cheapest). Ex. a soft $10: Opus while the $10 covers it, Sonnet once only Sonnet fits
+  what's left, then Opus again, billed.
 - **Which calls:** a call whose model isn't in the list is left alone (Ex. a model only some customers may ask for).
   The tiers start at the call's own model, so a call asking for Sonnet never moves up to Opus. `models` can also be
   a lambda returning the list for a call (`(call: obj): list => call.input < 2000 ? [...] : [...]`): its list applies
   from the call's model when it's in it, else from its start (so a function routes every call).
-- **Per tier limits:** the tokens and budget fields take entitlements by model (above), so each tier can have its own
+- **Per tier limits:** the tokens and cost fields take entitlements by model (above), so each tier can have its own
   budget, rate, or cap. A tier the catalog can't price (with `unknown: 'refuse'`) is skipped.
 - **Error fallback:** the models after the call's are also its `fallback` when its provider keeps failing (after its
   retries; see Provider errors), for `router.chat`, `router.stream`, and calls through a provider's SDK (through
@@ -238,7 +322,7 @@ Each hook gets the call:
 | Field | Set | What |
 | --- | --- | --- |
 | `customer`, `feature` | before | Who and what it's for (above). |
-| `vendor` | before | The provider's vendor customer (`vendor:anthropic`) with a `vendor_plan`, else null. |
+| `vendor` | before | The provider's vendor customer (`vendor:anthropic`) with a `vendor` plan (or `vendor_plan`), else null. Set again when the call moves to a tier on another provider. |
 | `provider`, `model` | before | The catalog's provider and the model ID (Ex. `'anthropic'`, `'claude-sonnet-5-5'`). |
 | `entry` | before | The catalog's model (`prices`, `context`, `max_output`, `tiers`), or a stand-in for an unknown model. |
 | `input`, `exact` | before | The counted input tokens, and whether the count is exact (Claude's is an estimate, corrected by what earlier calls to the model reported). |
@@ -265,8 +349,9 @@ for anything else (Ex. a `dollar` credit, or a credit per model with its own pri
 
 ## Patterns
 
-Control separate from billing: a request credit decides before the call, the provider's tokens bill after it (soft
-limits, so a call is never refused after it ran).
+Control, billing, or both: a soft limit on the default steps bills (above). To meter by hand instead, Ex. a request
+credit that decides before the call and the provider's tokens billed after it (soft limits, so a call is never refused
+after it ran):
 
 ```stof
 router: {
@@ -281,7 +366,7 @@ router: {
 }
 ```
 
-A dollar budget by hand (what `budget: 'spend'` does): cap the call at what's left (`allowance`), hold its worst case,
+A dollar budget by hand (what `cost: 'spend'` does): cap the call at what's left (`allowance`), hold its worst case,
 settle what it cost, release on an error. The cap and the hold use the input count made before the call, an estimate unless the model's vocabulary is
 loaded. The router corrects estimates by what the provider reported on earlier calls to the same model: an
 `Estimate` per model (its basis the estimate, its value what was reported, `fit_after: 2`) learns a fixed part (the
@@ -307,20 +392,18 @@ router: {
 }
 ```
 
-Vendor limits across every customer: a vendor customer per provider, on its own plan. Controls stack: check the
-vendor and the user in `before` (gates, then holds), and release every hold made so far when one refuses.
+Vendor limits across every customer: the `vendor` block, no hooks. They stack with the customer's own: a call runs
+only when both fit, and a refusal from a vendor limit names it (`reason.vendor`), so an app can tell its customer
+the limit isn't theirs.
 
 ```stof
 plans: {
-    starter: { default: true, entitlements: { ... } }
-    vendor: { entitlements: { calls: { limit: { credit: 'request', value: 1000 } } } }
+    starter: { default: true, entitlements: { calls: { limit: { credit: 'request', value: 100 } } } }
+    vendor: { entitlements: { provider_calls: { limit: { credit: 'request', value: 1000 } } } }
 }
 router: {
-    vendor_plan: 'vendor'
-    fn before(call: obj) -> unknown {
-        if (!call.policy.allow(call.vendor, 'calls', 1)) return 'the vendor is at its limit';
-        null
-    }
+    requests: 'calls'
+    vendor: { plan: 'vendor', requests: 'provider_calls' }
 }
 ```
 
@@ -532,10 +615,15 @@ Sent when each call is over (after `after` or `error`), as `router-call`:
 ```json
 { "customer": "acme", "vendor": null, "feature": "chat", "provider": "anthropic", "model": "claude-sonnet-5-5",
   "input": 12, "exact": false, "usage": { "input": 12, "output": 40 }, "cost": 0.000424, "priced_by": "catalog",
-  "outcome": "ok", "ms": 812 }
+  "outcome": "ok", "ms": 812,
+  "bills": [{ "customer": "acme", "customer_type": "user", "entitlement": "tokens", "credit": "token", "mode": "soft",
+              "value": 52, "cost": 0.000424, "price": 0.000509, "overage": 52, "billed": 0.000509 }],
+  "billed": 0.000509, "margin": 0.000085 }
 ```
 
-A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
+A refused call bills nothing (its requests are held, not counted, until it's sent). A vendor's lines (`customer_type:
+'vendor'`) are in `bills` but not in `billed`: they're your usage with the provider. A call in a `router.run` (or with
+a meta `run`) adds `run`. A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
 `system`, and the answer's `text`; it never does otherwise. Handle it like any event (`#[router-call]` in the policy,
 or the SDK's handler). The hooks' own engine calls send their usual meter events.
 

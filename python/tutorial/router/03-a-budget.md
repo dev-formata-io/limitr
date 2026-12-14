@@ -1,6 +1,6 @@
 # 3. A budget
 
-A budget is an entitlement in `usd` that the router's `budget` names: no hooks to write. Before each call the router
+A budget is an entitlement in `usd` that the router's `cost` names: no hooks to write. Before each call the router
 caps its output at what's left and holds the most it can cost; after, it settles at what the call cost. Here each
 customer gets a tenth of a cent a minute:
 
@@ -19,7 +19,7 @@ policy: {
             entitlements: { spend: { limit: { credit: 'usd', value: 0.001, resets: true, reset_inc: 1min } } }
         }
     }
-    router: { budget: 'spend' }
+    router: { cost: 'spend' }
 }''')
 policy.ensure_customer('acme')
 policy.ensure_customer('globex')

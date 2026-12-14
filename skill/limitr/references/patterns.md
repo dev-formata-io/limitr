@@ -160,10 +160,32 @@ plans: {
 
 `credit_remaining(id, 'ai_credit')` is the balance. Sell more with `apply_customer_topup(id, 'credits_1000')`.
 
+## AI usage through Limitr Router: cost plus a margin
+
+The default to suggest when model calls go through the router: one token credit whose cost follows the model
+(`catalog: 'tokens'`) and whose price follows the cost (`overhead_mul`), metered by the router with no hooks. The
+margin is the same on every model, and the catalog keeps prices current. Limits that only control (rate limits) take
+a credit with no cost, so a call's cost is counted once, on the entitlement that bills it.
+
+```stof
+credits: {
+    tok: { label: 'Token' }                                                       // control only: no cost, no price
+    token: { label: 'Token', catalog: 'tokens', price: { overhead_mul: 1.2 } }    // they pay your cost plus 20%
+}
+plans: { pro: { default: true, entitlements: {
+    tpm: { limit: { credit: 'tok', value: 100000, resets: true, reset_inc: 1min } }                                // hard: control
+    tokens: { limit: { credit: 'token', mode: 'soft', value: 1000000, resets: true, reset_sch: 'monthly' } }       // soft: 1M included, then billed
+} } }
+router: { tokens: ['tpm', 'tokens'] }
+```
+
+Each call's `router-call` event carries its bill (`billed`, `margin`, and each entitlement's line). Pay as you go is
+a soft limit of 0; prepaid credits are a hard limit of 0 with top-ups; see `references/router.md`.
+
 ## AI tokens per model: a credit per model and direction
 
-The simplest way to price AI usage, and the default to suggest: one credit per model and direction, each with its own
-price and `overhead_cost`. No code, so it works in JSON, YAML, and TOML too. Each credit is its own invoice line, and
+Without the router (metering calls by hand), the simplest way to price AI usage: one credit per model and direction,
+each with its own price and `overhead_cost`. No code, so it works in JSON, YAML, and TOML too. Each credit is its own invoice line, and
 matches the provider's bill.
 
 ```stof

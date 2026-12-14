@@ -578,7 +578,7 @@ Customer: {
         if (exchange == null) return null;
         const converted = cap.overhead_cost
             ? exchange.exchange(units * credit_overhead, 'rune', cap.credit)
-            : exchange.exchange(units, entitlement_credit, cap.credit, offset);
+            : exchange.exchange(units, entitlement_credit, cap.credit, offset, 0, credit_overhead);
         // An unbounded conversion (into a stairstep credit past its top band) has no meaningful
         // amount - the cap doesn't apply, rather than jumping to the sentinel and blocking everything.
         // add_customer_cap rejects these caps up front; this covers caps loaded from Cloud/set_customer.

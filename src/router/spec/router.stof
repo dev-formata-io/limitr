@@ -21,12 +21,16 @@
  * Every call runs the hooks below, given the call (a RouterCall). The defaults run the steps whose fields are set:
  *
  *     router: {
- *         requests: 'calls'                // an entitlement each call counts one of (a 429 past a rate)
- *         parallel: 'concurrent'           // an entitlement whose limit is how many calls may run at once
- *         tokens: 'tpm'                    // an entitlement a call's tokens go on (or input_tokens, output_tokens)
- *         budget: 'spend'                  // an entitlement the call's cost goes on: capped, held, settled
- *         vendor_plan: 'vendor'            // a vendor customer per provider ('vendor:anthropic'), on this plan
+ *         requests: 'calls'                // what a call is metered in, and on which entitlements: 1 per call
+ *         tokens: ['tpm', 'tokens']        // its tokens (or input_tokens, output_tokens): one name or a list
+ *         cost: 'spend'                    // its cost, in USD (`budget` is the same field)
+ *         time: 'compute'                  // how long it took
+ *         parallel: 'concurrent'           // a slot while it runs
+ *         vendor: { plan: 'vendor', cost: 'provider_spend' }   // the same fields, across every customer of a provider
  *     }
+ *
+ * Each entitlement's limit mode decides what happens: hard caps and refuses, soft bills what's past the included
+ * amount as overage, observe only meters. Caps apply in every mode.
  *
  * Like a #[type]'s, each step is a function a policy can replace by defining one of the same name in the section
  * (`limit_requests`, `hold_budget`, ...), and each hook likewise (`fn before(call: obj) -> unknown`, `fn after`,
@@ -78,9 +82,15 @@ Router: {
     /// USD per million tokens for unknown models (`input`, `output`, and optionally the cache prices). With 'reported',
     /// optional: what hooks see before the call (Ex. to cap `max_tokens`), since the reported cost comes after it.
     obj unknown_prices: null
-    /// When set, each provider gets a vendor customer on this plan ('vendor:<provider>', made on its first call),
-    /// for limits and analytics across every customer: hooks control it with `call.vendor`.
+    /// Shorthand for `vendor: { plan }`: each provider gets a vendor customer on this plan ('vendor:<provider>', made
+    /// on its first call), for limits and analytics across every customer (`call.vendor`).
     str vendor_plan: null
+    /// Limits across every customer of a provider: `plan` (the vendor customers' plan, 'vendor:<provider>', made on a
+    /// provider's first call), and the same metering fields as the section (`requests`, `tokens`, `input_tokens`,
+    /// `output_tokens`, `cost`, `time`, `parallel`), each naming entitlements in that plan, metered on the vendor
+    /// customer alongside the call's own customer. Nothing is matched by name: the section's fields meter on the
+    /// call's customer only, and these on the vendor only.
+    obj vendor: null
     /// Put the request and answer text on `router-call` events. Off by default: the router keeps nothing.
     bool! content: false
     /// Catalog entries over the bundled catalog, in its shape (`providers.<name>.models.<id>`).
@@ -99,9 +109,11 @@ Router: {
     /// Through a provider's SDK, a tier on the SDK's provider runs where the SDK sent the call (`on_provider`). The
     /// steps are `choose_model`, `tiers_for`, `use_model` and `hold_spend`: override any of them to build on it.
     unknown models: null
-    /// Requests: the entitlement each call counts one of before it's sent (Ex. 'calls', 60 a minute). Past its limit
+    /// Requests: the entitlements each call counts one of before it's sent (Ex. 'calls', 60 a minute). Past its limit
     /// the call is refused: as a rate limit (a 429 with `retry_after`, which SDKs retry) when the limit resets, else
-    /// as a permission error (a 403). An entitlement's name, an object of names by model ('provider/model' or 'model',
+    /// as a permission error (a 403), when the limit is hard. A soft limit counts it past the limit (billed as
+    /// overage), and an observe limit only counts it. An entitlement's name, a list of them (each counted, each by its
+    /// own mode), an object of names by model ('provider/model' or 'model',
     /// a trailing '*' matches a prefix, '*' anything else), or a function of the call that returns one, as a lambda
     /// (Ex. `(call: obj): str => call.feature == 'batch' ? 'batch_calls' : 'calls'`; null: none).
     unknown requests: null
@@ -114,7 +126,10 @@ Router: {
     /// credit with `catalog: 'tokens'` so its overhead follows the model). Before the call, its output is capped at
     /// what's left after its input and room is held for both; after, the hold settles at the tokens used (cache reads
     /// and writes count as input). Past the limit the call is refused: as a rate limit (a 429 with `retry_after`) when
-    /// the limit resets, else as a permission error (a 403). Named like `requests`.
+    /// the limit resets, else as a permission error (a 403). That's a hard limit. A soft limit never caps or refuses
+    /// the call: what it uses past the limit is billed as overage (with `models`, a tier the included amount still
+    /// covers is preferred, see `overage`). An observe limit only meters. Caps still apply in every mode. Named like
+    /// `requests`.
     unknown tokens: null
     /// Input tokens alone, on their own entitlement (Ex. 'itpm'): held and settled like `tokens`, never capped (an
     /// input that doesn't fit is refused).
@@ -122,16 +137,30 @@ Router: {
     /// Output tokens alone, on their own entitlement (Ex. 'otpm'): the output is capped at what's left, held, and
     /// settled like `tokens`.
     unknown output_tokens: null
-    /// Budget: the entitlement a call's cost goes on (any whose credit converts from USD, Ex. 'usd'). Before the call,
+    /// Cost: the entitlements a call's cost goes on (any whose credit converts from USD, Ex. 'usd'). Before the call,
     /// its output is capped at what's left and room is held for it (refused, a 403, when none fits); after, the hold
-    /// settles at what it cost; a call that fails gives the room back. Named like `requests`.
+    /// settles at what it cost; a call that fails gives the room back. That's a hard limit; a soft or observe limit is
+    /// treated like `tokens`' (an amount included, then billed per unit of the credit's price; or metered only). Named
+    /// like `requests`.
+    unknown cost: null
+    /// The same field as `cost`, by its first name. Set one.
     unknown budget: null
+    /// Time: the entitlements how long a call took goes on, after it (Ex. 'compute', in a credit with `stof_units:
+    /// 's'`, 'min', or 'hr'; seconds without units). A hard limit with nothing left refuses the call before it's
+    /// sent; once it ran, its time is always metered. Soft bills past the included amount, observe only meters.
+    /// Named like `requests`.
+    unknown time: null
     /// What a budget holds before the call: null (the default) holds the most it can cost, so even many calls at once
     /// never go over; a quantile (Ex. 0.95) holds the budget's predicted cost for the call at that quantile, once the
     /// entitlement has learned one (the most it can cost until then): less is held, the cap still keeps each call
     /// within what's left, but calls running at once can go past it. Predictions follow the call's input tokens when
     /// the entitlement sets `estimate_basis: 'input'`, and each model apart with `estimate_segment: 'model'`.
     float hold: null
+    /// Overage, with `models` and a soft `tokens` or `budget` limit: a call runs on the first tier from the one it
+    /// asked for that the included amount (what's left of the soft limit) covers whole. When it covers none, the call
+    /// runs past it, billed as overage, on 'first' (the default: the first tier the hard limits allow, the model it
+    /// asked for when they do) or 'last' (the last tier they allow, usually the cheapest).
+    str! overage: 'first'
 
     #[no-export]
     /// The AI package's Ai this policy's calls run on (made when the router loads).
@@ -144,6 +173,10 @@ Router: {
     #[no-export]
     /// Calls this router started that haven't finished (a stream that's open, Ex.).
     int open: 0
+
+    #[no-export]
+    /// Runs in progress (`run`), by their id: each one's totals so far (calls, cost, billed).
+    map runs: map()
 
     #[no-export]
     /// What providers report for input counts that are estimates, by model (an Estimate each, keyed by
@@ -240,10 +273,38 @@ Router: {
             return <LimitrValidation>.error(`The router's vendor_plan '${router.vendor_plan}' isn't a plan in the policy`);
         }
         if (!<Router>.check_catalog(router.catalog, "The router's catalog")) return false;
-        for (const field in ['requests', 'parallel', 'tokens', 'input_tokens', 'output_tokens', 'budget']) {
-            const missing = <Router>.unnamed(policy, router.get(field));
+        if (router.cost != null && router.budget != null) {
+            return <LimitrValidation>.error("The router's cost and budget are the same field: set one (cost)");
+        }
+        const vendor_plan = (router.vendor?.get('plan') ?? router.vendor_plan) as str;
+        for (const field in <Router>.METERED) {
+            const missing = <Router>.unnamed(policy, router.get(field), null, vendor_plan);
             if (missing != null) {
-                return <LimitrValidation>.error(`The router's ${field} names '${missing}', which isn't an entitlement in any of the policy's plans`);
+                return <LimitrValidation>.error(`The router's ${field} names '${missing}', which isn't an entitlement in any of the policy's customer plans (the vendor plan's go in the vendor block)`);
+            }
+        }
+        const vendor = router.vendor;
+        if (vendor != null) {
+            const plan_name = vendor.get('plan') ?? router.vendor_plan;
+            if (plan_name == null) return <LimitrValidation>.error("The router's vendor needs a plan: the plan its vendor customers are on");
+            const plan = policy.plan(plan_name as str, default = false);
+            if (plan == null) return <LimitrValidation>.error(`The router's vendor plan '${plan_name}' isn't a plan in the policy`);
+            if (router.vendor_plan != null && router.vendor_plan != plan_name) {
+                return <LimitrValidation>.error(`The router's vendor_plan '${router.vendor_plan}' and vendor plan '${plan_name}' differ: set one`);
+            }
+            if (vendor.get('cost') != null && vendor.get('budget') != null) {
+                return <LimitrValidation>.error("The router's vendor cost and budget are the same field: set one (cost)");
+            }
+            for (const pair in (typeof vendor == 'map' ? vendor.to_list() : vendor.fields())) {
+                const key = pair[0] as str;
+                if (key != 'plan' && !<Router>.METERED.contains(key)) {
+                    return <LimitrValidation>.error(`The router's vendor has '${key}': it takes plan and ${<Router>.METERED.join(', ')}`);
+                }
+                if (key == 'plan') continue;
+                const missing = <Router>.unnamed(policy, pair[1], plan);
+                if (missing != null) {
+                    return <LimitrValidation>.error(`The router's vendor ${key} names '${missing}', which isn't an entitlement in the vendor plan '${plan_name}'`);
+                }
             }
         }
         const models = router.models;
@@ -255,6 +316,9 @@ Router: {
                 }
             }
         }
+        if (router.overage != 'first' && router.overage != 'last') {
+            return <LimitrValidation>.error(`The router's overage must be 'first' or 'last', not '${router.overage}'`);
+        }
         if (router.hold != null && (router.hold <= 0 || router.hold >= 1)) {
             return <LimitrValidation>.error("The router's hold must be a quantile between 0 and 1 (Ex. 0.95), or null to hold the most a call can cost");
         }
@@ -262,17 +326,33 @@ Router: {
     }
 
 
+    #[type_ignore]
+    /// Prototype-only constant - reference as <Router>.METERED. The fields that name entitlements a call is metered on.
+    const list METERED: ['requests', 'parallel', 'tokens', 'input_tokens', 'output_tokens', 'cost', 'budget', 'time'];
+
+
     #[static]
-    /// The first entitlement name in a `requests` or `budget` field that no plan in the policy has (null when they all
-    /// are, or when a function picks them, which is checked when it runs).
-    fn unnamed(policy: obj!, spec: unknown) -> str {
+    /// The first entitlement name in a metering field that no plan in the policy has (or, with `plan`, that plan
+    /// doesn't): null when they all are, or when a function picks them, which is checked when it runs. A field is a
+    /// name, a list of names, or an object of either by model.
+    fn unnamed(policy: obj!, spec: unknown, plan: obj = null, skip: str = null) -> str {
         if (spec == null || typeof spec == 'fn') return null;
-        const names = typeof spec == 'str' ? [spec] : (typeof spec == 'map' ? spec.values() : spec.fields().map((pair: unknown): unknown => pair[1]));
+        let values = [spec];
+        if (typeof spec == 'map') values = spec.values();
+        else if (typeof spec == 'obj') values = spec.fields().map((pair: unknown): unknown => pair[1]);
+        const names = [];
+        for (const value in values) {
+            if (typeof value == 'list') { for (const name in value) names.push_back(name); }
+            else names.push_back(value);
+        }
         for (const name in names) {
             if (typeof name != 'str') return str(name);
             let found = false;
-            for (const pair in policy.plans.fields()) {
-                if (pair[1].entitlements?.get(name) != null) found = true;
+            if (plan != null) found = plan.entitlements?.get(name) != null;
+            else {
+                for (const pair in policy.plans.fields()) {
+                    if (pair[0] != skip && pair[1].entitlements?.get(name) != null) found = true;
+                }
             }
             if (!found) return name;
         }
@@ -602,13 +682,19 @@ Router: {
     }
 
 
-    /// The vendor customer for `provider` (made on this plan the first time), or null without a `vendor_plan`.
-    fn vendor(provider: str!) -> str {
-        if (self.vendor_plan == null) return null;
+    /// The vendor plan: `vendor.plan`, or `vendor_plan`. Null without one.
+    fn vendor_plan_name() -> str {
+        (self.vendor?.get('plan') ?? self.vendor_plan) as str
+    }
+
+    /// The vendor customer for `provider` (made on the vendor plan the first time), or null without one.
+    fn vendor_customer(provider: str!) -> str {
+        const plan = self.vendor_plan_name();
+        if (plan == null) return null;
         const id = `vendor:${provider}`;
         const policy = self.policy();
         if (policy.customer(id) == null) {
-            policy.create_customer(id, self.vendor_plan, 'vendor', `Vendor ${provider}`);
+            policy.create_customer(id, plan, 'vendor', `Vendor ${provider}`);
         }
         id
     }
@@ -647,7 +733,7 @@ Router: {
             call.outcome = 'refused';
             return unpriced;
         }
-        call.vendor = self.vendor(call.provider);
+        call.vendor = self.vendor_customer(call.provider);
 
         await self.count_input(call);
 
@@ -775,7 +861,18 @@ Router: {
         await self.after(call);
         const event = call.event(self.content);
         if (self.content) event.insert('text', ctx.response.text);
+        self.add_to_run(call, event);
         await <Event>.send(<Router>.EVENT, event);
+    }
+
+    /// Add a call's event to its run's totals, when it's part of a run in progress.
+    fn add_to_run(call: obj, event: map) {
+        const key = call.request?.meta?.get('run_key');
+        const totals = key != null ? self.runs.get(key) : null;
+        if (totals == null) return;
+        totals.insert('calls', (totals.get('calls') ?? 0) + 1);
+        totals.insert('cost', Num::round((totals.get('cost') ?? 0) + (event.get('cost') ?? 0), 9));
+        totals.insert('billed', Num::round((totals.get('billed') ?? 0) + (event.get('billed') ?? 0), 9));
     }
 
     #[ai-error]
@@ -789,7 +886,9 @@ Router: {
             call.outcome = ctx.error?.get('kind') == 'cancelled' ? 'cancelled' : 'error';
         }
         await self.error(call);
-        await <Event>.send(<Router>.EVENT, call.event(self.content));
+        const event = call.event(self.content);
+        self.add_to_run(call, event);
+        await <Event>.send(<Router>.EVENT, event);
     }
 
 
@@ -802,20 +901,9 @@ Router: {
     /// Before the call: requests, then parallel calls, then the budget (cheap refusals first). A refusal gives back
     /// what earlier steps took.
     async fn before(call: obj) -> unknown {
-        const limited = self.limit_requests(call);
-        if (limited != null) return limited;
-        const busy = self.hold_parallel(call);
-        if (busy != null) {
-            self.give_back_requests(call);
-            return busy;
-        }
-        const refused = await self.choose_model(call);
-        if (refused != null) {
-            self.release_parallel(call);
-            self.give_back_requests(call);
-            return refused;
-        }
-        null
+        // every limit is checked on the model (and provider) the call runs on, so a tier fits only when all of them
+        // do, and a refused tier gives back everything it took (see hold_spend)
+        await self.choose_model(call)
     }
 
     /// Pick the model the call runs on (see `models`) and hold its tokens and budget there: null, or why it's refused.
@@ -827,12 +915,20 @@ Router: {
         const asked_max = call.request.max_tokens;
         const came = <Router>.provider_of(call.request.model);
         let refusal = null;
-        for (const whole in [true, false]) {
-            for (const tier in tiers) {
+        // whole within what soft limits include, then whole past them (overage), then trimmed to what hard limits allow
+        const overage = self.overage == 'last' ? tiers.reversed() : tiers;
+        for (const pass in [[true, true], [true, false], [false, false]]) {
+            const whole = pass[0];
+            const included = pass[1];
+            // past what soft limits include: only different from the first pass when a soft limit took part
+            if (whole && !included && call.data.get('included_seen') != true) continue;
+            for (const tier in (whole && !included ? overage : tiers)) {
                 if ((await self.use_model(call, self.on_provider(came, tier), asked_max)) != null) continue; // unpriced
                 if (whole) call.data.insert('whole', true);
+                if (included) call.data.insert('included', true);
                 const refused = self.hold_spend(call);
                 call.data.remove('whole');
+                call.data.remove('included');
                 if (refused == null) {
                     if (`${call.provider}/${call.model}` != asked) call.fell_back_from = asked;
                     return null;
@@ -886,16 +982,22 @@ Router: {
     /// The call's max_cost, then its tokens, then its budget: null, or why it's refused (with the tokens given back
     /// when the budget refuses).
     fn hold_spend(call: obj) -> unknown {
-        const over_cost = self.limit_cost(call);
-        if (over_cost != null) return over_cost;
-        const over_tokens = self.hold_tokens(call);
-        if (over_tokens != null) return over_tokens;
-        const refused = self.hold_budget(call);
-        if (refused != null) {
-            self.release_tokens(call);
-            return refused;
+        // cheap refusals first: requests, time, slots, then the call's max_cost, tokens, and cost
+        const limited = self.limit_requests(call);
+        if (limited != null) return limited;
+        let refused = self.limit_time(call);
+        if (refused == null) refused = self.hold_parallel(call);
+        if (refused == null) refused = self.limit_cost(call);
+        if (refused == null) refused = self.hold_tokens(call);
+        if (refused == null) {
+            refused = self.hold_budget(call);
+            if (refused != null) self.release_tokens(call);
         }
-        null
+        if (refused != null) {
+            self.release_parallel(call);
+            self.give_back_requests(call);
+        }
+        refused
     }
 
     /// The tiers this call may run on, from the model it asked for (see `models`), or null when it isn't routed.
@@ -929,9 +1031,9 @@ Router: {
         call.model = name;
         const unpriced = self.price_entry(call);
         if (unpriced != null) return unpriced;
-        call.vendor = self.vendor(call.provider);
+        call.vendor = self.vendor_customer(call.provider);
         await self.count_input(call);
-        call.data.remove('call_context');
+        self.call_context(call, true); // the same context (and bill), now for this model
         null
     }
 
@@ -977,159 +1079,310 @@ Router: {
         after
     }
 
-    /// After the call: the token and budget holds settle at what the call used, and its parallel slot is given back.
+    /// After the call: its time is metered, the token and cost holds settle at what the call used, and its parallel
+    /// slots are given back.
     async fn after(call: obj) {
+        self.meter_time(call);
+        self.settle_requests(call);
         self.settle_tokens(call);
         self.settle_budget(call);
         self.release_parallel(call);
     }
 
-    /// After a call that failed, was refused, or was stopped: every hold and the parallel slot are given back.
+    /// After a call that failed, was refused, or was stopped: every hold and parallel slot is given back. A call that
+    /// was sent (it failed or was stopped, not refused) still counts its requests and its time.
     async fn error(call: obj) {
+        if (call.outcome != 'refused') {
+            self.meter_time(call);
+            self.settle_requests(call);
+        } else {
+            self.give_back_requests(call);
+        }
         self.release_tokens(call);
         self.release_budget(call);
         self.release_parallel(call);
     }
 
-    /// Count the call on the `requests` entitlement: null, or why it's refused.
-    fn limit_requests(call: obj) -> unknown {
-        const entitlement = self.entitlement_for(self.requests, call);
-        if (entitlement == null) return null;
-        const policy = call.policy;
-        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
-        if (policy.allow(call.customer, entitlement, 1)) {
-            call.data.insert('requests', entitlement);
-            return null;
+    /// The field a metering field is read from: `cost` is also `budget`, by its first name.
+    fn field_spec(field: str!, section: unknown = null) -> unknown {
+        const from = section ?? self;
+        if (field == 'cost') return from.get('cost') ?? from.get('budget');
+        from.get(field)
+    }
+
+    /// The entitlements a field names for this call: a name, a list of names, an object of either by model ('provider/
+    /// model' or 'model', a trailing '*' matches a prefix, '*' anything else), or what a function of the call returns
+    /// (a name, a list, or null). Empty when the field isn't set or nothing matches.
+    fn names_for(spec: unknown, call: obj) -> list {
+        if (spec == null) return [];
+        let found = spec;
+        if (typeof spec == 'fn') found = spec(call);
+        else if (typeof spec == 'map' || typeof spec == 'obj') found = self.entitlement_for(spec, call);
+        if (found == null) return [];
+        if (typeof found == 'list') return found;
+        [found as str]
+    }
+
+    /// Who a field meters this call on, and which entitlements: `[[customer, entitlement], ...]`, the call's customer for
+    /// the section's field, then the provider's vendor customer for the `vendor` block's.
+    fn targets(call: obj, field: str!) -> list {
+        const out = [];
+        for (const name in self.names_for(self.field_spec(field), call)) out.push_back([call.customer, name]);
+        if (self.vendor != null && call.vendor != null) {
+            for (const name in self.names_for(self.field_spec(field, self.vendor), call)) out.push_back([call.vendor, name]);
         }
-        <Router>.period_refusal(call, entitlement, 'too many requests', 'out of requests')
+        out
     }
 
-    #[static]
-    /// A refusal for an entitlement that's used up: `message` as a rate limit when it resets within `RETRY_WINDOW`
-    /// (a 429 with `retry_after`, which the SDK waits out), `quota` with `retry_after` when it resets later (a 403 the
-    /// app decides on), and `quota` alone when it doesn't reset.
-    fn period_refusal(call: obj, entitlement: str, message: str, quota: str) -> unknown {
-        const resets = call.policy.resets(call.customer, entitlement);
-        if (resets == null) return quota;
-        const wait = resets - Time::now();
-        const retry_after = max(1, Num::ceil(wait as s) as int);
-        if (wait > <Router>.RETRY_WINDOW) return {'message': quota, 'retry_after': retry_after};
-        {'message': message, 'retry_after': retry_after, 'kind': 'rate_limit'}
+    /// Who's missing an entitlement a field names: null, or why the call is refused.
+    fn lacking(call: obj, who: str, entitlement: str) -> str {
+        if (call.policy.entitlement(who, entitlement) != null) return null;
+        who == call.customer ? `the customer has no '${entitlement}'` : `the vendor '${who}' has no '${entitlement}'`
     }
 
-    /// Give back the request a refused call counted (it was never sent).
-    fn give_back_requests(call: obj) {
-        const entitlement = call.data.remove('requests');
-        if (entitlement != null) call.policy.allow(call.customer, entitlement, -1);
-    }
-
-    /// Hold one of the `parallel` entitlement's slots for the call: null, or why it's refused.
-    fn hold_parallel(call: obj) -> unknown {
-        const entitlement = self.entitlement_for(self.parallel, call);
-        if (entitlement == null) return null;
-        const policy = call.policy;
-        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
-        if (policy.limit_obj(call.customer, entitlement) == null) return null; // no limit: a gate only
-        const hold = policy.reserve(call.customer, entitlement, 1);
-        if (hold == null) return {'message': 'too many calls at once', 'retry_after': 1, 'kind': 'rate_limit'};
-        call.data.insert('parallel', entitlement);
-        call.data.insert('parallel_hold', hold);
+    /// Hold one request on each `requests` entitlement: null, or why it's refused (with what it held given back). The
+    /// request is counted (and billed) once the call is sent (settle_requests), never for a call that was refused.
+    fn limit_requests(call: obj) -> unknown {
+        const held = [];
+        call.data.insert('requests', held);
+        for (const target in self.targets(call, 'requests')) {
+            const who = target[0];
+            const entitlement = target[1];
+            let refused = self.lacking(call, who, entitlement);
+            if (refused == null) {
+                if (call.policy.limit_obj(who, entitlement) == null) {
+                    held.push_back([who, entitlement, null]); // no limit: counted when it's sent
+                    continue;
+                }
+                const hold = call.policy.reserve(who, entitlement, 1);
+                if (hold != null) {
+                    held.push_back([who, entitlement, hold]);
+                    continue;
+                }
+                refused = <Router>.period_refusal(call, entitlement, 'too many requests', 'out of requests', who);
+            }
+            self.give_back_requests(call);
+            return refused;
+        }
         null
     }
 
-    /// Give back the call's parallel slot.
-    fn release_parallel(call: obj) {
-        const entitlement = call.data.remove('parallel');
-        const hold = call.data.remove('parallel_hold');
-        if (entitlement != null && hold != null) call.policy.release(call.customer, entitlement, hold);
+    /// Count the call's requests, now that it was sent: each hold settles at one (metered and billed).
+    fn settle_requests(call: obj) {
+        const held = call.data.remove('requests');
+        if (held == null || typeof held == 'str') return; // a step override's one name: it counted it itself
+        const context = self.call_context(call);
+        for (const entry in held) {
+            if (entry.len() < 3) continue; // a step override's [customer, entitlement]: counted already
+            if (entry[2] != null) call.policy.settle(entry[0], entry[1], entry[2], 1, context);
+            else call.policy.allow(entry[0], entry[1], 1, context);
+        }
     }
 
-    /// Hold the call's tokens on the `tokens`, `input_tokens` and `output_tokens` entitlements: null, or why it's
+    #[static]
+    /// A refusal for an entitlement that's used up (on `who`, the call's customer by default): `message` as a rate
+    /// limit when it resets within `RETRY_WINDOW` (a 429 with `retry_after`, which the SDK waits out), `quota` with
+    /// `retry_after` when it resets later (a 403 the app decides on), and `quota` alone when it doesn't reset.
+    fn period_refusal(call: obj, entitlement: str, message: str, quota: str, who: str = null) -> unknown {
+        const resets = call.policy.resets(who ?? call.customer, entitlement);
+        let refusal = null;
+        if (resets == null) refusal = {'message': quota};
+        else {
+            const wait = resets - Time::now();
+            const retry_after = max(1, Num::ceil(wait as s) as int);
+            if (wait > <Router>.RETRY_WINDOW) refusal = {'message': quota, 'retry_after': retry_after};
+            else refusal = {'message': message, 'retry_after': retry_after, 'kind': 'rate_limit'};
+        }
+        // a vendor's limit (across every customer) says so, so an app can tell its customer it isn't theirs
+        if (who != null && who != call.customer) refusal.insert('vendor', who);
+        else if (refusal.len() == 1) return quota;
+        refusal
+    }
+
+    /// Give back the requests a refused call held (it was never sent).
+    fn give_back_requests(call: obj) {
+        const held = call.data.remove('requests');
+        if (held == null) return;
+        if (typeof held == 'str') return call.policy.allow(call.customer, held, -1); // a step override's one name, counted
+        for (const entry in held) {
+            if (entry.len() < 3) call.policy.allow(entry[0], entry[1], -1); // a step override's, counted
+            else if (entry[2] != null) call.policy.release(entry[0], entry[1], entry[2]);
+        }
+    }
+
+    /// Hold a slot of each `parallel` entitlement for the call: null, or why it's refused (with what it held given back).
+    fn hold_parallel(call: obj) -> unknown {
+        const held = [];
+        call.data.insert('parallel', held);
+        for (const target in self.targets(call, 'parallel')) {
+            const who = target[0];
+            const entitlement = target[1];
+            const lacking = self.lacking(call, who, entitlement);
+            if (lacking != null) {
+                self.release_parallel(call);
+                return lacking;
+            }
+            if (call.policy.limit_obj(who, entitlement) == null) continue; // no limit: a gate only
+            const hold = call.policy.reserve(who, entitlement, 1);
+            if (hold == null) {
+                self.release_parallel(call);
+                return {'message': 'too many calls at once', 'retry_after': 1, 'kind': 'rate_limit'};
+            }
+            held.push_back([who, entitlement, hold]);
+        }
+        null
+    }
+
+    /// Give back the call's parallel slots.
+    fn release_parallel(call: obj) {
+        const held = call.data.remove('parallel');
+        const hold = call.data.remove('parallel_hold'); // a step override's one slot
+        if (typeof held == 'str') {
+            if (hold != null) call.policy.release(call.customer, held, hold);
+            return;
+        }
+        for (const slot in held ?? []) call.policy.release(slot[0], slot[1], slot[2]);
+    }
+
+    /// Before the call, each `time` entitlement: a hard limit with nothing left refuses it (it can't be sized: how long
+    /// a call takes is only known after). Soft and observe limits never refuse. Null, or why it's refused.
+    fn limit_time(call: obj) -> unknown {
+        for (const target in self.targets(call, 'time')) {
+            const who = target[0];
+            const entitlement = target[1];
+            const lacking = self.lacking(call, who, entitlement);
+            if (lacking != null) return lacking;
+            if (self.limit_use(call, entitlement, who) != 'hard') continue;
+            const left = call.policy.allowance(who, entitlement);
+            if (left != null && left <= 0) return <Router>.period_refusal(call, entitlement, 'too much time', 'out of time', who);
+        }
+        null
+    }
+
+    /// After a call that ran, meter how long it took on each `time` entitlement, in the credit's units (seconds without
+    /// any): always, since it already ran.
+    fn meter_time(call: obj) {
+        const targets = self.targets(call, 'time');
+        if (targets.len() < 1) return;
+        const took = (Time::now() - call.started) as s;
+        for (const target in targets) {
+            // a credit with stof_units (Ex. 'min') keeps its meter in them: the engine converts from seconds
+            const units = call.policy.credit(call.policy.limit_obj(target[0], target[1])?.credit ?? '')?.stof_units ?? 'float';
+            const value: unknown = units == 'float' ? took.remove_units() : took;
+            call.policy.allow(target[0], target[1], value, self.call_context(call), force = true);
+        }
+    }
+
+    /// Hold the call's tokens on each `tokens`, `input_tokens` and `output_tokens` entitlement: null, or why it's
     /// refused (with any of them already held given back).
     fn hold_tokens(call: obj) -> unknown {
         for (const field in ['tokens', 'input_tokens', 'output_tokens']) {
-            const refused = self.hold_token_field(call, field);
-            if (refused != null) {
-                self.release_tokens(call);
-                return refused;
+            for (const target in self.targets(call, field)) {
+                const refused = self.hold_token_field(call, field, target[0], target[1]);
+                if (refused != null) {
+                    self.release_tokens(call);
+                    return refused;
+                }
             }
         }
         null
     }
 
+    /// How the tokens and cost steps use an entitlement's limit (on `who`, the call's customer by default) for this
+    /// call: 'hard' (capped at what's left, and refused past it), 'included' (a soft limit while `models` looks for a
+    /// tier the included amount covers whole: never capped, and a tier past it isn't a fit), or 'open' (a soft limit
+    /// past what's included, or an observe limit: the limit doesn't size the call at all, and what it uses is held,
+    /// metered, and billed). Caps on the entitlement apply in every mode (through `reserve` and `fit`).
+    fn limit_use(call: obj, entitlement: str, who: str = null) -> str {
+        const mode = call.policy.limit_obj(who ?? call.customer, entitlement)?.mode ?? 'hard';
+        if (mode == 'hard') return 'hard';
+        if (mode == 'soft' && call.data.get('included') == true) {
+            call.data.insert('included_seen', true);
+            return 'included';
+        }
+        'open'
+    }
+
     /// What's left of an entitlement by its own limit (the limit, less what's used and held), not counting a cap or the
     /// governor: null with no limit.
-    fn own_room(call: obj, entitlement: str) -> float {
-        const limit = call.policy.limit_obj(call.customer, entitlement)?.value;
+    fn own_room(call: obj, entitlement: str, who: str = null) -> float {
+        const customer = who ?? call.customer;
+        const limit = call.policy.limit_obj(customer, entitlement)?.value;
         if (limit == null) return null;
-        (limit as float) - (call.policy.value(call.customer, entitlement) ?? 0) - (call.policy.held(call.customer, entitlement) ?? 0)
+        (limit as float) - (call.policy.value(customer, entitlement) ?? 0) - (call.policy.held(customer, entitlement) ?? 0)
     }
 
     /// Why a call is refused tokens: held back by a cap or the governor when the entitlement's own limit has the
     /// `needed` tokens (a 403: the entitlement's reset says nothing about them), else used up (see period_refusal).
-    fn token_refusal(call: obj, entitlement: str, needed: float) -> unknown {
-        const own = self.own_room(call, entitlement);
+    fn token_refusal(call: obj, entitlement: str, needed: float, who: str = null) -> unknown {
+        if (self.limit_use(call, entitlement, who) != 'hard') return 'out of tokens: held back by a cap or the governor';
+        const own = self.own_room(call, entitlement, who);
         if (own != null && own >= needed) return 'out of tokens: held back by a cap or the governor';
-        <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens')
+        <Router>.period_refusal(call, entitlement, 'too many tokens', 'out of tokens', who)
     }
 
-    /// Why a call is refused budget: held back by a cap or the governor when the entitlement's own limit pays for the
+    /// Why a call is refused its cost: held back by a cap or the governor when the entitlement's own limit pays for the
     /// call with `tokens` of output (a 403), else used up (see period_refusal).
-    fn budget_refusal(call: obj, entitlement: str, credit: str, tokens: float) -> unknown {
-        const own = self.own_room(call, entitlement);
+    fn budget_refusal(call: obj, entitlement: str, credit: str, tokens: float, who: str = null) -> unknown {
+        if (self.limit_use(call, entitlement, who) != 'hard') return 'out of budget: held back by a cap or the governor';
+        const own = self.own_room(call, entitlement, who);
         const own_usd = own == null ? null : call.policy.credit_exchange(credit, 'usd', own);
         if (own_usd != null && call.tokens_for(own_usd) >= tokens) return 'out of budget: held back by a cap or the governor';
-        <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget')
+        <Router>.period_refusal(call, entitlement, 'spending too fast', 'out of budget', who)
     }
 
-    /// Hold one token field's tokens: cap the output at what's left, and trim it to what fits when something tighter
-    /// than the entitlement (Ex. a cap or the governor) leaves less.
-    fn hold_token_field(call: obj, field: str) -> unknown {
-        const spec = field == 'tokens' ? self.tokens : (field == 'input_tokens' ? self.input_tokens : self.output_tokens);
-        const entitlement = self.entitlement_for(spec, call);
-        if (entitlement == null) return null;
+    /// Hold one token field's tokens on one entitlement (on `who`): cap the output at what's left (a hard limit), and
+    /// trim it to what fits when something tighter than the entitlement (Ex. a cap or the governor) leaves less.
+    fn hold_token_field(call: obj, field: str, who: str, entitlement: str) -> unknown {
         const policy = call.policy;
-        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
-        if (policy.limit_obj(call.customer, entitlement) == null) return null; // no limit: a gate only
+        const lacking = self.lacking(call, who, entitlement);
+        if (lacking != null) return lacking;
+        if (policy.limit_obj(who, entitlement) == null) return null; // no limit: a gate only
         const input: float = call.input;
         const prompt = field == 'output_tokens' ? 0.0 : input;
         const output = field != 'input_tokens';
-        const whole = policy.resets(call.customer, entitlement) != null ? policy.limit_obj(call.customer, entitlement)?.value : null;
+        const use = self.limit_use(call, entitlement, who);
+        if (use == 'included') {
+            // a tier fits a soft limit only when what's left of the included amount covers the whole call
+            const included = policy.allowance(who, entitlement);
+            if (included != null && prompt + (output ? call.max_tokens() : 0) > included) return 'past the included tokens';
+        }
+        const whole = use == 'hard' && policy.resets(who, entitlement) != null ? policy.limit_obj(who, entitlement)?.value : null;
         if (whole != null && prompt + (output ? 1 : 0) > (whole as float)) {
             // more than the whole limit: no reset will make room, so it isn't a rate limit to wait out
             return `the call's input (${prompt as int} tokens) is more than the '${entitlement}' limit allows`;
         }
-        const left = policy.allowance(call.customer, entitlement);
+        const left = use == 'hard' ? policy.allowance(who, entitlement) : null;
         if (left != null && output) {
             const room = Num::floor(left - prompt) as int;
             if (room < 1 || !self.trim(call, room)) {
-                return self.token_refusal(call, entitlement, prompt + (call.data.get('whole') == true ? call.max_tokens() : 1));
+                return self.token_refusal(call, entitlement, prompt + (call.data.get('whole') == true ? call.max_tokens() : 1), who);
             }
         }
         const context = self.call_context(call);
         context.output = call.max_tokens();
         let amount = prompt + (output ? call.max_tokens() : 0);
         if (self.hold != null) {
-            const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
+            const predicted = policy.estimate(who, entitlement, null, null, self.hold, context)?.get('value');
             if (predicted != null && predicted > 0) amount = min(amount, predicted);
         }
-        let hold = policy.reserve(call.customer, entitlement, amount, context);
+        let hold = policy.reserve(who, entitlement, amount, context);
         if (hold == null && output && call.data.get('whole') != true) {
-            const room = policy.fit(call.customer, entitlement, amount, context);
+            const room = policy.fit(who, entitlement, amount, context);
             const fits = Num::floor(room - prompt) as int;
             if (fits >= 1) {
                 call.cap(fits);
                 context.output = call.max_tokens();
-                hold = policy.reserve(call.customer, entitlement, prompt + call.max_tokens(), context);
+                hold = policy.reserve(who, entitlement, prompt + call.max_tokens(), context);
             }
         }
-        if (hold == null) return self.token_refusal(call, entitlement, prompt + (output ? 1 : 0));
+        if (hold == null) return self.token_refusal(call, entitlement, prompt + (output ? 1 : 0), who);
         let holds = call.data.get('token_holds');
         if (holds == null) {
             holds = [];
             call.data.insert('token_holds', holds);
         }
-        holds.push_back([field, entitlement, hold]);
+        holds.push_back([field, entitlement, hold, who]);
         null
     }
 
@@ -1143,77 +1396,112 @@ Router: {
         const context = self.call_context(call);
         for (const held in holds) {
             const used = held[0] == 'tokens' ? input + output : (held[0] == 'input_tokens' ? input : output);
-            call.policy.settle(call.customer, held[1], held[2], used, context);
+            call.policy.settle(held.get(3) ?? call.customer, held[1], held[2], used, context);
         }
     }
 
     /// Give back every token hold (the call didn't run to the end).
     fn release_tokens(call: obj) {
         const holds = call.data.remove('token_holds');
-        for (const held in holds ?? []) call.policy.release(call.customer, held[1], held[2]);
+        for (const held in holds ?? []) call.policy.release(held.get(3) ?? call.customer, held[1], held[2]);
     }
 
-    /// Cap the call at what's left of the `budget` entitlement and hold room for it: null, or why it's refused.
+    /// Cap the call at what's left of each `cost` entitlement and hold room for it: null, or why it's refused (with
+    /// what it held given back).
     fn hold_budget(call: obj) -> unknown {
-        const entitlement = self.entitlement_for(self.budget, call);
-        if (entitlement == null) return null;
-        const policy = call.policy;
-        if (policy.entitlement(call.customer, entitlement) == null) return `the customer has no '${entitlement}'`;
-        call.data.insert('budget', entitlement);
-        const left = policy.allowance(call.customer, entitlement);
-        if (left == null) return null; // no limit: the entitlement is a gate, with nothing to cap, hold, or meter
-        const credit = policy.limit_obj(call.customer, entitlement)?.credit;
-        const usd_left = policy.credit_exchange(credit, 'usd', left);
-        if (usd_left == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
-        const whole = policy.resets(call.customer, entitlement) != null ? policy.limit_obj(call.customer, entitlement)?.value : null;
-        const whole_usd = whole == null ? null : policy.credit_exchange(credit, 'usd', whole as float);
-        if (whole_usd != null && call.tokens_for(whole_usd) < 1) {
-            // more than the whole limit: no reset will make room, so it isn't a rate limit to wait out
-            return `the call's input costs more than the '${entitlement}' limit allows`;
+        const held = [];
+        call.data.insert('budget', held);
+        for (const target in self.targets(call, 'cost')) {
+            const refused = self.hold_cost(call, target[0], target[1], held);
+            if (refused != null) {
+                self.release_budget(call);
+                return refused;
+            }
         }
-        if (!self.trim(call, call.tokens_for(usd_left))) {
-            return self.budget_refusal(call, entitlement, credit, call.data.get('whole') == true ? call.max_tokens() : 1);
+        null
+    }
+
+    /// Cap the call at what's left of one cost entitlement (on `who`) and hold room for it, onto `held`: null, or why
+    /// it's refused.
+    fn hold_cost(call: obj, who: str, entitlement: str, held: list) -> unknown {
+        const policy = call.policy;
+        const lacking = self.lacking(call, who, entitlement);
+        if (lacking != null) return lacking;
+        const limit = policy.limit_obj(who, entitlement);
+        if (limit == null) {
+            held.push_back([who, entitlement, null]); // no limit: a gate, with nothing to cap, hold, or meter
+            return null;
+        }
+        const credit = limit.credit;
+        if (policy.credit_exchange(credit, 'usd', 1) == null) return `the '${entitlement}' budget's credit '${credit}' doesn't convert from USD`;
+        const use = self.limit_use(call, entitlement, who);
+        if (use == 'included') {
+            // a tier fits a soft limit only when what's left of the included amount pays for the whole call
+            const included = policy.credit_exchange(credit, 'usd', policy.allowance(who, entitlement) ?? 0);
+            if (call.worst_case() > included) return 'past the included budget';
+        }
+        if (use == 'hard') {
+            const usd_left = policy.credit_exchange(credit, 'usd', policy.allowance(who, entitlement));
+            const whole = policy.resets(who, entitlement) != null ? limit.value : null;
+            const whole_usd = whole == null ? null : policy.credit_exchange(credit, 'usd', whole as float);
+            if (whole_usd != null && call.tokens_for(whole_usd) < 1) {
+                // more than the whole limit: no reset will make room, so it isn't a rate limit to wait out
+                return `the call's input costs more than the '${entitlement}' limit allows`;
+            }
+            if (!self.trim(call, call.tokens_for(usd_left))) {
+                return self.budget_refusal(call, entitlement, credit, call.data.get('whole') == true ? call.max_tokens() : 1, who);
+            }
         }
 
         const context = self.call_context(call);
         context.output = call.max_tokens();
         let amount = policy.credit_exchange('usd', credit, call.worst_case());
         if (self.hold != null) {
-            const predicted = policy.estimate(call.customer, entitlement, null, null, self.hold, context)?.get('value');
+            const predicted = policy.estimate(who, entitlement, null, null, self.hold, context)?.get('value');
             if (predicted != null && predicted > 0) amount = min(amount, predicted);
         }
-        let hold = policy.reserve(call.customer, entitlement, amount, context);
+        let hold = policy.reserve(who, entitlement, amount, context);
         if (hold == null && call.data.get('whole') != true) {
             // something tighter than the entitlement (Ex. a spend cap) leaves less: trim the call to what fits
-            const room = policy.fit(call.customer, entitlement, amount, context);
+            const room = policy.fit(who, entitlement, amount, context);
             const room_usd = policy.credit_exchange(credit, 'usd', room);
             if (room_usd != null && call.tokens_for(room_usd) >= 1) {
                 call.cap(call.tokens_for(room_usd));
                 context.output = call.max_tokens();
                 const worst = policy.credit_exchange('usd', credit, call.worst_case());
-                if (worst <= room) hold = policy.reserve(call.customer, entitlement, min(amount, worst), context);
+                if (worst <= room) hold = policy.reserve(who, entitlement, min(amount, worst), context);
             }
         }
-        if (hold == null) return self.budget_refusal(call, entitlement, credit, 1);
-        call.data.insert('budget_hold', hold);
+        if (hold == null) return self.budget_refusal(call, entitlement, credit, 1, who);
+        held.push_back([who, entitlement, hold]);
         null
     }
 
-    /// Settle the budget's hold at what the call cost.
+    /// Settle each cost hold at what the call cost.
     fn settle_budget(call: obj) {
-        const entitlement = call.data.remove('budget');
-        if (entitlement == null) return;
+        const held = call.data.remove('budget');
+        if (held == null) return;
         const policy = call.policy;
-        const credit = policy.limit_obj(call.customer, entitlement)?.credit;
-        const cost = credit != null ? policy.credit_exchange('usd', credit, call.cost ?? 0) ?? 0 : call.cost ?? 0;
-        policy.settle(call.customer, entitlement, call.data.remove('budget_hold'), cost, self.call_context(call));
+        const context = self.call_context(call);
+        const one = typeof held == 'str' ? [[call.customer, held, call.data.remove('budget_hold')]] : held; // a step override's one
+        for (const entry in one) {
+            const credit = policy.limit_obj(entry[0], entry[1])?.credit;
+            const cost = credit != null ? policy.credit_exchange('usd', credit, call.cost ?? 0) ?? 0 : call.cost ?? 0;
+            policy.settle(entry[0], entry[1], entry[2], cost, context);
+        }
     }
 
-    /// Give back the budget's hold (the call didn't run to the end).
+    /// Give back every cost hold (the call didn't run to the end).
     fn release_budget(call: obj) {
-        const entitlement = call.data.remove('budget');
-        const hold = call.data.remove('budget_hold');
-        if (entitlement != null && hold != null) call.policy.release(call.customer, entitlement, hold);
+        const held = call.data.remove('budget');
+        const hold = call.data.remove('budget_hold'); // a step override's one
+        if (typeof held == 'str') {
+            if (hold != null) call.policy.release(call.customer, held, hold);
+            return;
+        }
+        for (const entry in held ?? []) {
+            if (entry[2] != null) call.policy.release(entry[0], entry[1], entry[2]);
+        }
     }
 
     /// The entitlement a field names for this call: its value as a name, by model from an object of names, or what
@@ -1247,12 +1535,20 @@ Router: {
     /// call's token counts, model, provider, and feature, which estimates learn from and predict by, and the model's
     /// `prices` (USD per million tokens by kind), which `catalog` credits take their overhead from. Before the call the
     /// counts are its input and capped output; after it, what the provider reported. One per call.
-    fn call_context(call: obj) -> obj {
+    fn call_context(call: obj, moved: bool = false) -> obj {
         let context = call.data.get('call_context');
         if (context == null) {
-            context = new { input: call.input, output: call.max_tokens(), model: call.model, provider: call.provider, feature: call.feature } on call;
+            context = new { input: call.input, output: call.max_tokens(), model: call.model, provider: call.provider, feature: call.feature, bills: [] } on call;
             context.prices = self.call_prices(call, map(('input', call.input)));
             call.data.insert('call_context', context);
+        } else if (moved) {
+            // the call moved to another model (a tier): its counts and prices are that model's, and its bill goes on
+            context.input = call.input;
+            context.output = call.max_tokens();
+            context.model = call.model;
+            context.provider = call.provider;
+            context.reported = false;
+            context.prices = self.call_prices(call, map(('input', call.input)));
         }
         const usage = call.usage;
         if (usage != null && context.reported != true) {
@@ -1304,11 +1600,33 @@ Router: {
      * `tool_calls`, `time`). Every turn is a call under the policy, with its own hooks and event. `host_tools` are
      * tools the host runs (`name`, `description`, `schema`), each called through `LimitrTools::run(id, name, args)`;
      * the request's own `tools` (AI package tool maps) run as they are. Returns the run as a map (`text`, `messages`,
-     * `usage`, `turns`, `tool_calls`, `stop`, `error`, `model`). A refusal stops the run (`stop: 'denied'`), with everything so far.
+     * `usage`, `turns`, `tool_calls`, `stop`, `error`, `model`), with its bill: `run` (its id, on every call's event:
+     * the meta's `run`, or a new one), `calls`, `cost`, `billed`, and `margin` (billed less cost), over every call it
+     * made. A refusal stops the run (`stop: 'denied'`), with everything so far.
      */
     async fn run(request: map!, meta: map = null, host_tools: list = null, id: str = null) -> map {
-        const req = self.offer_tools(self.with_fallback(<Router>.with_meta(request, meta)), host_tools, id, true);
-        await self.ai.agent(req, self)
+        const merged = map();
+        for (const (key, value) in meta ?? map()) merged.insert(key, value);
+        const run = (merged.get('run') ?? request.get('meta')?.get('run') ?? nanoid()) as str;
+        const key = nanoid(); // this run's own totals, even when other runs share its id (a workflow's)
+        merged.insert('run', run);
+        merged.insert('run_key', key);
+        const req = self.offer_tools(self.with_fallback(<Router>.with_meta(request, merged)), host_tools, id, true);
+        const totals = map(('calls', 0), ('cost', 0.0), ('billed', 0.0));
+        self.runs.insert(key, totals);
+        let out = null;
+        try out = await self.ai.agent(req, self);
+        catch (e, why) {
+            self.runs.remove(key);
+            throw(e);
+        }
+        self.runs.remove(key);
+        out.insert('run', run);
+        out.insert('calls', totals.get('calls'));
+        out.insert('cost', totals.get('cost'));
+        out.insert('billed', totals.get('billed'));
+        out.insert('margin', Num::round(totals.get('billed') - totals.get('cost'), 9));
+        out
     }
 
     /// A request in the common format (a map), with `meta` (Ex. `customer`, `feature`) over its own: the response,

@@ -661,14 +661,15 @@ async fn parallel_slots_give_back_governor_tokens() {
 async fn the_steps_give_back_in_order() {
     using policy = <TestRouting>.policy(self.AllThree, ['three_1'], [self.reply, self.reply]);
     const open = await policy.router.stream(<TestRouting>.request('three_1', 'Hi'));
-    assert_eq(policy.value('three_1', 'calls'), 1);
+    assert_eq(policy.held('three_1', 'calls'), 1, 'its request is held while it runs, and counted once it ends');
     assert_eq(policy.held('three_1', 'concurrent'), 1);
     assert(policy.held('three_1', 'spend') > 0);
 
     const busy = await self.refused(policy, <TestRouting>.request('three_1', 'Hi'));
     assert_eq(busy?.get('message'), 'too many calls at once');
-    assert_eq(policy.value('three_1', 'calls'), 1, 'the busy call gave its request back');
+    assert_eq(policy.held('three_1', 'calls'), 1, 'the busy call gave its request back');
     assert(await policy.router.close(open));
+    assert_eq(policy.value('three_1', 'calls'), 1, 'the stream, counted once it closed');
 
     // a hundredth of a cent buys a short call, not a long prompt's input (about 500 tokens at $2 per million)
     let long = 'Summarize:';
@@ -1236,4 +1237,216 @@ fn the_fields_are_checked() {
     using fine = new {};
     parse("Limitr policy: { plans: { free: { default: true, entitlements: { spend: {} } } }\nrouter: { budget: 'spend', hold: 0.9 } }", fine, 'stof');
     assert(<Router>.load(fine.policy), <LimitrValidation>.error_message);
+}
+
+
+// ── Lists, cost, time, and the vendor block ─────────────────────────────────────
+
+overages: []
+
+#[meter-overage]
+fn record_overage(event: obj) {
+    self.overages.push_back(map(('customer', event.customer.id), ('entitlement', event.entitlement), ('overage', event.overage), ('overage_price', event.overage_price)));
+}
+
+/// A hard rate limit and a soft monthly allowance on the same tokens: the rate caps, the allowance bills.
+Limitr TokenLayers: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: { default: true, entitlements: {
+        tpm: { limit: { credit: 'token', value: 1000, resets: true, reset_inc: 1min } }
+        monthly: { limit: { credit: 'token', mode: 'soft', value: 10, resets: true, reset_sch: 'monthly' } }
+    } } }
+    router: { tokens: ['tpm', 'monthly'] }
+}
+
+/// Ten calls a minute, and one a day: both count.
+Limitr RequestLayers: {
+    credits: { request: { label: 'Request' } }
+    plans: { free: { default: true, entitlements: {
+        per_minute: { limit: { credit: 'request', value: 10, resets: true, reset_inc: 1min } }
+        per_day: { limit: { credit: 'request', value: 1, resets: true, reset_inc: 1day } }
+    } } }
+    router: { requests: ['per_minute', 'per_day'] }
+}
+
+/// A cent of model spend, by the field's new name.
+Limitr CostField: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 0.01 } } } } }
+    router: { cost: 'spend' }
+}
+
+/// How long calls take, in seconds and in minutes (each call takes at least 50ms: a step waits before it's sent).
+Limitr Timed: {
+    credits: {
+        second: { label: 'Second', stof_units: 's' }
+        minute: { label: 'Minute', stof_units: 'min' }
+    }
+    plans: { free: { default: true, entitlements: {
+        seconds: { limit: { credit: 'second', mode: 'soft', value: 0 } }
+        minutes: { limit: { credit: 'minute', mode: 'observe', value: 0 } }
+    } } }
+    router: {
+        time: ['seconds', 'minutes']
+        fn limit_cost(call: obj) -> unknown { sleep(50ms); null }
+    }
+}
+
+/// A hundredth of a second of compute, hard: one call uses it up.
+Limitr TimeCapped: {
+    credits: { second: { label: 'Second' } }
+    plans: { free: { default: true, entitlements: { compute: { limit: { credit: 'second', value: 0.01 } } } } }
+    router: {
+        time: 'compute'
+        fn limit_cost(call: obj) -> unknown { sleep(50ms); null }
+    }
+}
+
+/// Two calls to a provider across every customer, on the vendor plan. The customers' own plan has an entitlement by
+/// the same name, which the vendor block never touches.
+Limitr VendorLimited: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: { provider_calls: { limit: { credit: 'request', value: 100 } } } }
+        provider_limits: { entitlements: { provider_calls: { limit: { credit: 'request', value: 2 } } } }
+    }
+    router: { vendor: { plan: 'provider_limits', requests: 'provider_calls' } }
+}
+
+#[test]
+/// Each entitlement in a list follows its own mode: the hard per-minute rate trims the call, and the soft monthly
+/// allowance never does, billing the tokens past its 10 included.
+async fn a_list_of_token_entitlements_caps_and_bills() {
+    using policy = <TestRouting>.policy(self.TokenLayers, ['layers_1'], [self.reply]);
+    await policy.router.chat(self.tier_request('layers_1', 'anthropic/claude-sonnet-5-5', 5000));
+    const sent = <TestRouting>.sent(policy)[0].get('max_tokens');
+    assert(sent < 1000, `trimmed to the per-minute rate: ${sent}`);
+    assert_eq(policy.value('layers_1', 'tpm'), 15);
+    assert_eq(policy.value('layers_1', 'monthly'), 15);
+    const billed = self.overages.filter((event: map): bool => event.get('customer') == 'layers_1');
+    assert_eq(billed.len(), 1);
+    assert_eq(billed[0].get('entitlement'), 'monthly');
+    assert_eq(Num::round(billed[0].get('overage_price'), 9), 0.00015, '5 tokens past the 10 included, at 3 cents a thousand');
+}
+
+#[test]
+/// Each request entitlement in a list counts the call; when one refuses, the ones before it are given back.
+async fn a_list_of_request_entitlements_gives_back_on_refusal() {
+    using policy = <TestRouting>.policy(self.RequestLayers, ['layers_2'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('layers_2'));
+    const error = await self.refused(policy, <TestRouting>.request('layers_2'));
+    assert_eq(error?.get('message'), 'out of requests', 'the daily one is used up');
+    assert_eq(policy.value('layers_2', 'per_minute'), 1, 'the refused call was given back');
+    assert_eq(policy.value('layers_2', 'per_day'), 1);
+    assert_eq(<TestRouting>.sent(policy).len(), 1);
+}
+
+#[test]
+/// `cost` is the same field as `budget`: the call is capped, held, and settled at what it cost.
+async fn cost_is_the_budget_field() {
+    using policy = <TestRouting>.policy(self.CostField, ['cost_1'], [{'text': 'ok', 'usage': {'input': 1000, 'output': 500}}]);
+    await policy.router.chat(<TestRouting>.request('cost_1'));
+    assert_eq(Num::round(policy.value('cost_1', 'spend'), 9), 0.007, '1,000 in at $2, 500 out at $10 per million');
+    assert_eq(policy.held('cost_1', 'spend'), 0);
+}
+
+#[test]
+/// Time meters how long the call took, after it, in each credit's units: seconds, and minutes.
+async fn time_meters_how_long_a_call_took() {
+    using policy = <TestRouting>.policy(self.Timed, ['timed_1'], [self.reply]);
+    await policy.router.chat(<TestRouting>.request('timed_1'));
+    const seconds = policy.value('timed_1', 'seconds');
+    const minutes = policy.value('timed_1', 'minutes');
+    const in_seconds = (seconds as s).remove_units();
+    assert(in_seconds >= 0.05 && in_seconds < 60, `at least the 50ms the step waited: ${seconds}`);
+    assert_eq(Num::round((minutes as s).remove_units(), 3), Num::round(in_seconds, 3), `the same time, kept in minutes: ${minutes}`);
+    assert(Num::abs(minutes.remove_units() * 60 - in_seconds) < 0.001, 'in minutes, not seconds');
+}
+
+#[test]
+/// A hard time limit can't size a call before it runs: the call that ran is metered in full, and once the limit is
+/// used up, the next call is refused before it's sent.
+async fn a_hard_time_limit_refuses_once_used_up() {
+    using policy = <TestRouting>.policy(self.TimeCapped, ['timed_2'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('timed_2'));
+    assert(policy.value('timed_2', 'compute') >= 0.05, 'metered in full, past the limit');
+    const error = await self.refused(policy, <TestRouting>.request('timed_2'));
+    assert_eq(error?.get('message'), 'out of time');
+    assert_eq(<TestRouting>.sent(policy).len(), 1);
+}
+
+#[test]
+/// The vendor block meters on the provider's vendor customer, across every customer: two calls in all, then
+/// refused, for anyone. The customers' own entitlement of the same name is never touched.
+async fn the_vendor_block_limits_across_customers() {
+    using policy = <TestRouting>.policy(self.VendorLimited, ['vendor_a', 'vendor_b'], [self.reply, self.reply]);
+    await policy.router.chat(<TestRouting>.request('vendor_a'));
+    await policy.router.chat(<TestRouting>.request('vendor_b'));
+    assert_eq(policy.value('vendor:anthropic', 'provider_calls'), 2);
+    const error = await self.refused(policy, <TestRouting>.request('vendor_b'));
+    assert_eq(error?.get('message'), 'out of requests');
+    assert_eq(policy.value('vendor_a', 'provider_calls') ?? 0, 0, "a customer's own entitlement by the same name isn't the vendor's");
+    assert_eq(<TestRouting>.sent(policy).len(), 2);
+}
+
+#[test]
+/// The new fields are checked too: cost and budget both set, a vendor block without a plan, naming an entitlement
+/// its plan doesn't have (even one a customer plan has), or a field it doesn't take.
+fn the_vendor_block_and_cost_are_checked() {
+    const plans = "plans: { free: { default: true, entitlements: { spend: {} } } vendor: { entitlements: { pspend: {} } } }";
+    for (const pair in [
+        [`${plans}\nrouter: { cost: 'spend', budget: 'spend' }`, 'same field'],
+        [`${plans}\nrouter: { vendor: { cost: 'pspend' } }`, 'needs a plan'],
+        [`${plans}\nrouter: { vendor: { plan: 'vendor', cost: 'spend' } }`, "isn't an entitlement in the vendor plan"],
+        [`${plans}\nrouter: { vendor: { plan: 'vendor', models: [] } }`, "has 'models'"],
+        [`${plans}\nrouter: { tokens: ['spend', 'nope'] }`, "names 'nope'"],
+        [`${plans}\nrouter: { cost: 'pspend', vendor: { plan: 'vendor' } }`, 'customer plans'],
+    ]) {
+        using holder = new {};
+        parse(`Limitr policy: { ${pair[0]} }`, holder, 'stof');
+        assert_not(<Router>.load(holder.policy), pair[0]);
+        assert(<LimitrValidation>.error_message.contains(pair[1]), <LimitrValidation>.error_message);
+    }
+    using fine = new {};
+    parse(`Limitr policy: { ${plans}\nrouter: { cost: ['spend'], vendor: { plan: 'vendor', cost: 'pspend' } } }`, fine, 'stof');
+    assert(<Router>.load(fine.policy), <LimitrValidation>.error_message);
+}
+
+/// Your Opus spend with the provider capped across every customer, and the rest of your spend: once the Opus cap
+/// can't fit a call whole, calls step down to Sonnet, whoever makes them.
+Limitr VendorTiers: {
+    plans: {
+        free: { default: true, entitlements: { calls: {} } }
+        anthropic: { entitlements: {
+            opus_spend: { limit: { credit: 'usd', value: 0.001 } }
+            spend: { limit: { credit: 'usd', value: 1 } }
+        } }
+    }
+    router: {
+        models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+        vendor: { plan: 'anthropic', cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' } }
+    }
+}
+
+#[test]
+/// A provider-wide cap on a model steps every customer's calls down a tier once it can't fit them: Opus for the first
+/// call (40 tokens of Opus fit the $0.001), then, with $0.00086 left, Sonnet for a call of 60 ($0.0012 on Opus) from
+/// another customer.
+async fn a_vendor_cap_steps_every_customer_down() {
+    using policy = <TestRouting>.policy(self.VendorTiers, ['vtier_a', 'vtier_b'], [self.reply, self.reply]);
+    await policy.router.chat(self.tier_request('vtier_a', 'anthropic/claude-opus-5-5', 40));
+    await policy.router.chat(self.tier_request('vtier_b', 'anthropic/claude-opus-5-5', 60));
+    assert_eq(<TestRouting>.events(self, 'vtier_a')[0].get('model'), 'claude-opus-5-5');
+    const second = <TestRouting>.events(self, 'vtier_b')[0];
+    assert_eq(second.get('model'), 'claude-sonnet-5-5', "the vendor's Opus spend can't fit 60 more whole");
+    assert_eq(second.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    assert(policy.value('vendor:anthropic', 'spend') > 0, "Sonnet's call is on the vendor's other spend");
+}
+
+#[test]
+/// A call that was sent and failed still meters its time (it ran).
+async fn a_failed_call_meters_its_time() {
+    using policy = <TestRouting>.policy(self.Timed, ['timed_3'], [{'error': {'kind': 'invalid', 'message': 'bad request'}}]);
+    const error = await self.refused(policy, <TestRouting>.request('timed_3'));
+    assert_eq(error?.get('kind'), 'invalid');
+    assert(((policy.value('timed_3', 'seconds') ?? 0) as s).remove_units() >= 0.05, 'the 50ms it waited, at least');
 }

@@ -19,7 +19,7 @@ policy: {
             entitlements: { spend: { limit: { credit: 'usd', value: 0.05, resets: true, reset_inc: 1min } } }
         }
     }
-    router: { budget: 'spend' }
+    router: { cost: 'spend' }
     tools: {
         #[tool({'description': 'What to wear for a temperature', 'params': {'celsius': 'degrees Celsius'}})]
         fn what_to_wear(celsius: float) -> str {

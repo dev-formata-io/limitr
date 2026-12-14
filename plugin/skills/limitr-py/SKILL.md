@@ -355,7 +355,8 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
 - **Calls side by side:** a call lets go of the engine while it waits on the provider, so one `Limitr` serves model
   calls from many threads at once, and a stream doesn't hold up the others. The async client runs engine calls on a
   worker thread, so the event loop keeps going.
-- Handle the `router-call` event (`add_handler`) for each call's tokens, cost in USD, latency, and outcome. It carries
+- Handle the `router-call` event (`add_handler`) for each call's tokens, cost in USD, bill (`billed`, `margin`, and
+  `bills`, each entitlement's line), latency, and outcome. It carries
   no prompt or answer text unless the policy sets `router.content: true`.
 
 ## Limitr Network

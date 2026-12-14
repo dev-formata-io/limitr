@@ -290,6 +290,15 @@ LimitrValidation: {
         }
         if (target_val.back().up_to != null) return <LimitrValidation>.error(`A '${model}' credit pricing model requires the last tier in 'tiers' to be up_to null (infinity)`);
         for (const tier: PriceTier in target_val) if (!<PriceTier>.schemafy(tier)) return false;
+        for (const tier: PriceTier in target_val) {
+            if (tier.price?.overhead_mul != null && model != 'stairstep' && !<Credit>.costed(target)) return <LimitrValidation>.error(<Credit>.UNCOSTED);
+        }
+        if (model == 'stairstep') {
+            // a band's price is a flat fee there, not a per-unit price, so it can't follow a unit's cost
+            for (const tier: PriceTier in target_val) {
+                if (tier.price?.overhead_mul != null) return <LimitrValidation>.error("A 'stairstep' credit pricing model can't use overhead_mul: each band's price is a flat fee");
+            }
+        }
         true
     }
 }

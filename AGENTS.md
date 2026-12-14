@@ -56,7 +56,11 @@ before adding a file):
 - **The engine and modules, in Stof** (`stof test` and `stof test --leaks` at the root): every rule a policy, the
   Network, or the Router decides. `src/tests` (the engine), `src/network/tests`, and `src/router/tests`
   (`router.stof`: hooks, pricing, events, streams; `catalog.stof`: walks every catalog provider and model, so a new
-  provider or model file is tested without a new test).
+  provider or model file is tested without a new test; `modes.stof`: each step under hard, soft, and observe limits).
+- **Every limit mode.** Limitr controls, bills, or both, by each limit's mode, so anything that reads a limit (an
+  engine function, a router step, a hook) follows it: hard caps and refuses, soft never does and bills what's past
+  the limit as overage, observe only meters, and caps apply in all three. Test a change under each mode, near and
+  past the limit, and check the bill (`meter-overage`'s `overage_price`), not just that the call ran.
 - **Each SDK** tests its own surface: the API calling into the engine, and handing requests to and from provider
   SDKs. TypeScript: `npm run build` in `typescript`, then each recipe's tests (`npm ci && npm test` in
   `typescript/recipes/*`; CI runs every recipe folder; a new recipe needs its `package-lock.json` committed).

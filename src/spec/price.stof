@@ -21,8 +21,17 @@ Price: {
     str id: null;
 
     #[schema((target_val: float): bool => target_val >= 0 ? true : <LimitrValidation>.error(`A price can't have a negative amount: ${target_val}`))]
-    /// The amount to charge, using Limitr runes (in runes, default 1 rune = 1 usd).
+    /// The amount to charge per unit, in runes (1 rune = 1 usd by default). Or, with overhead_mul, nothing.
     float! amount: 0;
+
+    #[schema((target: obj, target_val: float): bool => {
+        if (target_val == null) return true;
+        if (target_val < 0) return <LimitrValidation>.error(`A price can't have a negative overhead_mul: ${target_val}`);
+        target.amount == 0 ? true : <LimitrValidation>.error(`A price is an amount or an overhead_mul, not both (amount ${target.amount}, overhead_mul ${target_val})`)
+    })]
+    /// A price that follows the cost: each unit is charged its overhead (what it costs you, the credit's overhead()
+    /// or catalog cost for the call) times this (Ex. 1.2: cost plus 20%). Instead of `amount`.
+    float overhead_mul: null;
 }
 
 

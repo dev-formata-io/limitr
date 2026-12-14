@@ -441,7 +441,8 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   `limitr.doc.allowPrivateNetwork()`.
 - **`timeout`**: the longest one call may run (10 minutes by default; `null` for none). Router calls run beside the
   policy's other calls, so a long answer never holds up `allow`.
-- Handle the `router-call` event (with `addHandler`) for each call's tokens, cost in USD, latency, and outcome. It
+- Handle the `router-call` event (with `addHandler`) for each call's tokens, cost in USD, bill (`billed`, `margin`, and
+  `bills`, each entitlement's line), latency, and outcome. It
   carries no prompt or answer text unless the policy sets `router.content: true`.
 
 ## Limitr Network

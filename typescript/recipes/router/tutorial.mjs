@@ -35,7 +35,7 @@ function programs() {
 }
 
 const all = programs();
-if (all.length !== 10) throw new Error(`expected a program in each of the first 10 chapters, found ${all.length}`);
+if (all.length !== 12) throw new Error(`expected a program in each chapter but the Claude Agent SDK's (11), found ${all.length}`);
 const api = await fakeAPI({ input: 20, output: 30, text: 'A short answer from the stand-in API.', toolArgs: { city: 'Boston' } });
 let passed = 0;
 try {

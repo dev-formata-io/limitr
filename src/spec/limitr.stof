@@ -23,7 +23,7 @@
  */
 Limitr: {
     /// Limitr version.
-    ver version: 0.9.0;
+    ver version: 0.9.1;
 
     /// Exchange rates.
     Exchange exchange: {};
@@ -200,7 +200,8 @@ Limitr: {
 
             // Provider overhead for this call (runes): the host's actual cost, else the credit's cost function.
             // Caps work per unit (a grant can cover part of a call), so they get this call's effective rate.
-            const call_overhead: float = self.call_overhead(value, credit, event_data, overhead);
+            // a currency costs its value, declared as a credit or not (Ex. usd in a policy loaded without validation)
+            const call_overhead: float = credit == null && overhead == null && credit_name != null ? (self.currency_value(credit_name, (value as float).remove_units()) ?? 0) : self.call_overhead(value, credit, event_data, overhead);
             const credit_overhead: float = value != 0 ? call_overhead / value.remove_units() : (credit != null ? (credit.overhead_cost ?? 0) : 0);
             let new_value: float = existing_meter != null ? existing_meter.value + value : value;
             const limit_value = limit != null ? (limit.value as float).to_units(stof_units) : 0.0;
@@ -276,7 +277,7 @@ Limitr: {
             // breakdowns count). Before grants, so a grant-covered call still shows its worth. Null when the credit
             // has no price. Only events carry it, so a call without events skips the pricing.
             const billable_diff = max(0, (new_value - limit_value).remove_units()) - billable;
-            const call_price: float = event && credit_name != null ? self.price_units(credit_name, billable_diff, billable, credit) : null;
+            const call_price: float = event && credit_name != null ? self.price_units(credit_name, billable_diff, billable, credit, credit_overhead) : null;
 
             // Cap gate: resolve any call-scoped ephemeral caps and check ALL
             // applicable caps (standing + ephemeral) BEFORE any mutation -
@@ -419,7 +420,7 @@ Limitr: {
                             // ended. With no grant applied, that is exactly the call's billable worth (price_diff).
                             const covered = event_value.grant_value_applied ?? 0;
                             event_value.overage_price = call_price == null || covered <= 0 ? call_price
-                                : self.price_units(credit_name, max(0, event_value.overage), billable + covered, credit);
+                                : self.price_units(credit_name, max(0, event_value.overage), billable + covered, credit, credit_overhead);
                             sent_overage = true;
 
                             if (event) {
@@ -440,6 +441,19 @@ Limitr: {
                     if (!sent_overage && event) {
                         self.round_event(event_value);
                         meter_events.push_back(['meter-changed', event_value]); // sent once the caps are in (see below)
+                    }
+
+                    // the caller's bill for this call, when its event data keeps one (a `bills` list, Ex. Limitr
+                    // Router's call context): what was metered, what it cost you, its worth at list price, and what it
+                    // bills (the overage past what's included, after grants)
+                    if (typeof event_data == 'obj' && typeof event_data.get('bills') == 'list') {
+                        event_data.bills.push_back(map(
+                            ('customer', customer.id), ('customer_type', customer.type), ('entitlement', entitlement), ('credit', credit_name), ('mode', limit.mode),
+                            ('value', Num::round((value as float).remove_units(), 9)), ('cost', Num::round(call_overhead, 9)),
+                            ('price', call_price != null ? Num::round(call_price, 9) : null),
+                            ('overage', sent_overage ? Num::round((event_value.overage ?? 0) as float, 9) : 0),
+                            ('billed', sent_overage ? Num::round((event_value.overage_price ?? 0) as float, 9) : 0),
+                        ));
                     }
                 }
 
@@ -614,7 +628,7 @@ Limitr: {
             value = value.to_units(stof_units);
 
             // This call's overhead (runes) and its effective per-unit rate, same as allow()
-            const call_overhead: float = self.call_overhead(value, credit, context, overhead);
+            const call_overhead: float = credit == null && overhead == null && credit_name != null ? (self.currency_value(credit_name, (value as float).remove_units()) ?? 0) : self.call_overhead(value, credit, context, overhead);
             const credit_overhead: float = value != 0 ? call_overhead / value.remove_units() : (credit != null ? (credit.overhead_cost ?? 0) : 0);
             let new_value: float = existing_meter != null ? existing_meter.value + value : value;
 
@@ -2403,7 +2417,7 @@ Limitr: {
                     let ent_rev = 0;
                     if (current > limit_value) {
                         const overage = (current - limit_value).remove_units();
-                        ent_rev = self.price_units(limit.credit, overage, 0, credit) ?? 0; // billable units (through an exchange pair, when there is one), from the first tier
+                        ent_rev = self.price_units(limit.credit, overage, 0, credit, current > 0 ? ent_cost / current.remove_units() : null) ?? 0; // billable units, from the first tier, at the period's cost per unit (an overhead_mul price)
                     }
                     
                     revenue += ent_rev;
@@ -2505,7 +2519,7 @@ Limitr: {
                     let ent_rev = 0;
                     if (current > limit_value) {
                         const overage = (current - limit_value).remove_units();
-                        ent_rev = self.price_units(credit_name, overage, 0, credit) ?? 0; // billable units (through an exchange pair, when there is one), from the first tier
+                        ent_rev = self.price_units(credit_name, overage, 0, credit, current > 0 ? ent_cost / current.remove_units() : null) ?? 0; // billable units, from the first tier, at the modeled cost per unit (an overhead_mul price)
                     }
                     
                     revenue += ent_rev;
@@ -3147,6 +3161,16 @@ Limitr: {
     // Pricing & events --------------------------------------------------------
 
 
+    /// What `units` of a currency are worth in runes: a credit whose exchange pairs end in runes (Ex. usd, or a coin
+    /// of 0.001 usd), never through a priced credit. Null when it isn't one.
+    fn currency_value(name: str, units: float) -> float {
+        if (name == null || self.exchange.get_pair(name) == null) return null;
+        const res = self.exchange.resolve(name);
+        if (res == null || res[1] != null) return null;
+        (units * (res[0] as float)).remove_units()
+    }
+
+
     /**
      * Provider overhead (runes) for one call of `units` of a credit.
      * The host's actual cost (`overhead`) wins; otherwise the credit's overhead() cost function with the
@@ -3159,6 +3183,10 @@ Limitr: {
             const priced = credit.catalog_cost(units, context);
             if (priced != null) return (self.exchange.to_runes(priced, 'usd') ?? priced).remove_units();
             const cost = credit.overhead(units, context);
+            if (cost != null && (cost != 0 || (credit.overhead_cost ?? 0) != 0)) return (cost as float).remove_units();
+            // a currency (an exchange pair that ends in runes, Ex. usd) costs its value unless its overhead says otherwise
+            const value = self.currency_value(credit.from_exchange ? credit.unit : Obj::name(credit), units);
+            if (value != null) return value;
             if (cost != null) return (cost as float).remove_units();
         } catch (e, message: str) {
             err(`Limitr: overhead() for credit '${Obj::name(credit)}' failed, using overhead_cost: ${message}`);
@@ -3172,9 +3200,11 @@ Limitr: {
      * with no exchange pair of its own prices itself, which is what the exchange would resolve to anyway.
      * Null when it has no price.
      */
-    fn price_units(credit_name: str!, units: float, position: float = 0, credit?: Credit) -> float {
-        if (credit != null && credit.priced() && self.exchange.get_pair(credit_name) == null) return credit.price_of(units, position);
-        self.exchange.to_runes(units, credit_name, position)
+    fn price_units(credit_name: str!, units: float, position: float = 0, credit?: Credit, rate?: float) -> float {
+        // the credit's own price wins, even for a currency in the exchange (Ex. `usd` at overhead_mul 1.2 bills $1.20 a
+        // dollar); else its exchange value. `rate`: a unit's cost for this call (runes), for an overhead_mul price.
+        if (credit != null && credit.priced()) return credit.price_of(units, position, rate);
+        self.exchange.to_runes(units, credit_name, position, rate)
     }
 
 

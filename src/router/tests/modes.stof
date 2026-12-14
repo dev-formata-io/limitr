@@ -1,0 +1,506 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * The router's tokens and budget steps follow each limit's mode, as the engine does: a hard limit caps and refuses, a
+ * soft limit includes an amount and bills what's past it as overage (never capping or refusing the call), and an
+ * observe limit only meters. With `models`, a soft limit's included amount picks the tier until it covers none, then
+ * `overage` does. Caps still apply in every mode. Every call replies with 10 input and 5 output tokens: on Sonnet
+ * ($2 and $10 per million) that's $0.00007, on Opus ($4 and $20) $0.00014.
+ */
+
+seen: []
+overages: []
+
+#[router-call]
+fn record(event: map) { self.seen.push_back(event); }
+
+#[meter-overage]
+fn on_overage(event: obj) {
+    self.overages.push_back(map(
+        ('customer', event.customer.id), ('entitlement', event.entitlement), ('overage', event.overage),
+        ('overage_price', event.overage_price), ('overhead_diff', event.meter?.overhead_diff),
+    ));
+}
+
+reply: {'text': 'ok', 'usage': {'input': 10, 'output': 5}}
+
+/// 20 tokens included, then 3 cents per thousand; their cost follows each model's prices.
+Limitr SoftTokens: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 20 } } } } }
+    router: { tokens: 'tokens' }
+}
+
+/// Pay as you go: nothing included, every token billed.
+Limitr PayAsYouGo: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } } } }
+    router: { tokens: 'tokens' }
+}
+
+/// One token a minute, observed: metered, never capped or refused (a hard one would refuse any call as bigger than it).
+Limitr ObservedTokens: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'observe', value: 1, resets: true, reset_inc: 1min } } } } }
+    router: { tokens: 'tokens' }
+}
+
+/// A tenth of a cent of model spend included, then billed (a currency in the exchange bills at its rate: here, cost).
+Limitr SoftBudget: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', mode: 'soft', value: 0.0001 } } } } }
+    router: { cost: 'spend' }
+}
+
+/// A tenth of a cent of model spend, observed.
+Limitr ObservedBudget: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', mode: 'observe', value: 0.0001 } } } } }
+    router: { cost: 'spend' }
+}
+
+/// Tiers on a soft budget: of the $0.0002 included, Opus's first call uses $0.00014; what's left covers a 5-token call
+/// on Sonnet whole but not on Opus; then nothing is left, and the call runs as `overage` says.
+Limitr SoftTiers: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', mode: 'soft', value: 0.0002 } } } } }
+    router: {
+        cost: 'spend'
+        models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    }
+}
+
+/// The same tiers, past the included amount on the cheapest.
+Limitr SoftTiersLast: {
+    plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', mode: 'soft', value: 0.0002 } } } } }
+    router: {
+        cost: 'spend'
+        overage: 'last'
+        models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    }
+}
+
+/// A soft limit with a customer's spend cap on its cost: the cap still trims.
+Limitr SoftCapped: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } } } }
+    router: { tokens: 'tokens' }
+}
+
+
+/// A request for `customer` on `model` asking for `max_tokens`.
+fn request(customer: str, max_tokens: int = 100, model: str = 'anthropic/claude-sonnet-5-5') -> map {
+    {'model': model, 'max_tokens': max_tokens, 'messages': [{'role': 'user', 'content': 'Hello'}], 'meta': {'customer': customer}}
+}
+
+/// A call that's refused: the error map.
+async fn refused(policy: obj, request: map) -> map {
+    try { await policy.router.chat(request); }
+    catch (error: map) { return error; }
+    null
+}
+
+/// This customer's overage events so far.
+fn overage_of(customer: str) -> list { self.overages.filter((event: map): bool => event.get('customer') == customer) }
+
+
+#[test]
+/// A soft tokens limit doesn't trim a call to what's included: past it, the call runs as asked and the tokens past the
+/// limit are billed as overage, at the credit's price, with their cost from the model.
+async fn soft_tokens_run_whole_and_bill_the_overage() {
+    using policy = <TestRouting>.policy(self.SoftTokens, ['soft_tokens_1'], [self.reply, self.reply]);
+    await policy.router.chat(self.request('soft_tokens_1'));
+    assert_eq(policy.value('soft_tokens_1', 'tokens'), 15);
+    assert_eq(self.overage_of('soft_tokens_1').len(), 0, 'within the 20 included');
+
+    await policy.router.chat(self.request('soft_tokens_1'));
+    assert_eq(<TestRouting>.sent(policy)[1].get('max_tokens'), 100, 'not trimmed to the 5 tokens left');
+    assert_eq(policy.value('soft_tokens_1', 'tokens'), 30);
+    const overage = self.overage_of('soft_tokens_1');
+    assert_eq(overage.len(), 1);
+    assert_eq(overage[0].get('overage'), 10, '10 tokens past the 20 included');
+    assert_eq(Num::round(overage[0].get('overage_price'), 9), 0.0003, 'billed at 3 cents per thousand');
+    assert_eq(Num::round(overage[0].get('overhead_diff'), 9), 0.00007, "costing Sonnet's prices");
+    assert_eq(<TestRouting>.events(self, 'soft_tokens_1').map((event: map): str => event.get('outcome')), ['ok', 'ok']);
+}
+
+#[test]
+/// Pay as you go: a soft limit with nothing included lets every call through, and bills every token.
+async fn pay_as_you_go_bills_every_token() {
+    using policy = <TestRouting>.policy(self.PayAsYouGo, ['payg_1'], [self.reply]);
+    await policy.router.chat(self.request('payg_1'));
+    assert_eq(<TestRouting>.sent(policy)[0].get('max_tokens'), 100);
+    const overage = self.overage_of('payg_1');
+    assert_eq(overage.len(), 1);
+    assert_eq(overage[0].get('overage'), 15);
+    assert_eq(Num::round(overage[0].get('overage_price'), 9), 0.00045);
+    assert_eq(policy.held('payg_1', 'tokens'), 0, 'the hold settled');
+}
+
+#[test]
+/// An observe limit never caps or refuses a call, and meters everything it used, with no overage billed.
+async fn observe_tokens_only_meter() {
+    using policy = <TestRouting>.policy(self.ObservedTokens, ['observe_tokens_1'], [self.reply, self.reply, self.reply]);
+    for (let i = 0; i < 3; i += 1) await policy.router.chat(self.request('observe_tokens_1'));
+    assert_eq(<TestRouting>.sent(policy).map((sent: map): int => sent.get('max_tokens')), [100, 100, 100]);
+    assert_eq(policy.value('observe_tokens_1', 'tokens'), 45, 'far past the one token, metered');
+    assert_eq(self.overage_of('observe_tokens_1').len(), 0);
+}
+
+#[test]
+/// A soft budget includes an amount, then bills each call's cost past it at the credit's price, never refusing.
+async fn soft_budget_bills_past_the_included_amount() {
+    using policy = <TestRouting>.policy(self.SoftBudget, ['soft_budget_1'], [self.reply, self.reply, self.reply]);
+    for (let i = 0; i < 3; i += 1) await policy.router.chat(self.request('soft_budget_1'));
+    assert_eq(<TestRouting>.sent(policy).map((sent: map): int => sent.get('max_tokens')), [100, 100, 100], 'never trimmed');
+    assert_eq(Num::round(policy.value('soft_budget_1', 'spend'), 9), 0.00021, "three Sonnet calls' cost");
+    let billed = 0.0;
+    for (const event in self.overage_of('soft_budget_1')) billed += event.get('overage_price');
+    assert_eq(Num::round(billed, 9), 0.00011, 'the $0.00011 past the included tenth of a cent');
+    assert_eq(policy.held('soft_budget_1', 'spend'), 0);
+}
+
+#[test]
+/// An observe budget never caps or refuses: past its amount, calls still run whole and their cost is metered.
+async fn observe_budget_only_meters() {
+    using policy = <TestRouting>.policy(self.ObservedBudget, ['observe_budget_1'], [self.reply, self.reply, self.reply]);
+    for (let i = 0; i < 3; i += 1) await policy.router.chat(self.request('observe_budget_1'));
+    assert_eq(<TestRouting>.sent(policy).map((sent: map): int => sent.get('max_tokens')), [100, 100, 100]);
+    assert_eq(Num::round(policy.value('observe_budget_1', 'spend'), 9), 0.00021);
+}
+
+#[test]
+/// With tiers, a soft budget's included amount picks the tier while it covers one whole; past it, the call runs on the
+/// model it asked for (overage 'first'), billed.
+async fn soft_tiers_use_the_included_amount_then_bill_on_the_first() {
+    using policy = <TestRouting>.policy(self.SoftTiers, ['soft_tiers_1'], [self.reply, self.reply, self.reply]);
+    for (let i = 0; i < 3; i += 1) await policy.router.chat(self.request('soft_tiers_1', 5, 'anthropic/claude-opus-5-5'));
+    const models = <TestRouting>.events(self, 'soft_tiers_1').map((event: map): str => event.get('model'));
+    assert_eq(models, ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'],
+        'Opus while the included amount covers it, then Sonnet, then past it: the model it asked for');
+    assert_eq(<TestRouting>.sent(policy).map((sent: map): int => sent.get('max_tokens')), [5, 5, 5], 'never trimmed');
+    const overage = self.overage_of('soft_tiers_1');
+    assert_eq(overage.len(), 2, "Sonnet's call ended past the included amount, and Opus's third is all overage");
+    assert_eq(Num::round(overage[1].get('overage_price'), 9), 0.00014, "Opus's whole cost");
+}
+
+#[test]
+/// Overage 'last': past the included amount, the call runs on the last tier (the cheapest), billed.
+async fn soft_tiers_overage_last_runs_on_the_cheapest() {
+    using policy = <TestRouting>.policy(self.SoftTiersLast, ['soft_tiers_2'], [self.reply, self.reply, self.reply, self.reply]);
+    for (let i = 0; i < 3; i += 1) await policy.router.chat(self.request('soft_tiers_2', 5, 'anthropic/claude-opus-5-5'));
+    const events = <TestRouting>.events(self, 'soft_tiers_2');
+    assert_eq(events.map((event: map): str => event.get('model')), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+        'the included amount picks the first two; past it, the cheapest tier');
+    assert_eq(events.map((event: map): str => event.get('outcome')), ['ok', 'ok', 'ok']);
+}
+
+#[test]
+/// A cap still applies on a soft limit: the call is trimmed to what the cap allows, not to the limit.
+async fn a_cap_still_trims_a_soft_limit() {
+    using policy = <TestRouting>.policy(self.SoftCapped, ['soft_cap_1'], [{'text': 'ok', 'usage': {'input': 10, 'output': 100}}]);
+    assert(policy.add_customer_cap('soft_cap_1', 0.002, credit = 'usd', overhead_cost = true) != null);
+    await policy.router.chat(self.request('soft_cap_1', 100000));
+    const capped = <TestRouting>.sent(policy)[0].get('max_tokens');
+    assert(capped > 150 && capped < 210, `trimmed to about $0.002 of Sonnet tokens by the cap: ${capped}`);
+}
+
+#[test]
+/// The router's overage is 'first' or 'last'.
+fn overage_must_be_first_or_last() {
+    using policy = copy(self.SoftTiers);
+    policy.router.overage = 'middle';
+    assert_not(<Router>.load(policy));
+    assert(<LimitrValidation>.error_message.contains("overage must be 'first' or 'last'"), <LimitrValidation>.error_message);
+}
+
+/// A cent a call and 3 cents a thousand tokens, nothing included, through `models` (so the call's context is made
+/// again for the model it runs on).
+Limitr BilledCall: {
+    credits: {
+        call: { label: 'Call', price: { amount: 0.01 } }
+        token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } }
+    }
+    plans: { free: { default: true, entitlements: {
+        calls: { limit: { credit: 'call', mode: 'soft', value: 0 } }
+        tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } }
+    } } }
+    router: {
+        requests: 'calls'
+        tokens: 'tokens'
+        models: ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    }
+}
+
+#[test]
+/// The router-call event carries the call's bill: each entitlement's line (what it metered, cost, and billed), what
+/// the call bills in all, and its margin (what it bills less what it cost).
+async fn the_call_event_carries_its_bill() {
+    using policy = <TestRouting>.policy(self.BilledCall, ['callbill_1'], [self.reply]);
+    await policy.router.chat(self.request('callbill_1'));
+    const event = <TestRouting>.events(self, 'callbill_1')[0];
+    const bills = event.get('bills');
+    assert_eq(bills.len(), 2, 'the request and the tokens');
+    const calls = bills.filter((line: map): bool => line.get('entitlement') == 'calls')[0];
+    const tokens = bills.filter((line: map): bool => line.get('entitlement') == 'tokens')[0];
+    assert_eq(calls.get('billed'), 0.01);
+    assert_eq(tokens.get('value'), 15);
+    assert_eq(Num::round(tokens.get('cost'), 9), 0.00007, "Sonnet's prices");
+    assert_eq(Num::round(tokens.get('billed'), 9), 0.00045);
+    assert_eq(event.get('billed'), 0.01045);
+    assert_eq(event.get('margin'), Num::round(0.01045 - 0.00007, 9));
+}
+
+#[test]
+/// A call within what's included bills nothing: its lines show what it metered and cost, and its margin is what it
+/// cost, negative.
+async fn included_usage_bills_nothing_on_the_call() {
+    using policy = <TestRouting>.policy(self.SoftTokens, ['callbill_2'], [self.reply]);
+    await policy.router.chat(self.request('callbill_2'));
+    const event = <TestRouting>.events(self, 'callbill_2')[0];
+    assert_eq(event.get('bills').len(), 1);
+    assert_eq(event.get('bills')[0].get('billed'), 0, '15 of the 20 included');
+    assert_eq(event.get('billed'), 0);
+    assert_eq(event.get('margin'), -0.00007);
+}
+
+#[tool({'description': 'The weather in a city', 'params': {'city': 'the city'}})]
+/// A tool for the run test.
+fn weather(city: str) -> str { `Sunny in ${city}` }
+
+#[test]
+/// A run totals its bill over every call it made, and each call's event names the run (the meta's `run` when it has
+/// one, so a workflow's calls can be rolled up together).
+async fn a_run_totals_its_bill() {
+    using policy = <TestRouting>.policy(self.BilledCall, ['runbill_1'], [
+        {'tool_calls': [{'name': 'weather', 'args': {'city': 'Boston'}}], 'usage': {'input': 10, 'output': 5}},
+        {'text': 'It is sunny in Boston.', 'usage': {'input': 30, 'output': 8}},
+    ]);
+    const request = self.request('runbill_1');
+    request.insert('tools', [<Ai>.tool(self.weather)]);
+    const run = await policy.router.run(request, {'run': 'task-7'});
+    assert_eq(run.get('run'), 'task-7');
+    assert_eq(run.get('calls'), 2);
+    assert_eq(run.get('cost'), 0.00021, '$0.00007 and $0.00014 on Sonnet');
+    assert_eq(run.get('billed'), 0.02159, 'two calls at a cent, and 53 tokens at 3 cents a thousand');
+    assert_eq(run.get('margin'), 0.02138);
+    const events = <TestRouting>.events(self, 'runbill_1');
+    assert_eq(events.map((event: map): str => event.get('run')), ['task-7', 'task-7']);
+    assert_eq(policy.router.runs.len(), 0, 'nothing kept once the run is done');
+}
+
+
+// ── Organizations, grants, and prepaid credits ─────────────────────────────────
+
+/// An organization's 30 tokens, shared by its members (scoped to the org: metered on it).
+Limitr OrgPool: {
+    credits: { token: { label: 'Token', catalog: 'tokens' } }
+    plans: { team: { default: true, entitlements: { pool: { scope: 'org', limit: { credit: 'token', value: 30 } } } } }
+    router: { tokens: 'pool' }
+}
+
+/// Pay as you go, with 20 tokens a month included as a grant: the grant covers usage before anything is billed.
+Limitr GrantCovered: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { free: {
+        default: true
+        entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } }
+        topups: { monthly: { credit: 'token', value: 20, included: true, resets: true, reset_sch: 'monthly:1' } }
+    } }
+    router: { tokens: 'tokens' }
+}
+
+/// Prepaid: nothing without credits (a hard limit of 0), 30 included to start, and packs of 1,000 to buy.
+Limitr Prepaid: {
+    credits: { token: { label: 'Token', catalog: 'tokens' } }
+    plans: { prepaid: {
+        default: true
+        entitlements: { tokens: { limit: { credit: 'token', value: 0 } } }
+        topups: {
+            starter: { credit: 'token', value: 30, included: true }
+            pack: { credit: 'token', value: 1000 }
+        }
+    } }
+    router: { tokens: 'tokens' }
+}
+
+/// Each member pays as they go, and the org caps what its members spend together.
+Limitr OrgCapped: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: { team: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } } } }
+    router: { tokens: 'tokens' }
+}
+
+#[test]
+/// An org's pool is metered on the org: its members' calls share it, and once it's used up, any member is refused.
+async fn an_org_pool_is_shared_by_its_members() {
+    using policy = <TestRouting>.policy(self.OrgPool, [], [self.reply, self.reply, self.reply]);
+    policy.create_customer('pool_org', 'team', 'org', 'Org');
+    policy.create_customer('pool_ann', '', 'user', 'Ann', refs = ['pool_org']);
+    policy.create_customer('pool_bo', '', 'user', 'Bo', refs = ['pool_org']);
+    await policy.router.chat(self.request('pool_ann', 10));
+    await policy.router.chat(self.request('pool_bo', 10));
+    assert_eq(policy.meter_obj('pool_org', 'pool')?.value, 30, "both members' tokens on the org");
+    const error = await self.refused(policy, self.request('pool_ann', 10));
+    assert_eq(error?.get('message'), 'out of tokens', 'the pool is used up, for every member');
+    assert_eq(<TestRouting>.sent(policy).len(), 2);
+}
+
+#[test]
+/// Grants cover usage before it's billed: the first call is all covered, and the second bills only what's past them.
+async fn grants_cover_soft_usage_before_its_billed() {
+    using policy = <TestRouting>.policy(self.GrantCovered, ['granted_1'], [self.reply, self.reply]);
+    await policy.router.chat(self.request('granted_1'));
+    await policy.router.chat(self.request('granted_1'));
+    const billed = <TestRouting>.events(self, 'granted_1').map((event: map): float => event.get('billed'));
+    assert_eq(billed, [0, 0.0003], 'the first 15 covered; then 5 covered and 10 billed at 3 cents a thousand');
+}
+
+#[test]
+/// Prepaid credits: calls draw from the credits a customer has; with none left, the next is refused before it's
+/// sent; and once they buy a pack, calls go again.
+async fn prepaid_credits_stop_calls_until_more_are_bought() {
+    using policy = <TestRouting>.policy(self.Prepaid, ['prepaid_1'], [self.reply, self.reply, self.reply]);
+    await policy.router.chat(self.request('prepaid_1', 5));
+    await policy.router.chat(self.request('prepaid_1', 5));
+    const error = await self.refused(policy, self.request('prepaid_1', 5));
+    assert_eq(error?.get('message'), 'out of tokens', 'the 30 included are used up');
+    assert(policy.apply_customer_topup('prepaid_1', 'pack'));
+    await policy.router.chat(self.request('prepaid_1', 5));
+    assert_eq(<TestRouting>.sent(policy).len(), 3, 'two calls, then one more after the pack');
+}
+
+#[test]
+/// A shared cap on an org holds its members back together, even on a soft limit that would otherwise bill: once
+/// their spend reaches it, a member's call that doesn't fit is refused, saying a cap held it back.
+async fn a_shared_org_cap_holds_back_its_members() {
+    using policy = <TestRouting>.policy(self.OrgCapped, [], [self.reply, self.reply]);
+    policy.create_customer('capped_org', 'team', 'org', 'Org');
+    policy.create_customer('capped_ann', '', 'user', 'Ann', refs = ['capped_org']);
+    policy.create_customer('capped_bo', '', 'user', 'Bo', refs = ['capped_org']);
+    assert(policy.add_customer_cap('capped_org', 0.00045, 'org_spend', shared = true, events = false) != null);
+    await policy.router.chat(self.request('capped_ann'));
+    assert_eq(Num::round(policy.customer_cap('capped_org', 'org_spend').meter_value, 9), 0.00045, "Ann's 15 tokens, at their price");
+    const error = await self.refused(policy, self.request('capped_bo'));
+    assert(error?.get('message')?.contains('held back by a cap'), `refused by the org's cap: ${error?.get('message')}`);
+    assert_eq(<TestRouting>.sent(policy).len(), 1);
+}
+
+
+// ── From the 0.9.1 review: what a call bills, and whose it is ────────────────────
+
+/// A cent a call (soft) and no tokens at all (hard 0): every call is refused at its tokens, after its request.
+Limitr RefusedAfterRequest: {
+    credits: {
+        call: { label: 'Call', price: { amount: 0.01 } }
+        token: { label: 'Token' }
+    }
+    plans: { free: { default: true, entitlements: {
+        calls: { limit: { credit: 'call', mode: 'soft', value: 0 } }
+        tokens: { limit: { credit: 'token', value: 0 } }
+    } } }
+    router: { requests: 'calls', tokens: 'tokens' }
+}
+
+/// The customer pays per token; your provider spend is metered on the vendor (soft, so it bills nothing to anyone).
+Limitr VendorMetered: {
+    credits: { token: { label: 'Token', catalog: 'tokens', price: { amount: 0.00003 } } }
+    plans: {
+        free: { default: true, entitlements: { tokens: { limit: { credit: 'token', mode: 'soft', value: 0 } } } }
+        anthropic: { entitlements: { provider_spend: { limit: { credit: 'usd', mode: 'soft', value: 0 } } } }
+    }
+    router: { tokens: 'tokens', vendor: { plan: 'anthropic', cost: 'provider_spend' } }
+}
+
+/// Opus on a tenth of a cent, then OpenAI: a vendor request limit per provider.
+Limitr AcrossProviders: {
+    plans: {
+        free: { default: true, entitlements: { opus_spend: { limit: { credit: 'usd', value: 0.000001 } }, spend: {} } }
+        providers: { entitlements: { provider_calls: { limit: { credit: 'usd', mode: 'observe' } } } }
+    }
+    router: {
+        models: ['anthropic/claude-opus-5-5', 'openai/gpt-6.2-astra']
+        cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+        vendor: { plan: 'providers', requests: 'provider_calls' }
+    }
+}
+
+#[test]
+/// A refused call bills nothing: its request is held, not counted, until the call is sent, so the refusal gives it
+/// back with no bill line and no overage event.
+async fn a_refused_call_bills_nothing() {
+    using policy = <TestRouting>.policy(self.RefusedAfterRequest, ['refbill_1'], []);
+    const error = await self.refused(policy, self.request('refbill_1'));
+    assert_eq(error?.get('message'), 'out of tokens');
+    const event = <TestRouting>.events(self, 'refbill_1')[0];
+    assert_eq(event.get('outcome'), 'refused');
+    assert_eq(event.get('billed'), 0);
+    assert_eq(event.get('bills').len(), 0);
+    assert_eq(policy.value('refbill_1', 'calls') ?? 0, 0);
+    assert_eq(self.overage_of('refbill_1').len(), 0, 'no overage event for a call that never ran');
+}
+
+#[test]
+/// A vendor's lines are your usage with the provider: in the call's `bills`, but not in what the customer is billed.
+async fn vendor_lines_arent_the_customers_bill() {
+    using policy = <TestRouting>.policy(self.VendorMetered, ['vbill_1'], [self.reply]);
+    await policy.router.chat(self.request('vbill_1'));
+    const event = <TestRouting>.events(self, 'vbill_1')[0];
+    assert_eq(event.get('bills').len(), 2, "the customer's tokens and the vendor's spend");
+    assert_eq(Num::round(event.get('billed'), 9), 0.00045, "only the customer's 15 tokens");
+}
+
+#[test]
+/// With tiers across providers, a vendor's request limit counts on the provider the call ran on.
+async fn vendor_limits_follow_the_tier_across_providers() {
+    using policy = <TestRouting>.policy(self.AcrossProviders, ['across_1'], [self.reply]);
+    policy.router.ai.provider('openai', {'adapter': 'mock', 'script': [self.reply]});
+    await policy.router.chat(self.request('across_1', 100, 'anthropic/claude-opus-5-5'));
+    assert_eq(<TestRouting>.events(self, 'across_1')[0].get('model'), 'gpt-6.2-astra', "Opus's budget can't fit it");
+    assert_eq(policy.value('vendor:openai', 'provider_calls'), 1, 'counted on the provider it ran on');
+    assert_eq(policy.value('vendor:anthropic', 'provider_calls') ?? 0, 0, 'not the one it asked for');
+}
+
+#[test]
+/// Two runs that share a `run` id (one workflow) each total their own calls.
+async fn runs_that_share_an_id_keep_their_own_totals() {
+    using policy = <TestRouting>.policy(self.BilledCall, ['runshare_1'], [self.reply, self.reply]);
+    const first = policy.router.run(self.request('runshare_1'), {'run': 'workflow'});
+    const second = policy.router.run(self.request('runshare_1'), {'run': 'workflow'});
+    const a = await first;
+    const b = await second;
+    assert_eq([a.get('calls'), b.get('calls')], [1, 1]);
+    assert_eq([a.get('run'), b.get('run')], ['workflow', 'workflow']);
+}
+
+/// Two calls to a provider, across every customer.
+Limitr VendorTwoCalls: {
+    credits: { request: { label: 'Request' } }
+    plans: {
+        free: { default: true, entitlements: { chat: {} } }
+        provider_limits: { entitlements: { provider_calls: { limit: { credit: 'request', value: 2 } } } }
+    }
+    router: { vendor: { plan: 'provider_limits', requests: 'provider_calls' } }
+}
+
+#[test]
+/// A vendor's refusal says whose limit it was, so an app can tell its customer it isn't theirs.
+async fn a_vendor_refusal_names_the_vendor() {
+    using policy = <TestRouting>.policy(self.VendorTwoCalls, ['vref_a'], [self.reply, self.reply]);
+    await policy.router.chat(self.request('vref_a'));
+    await policy.router.chat(self.request('vref_a'));
+    const error = await self.refused(policy, self.request('vref_a'));
+    assert_eq(error?.get('message'), 'out of requests');
+    assert_eq(error?.get('reason')?.get('vendor'), 'vendor:anthropic');
+}

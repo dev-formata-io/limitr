@@ -23,7 +23,7 @@ policy: {
     }
     router: {
         models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
-        budget: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
+        cost: { 'anthropic/claude-opus*': 'opus_spend', '*': 'spend' }
     }
 }''')
 policy.ensure_customer('acme')

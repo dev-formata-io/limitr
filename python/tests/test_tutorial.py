@@ -66,7 +66,7 @@ _Limitr.router = _stand_in
 def test_every_chapter_has_its_program():
     assert len(programs()) == 15
     assert len(programs('network')) == 6   # the Network track: chapters 2 to 7 (chapter 1 is prose)
-    assert len(programs('router')) == 10   # the Router track (its Agent SDK chapter needs Claude Code: not run here)
+    assert len(programs('router')) == 12   # the Router track (its Agent SDK chapter needs Claude Code: not run here)
 
 
 @pytest.mark.parametrize('program,expected,exact', programs() + programs('network'))

@@ -29,15 +29,15 @@
 Limitr is in production at AI companies. For example, one with over $7M in revenue rolled it out to a Fortune 500
 customer's 100,000+ users. It's downloaded more than 2,000 times a week.
 
-## Budgets, rate limits, and model tiers per customer
+## Pricing, budgets, and model tiers per customer
 
 ```bash
 pip install limitr anthropic     # or: npm i @formata/limitr @anthropic-ai/sdk
 ```
 
-Each customer gets $10 of model calls a month and 30 calls a minute. A call asking for Opus runs on Opus while the
-customer's budget can afford it, then steps down to Sonnet, then Haiku, instead of failing. If a model's provider is
-down, the call moves to the next one.
+Each customer pays what their tokens cost you plus 20%. You spend at most $10 a month on each customer's calls, and
+each gets 30 calls a minute. A call asking for Opus runs on Opus while the budget can afford it, then steps down to Sonnet, then Haiku,
+instead of failing. If a model's provider is down, the call moves to the next one.
 
 ```python
 import anthropic
@@ -47,18 +47,25 @@ policy = Limitr("""
 policy:
   credits:
     call: { label: Call }
+    token: { label: Token, catalog: tokens, price: { overhead_mul: 1.2 } }
   plans:
     free:
       default: true
       entitlements:
         spend: { limit: { credit: usd, value: 10, resets: true, reset_sch: monthly } }
         calls: { limit: { credit: call, value: 30, resets: true, reset_inc: 1min } }
+        tokens: { limit: { credit: token, mode: soft, value: 0 } }
   router:
-    budget: spend
+    cost: spend
     requests: calls
+    tokens: tokens
     models: [anthropic/claude-opus-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-haiku-5-5]
 """, format='yaml')
 policy.ensure_customer('acme')
+def bill(name, call):
+    if name == 'router-call':
+        print(f"{call['model']}: billed ${call['billed']}, cost ${call['cost']}")
+policy.add_handler('bill', bill)
 
 # the one changed line: your Anthropic client, under the policy
 client = anthropic.Anthropic(http_client=policy.router().http_client())
@@ -67,6 +74,7 @@ message = client.messages.create(
     model='claude-opus-5-5', max_tokens=1024, messages=[{'role': 'user', 'content': 'Hello!'}],
     extra_headers={'x-limitr-customer': 'acme'},
 )
+# claude-opus-5-5: billed $0.0003312, cost $0.000276
 ```
 
 <details>
@@ -80,18 +88,24 @@ const policy = await Limitr.new(`
 policy:
   credits:
     call: { label: Call }
+    token: { label: Token, catalog: tokens, price: { overhead_mul: 1.2 } }
   plans:
     free:
       default: true
       entitlements:
         spend: { limit: { credit: usd, value: 10, resets: true, reset_sch: monthly } }
         calls: { limit: { credit: call, value: 30, resets: true, reset_inc: 1min } }
+        tokens: { limit: { credit: token, mode: soft, value: 0 } }
   router:
-    budget: spend
+    cost: spend
     requests: calls
+    tokens: tokens
     models: [anthropic/claude-opus-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-haiku-5-5]
 `, 'yaml');
 await policy.ensureCustomer('acme');
+policy.addHandler('bill', (name, call) => {
+    if (name === 'router-call') console.log(`${call.model}: billed $${call.billed}, cost $${call.cost}`);
+});
 
 // the one changed line: your Anthropic client, under the policy
 const anthropic = new Anthropic({ fetch: (await policy.router()).fetch });
@@ -100,12 +114,17 @@ const message = await anthropic.messages.create(
     { model: 'claude-opus-5-5', max_tokens: 1024, messages: [{ role: 'user', content: 'Hello!' }] },
     { headers: { 'x-limitr-customer': 'acme' } },
 );
+// claude-opus-5-5: billed $0.0003312, cost $0.000276
 ```
 
 </details>
 
 Every call is priced from an open model catalog, capped to what's left of the budget, and settled at what it really
-cost. When a customer is over a limit, the call is refused before it reaches Anthropic, as the SDK's own error: a 429
+cost. The tokens limit is soft with nothing included, so every token is billed at its model's cost plus 20%, the same
+margin on Opus or Haiku (a hard limit would cap them instead). Each call's event carries its bill (what it cost you,
+what it billed, and the margin), for your billing or [Limitr Cloud](#limitr-cloud).
+
+When a customer is over a hard limit, the call is refused before it reaches Anthropic, as the SDK's own error: a 429
 with `retry-after` for the per-minute limit (which the SDK retries on its own), or a 403 when the month's budget is
 gone. Your keys stay in your app, and prompts go only to the provider.
 

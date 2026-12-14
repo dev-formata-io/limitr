@@ -17,7 +17,7 @@ policy: {
         }
     }
     router: {
-        budget: 'spend'
+        cost: 'spend'
         catalog: {
             providers: {
                 house: { models: { echo: { label: 'Echo', context: 8000, prices: { input: 0.1, output: 0.4 } } } }

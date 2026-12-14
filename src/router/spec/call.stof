@@ -174,8 +174,22 @@ RouterCall: {
             ('usage', self.usage), ('cost', self.cost), ('priced_by', self.priced_by), ('outcome', self.outcome),
             ('ms', Time::now() - self.started),
         );
+        // the bill: each entitlement's line, what the call bills in all (its overage, after grants), and its margin
+        // (what it bills less what it cost)
+        // (each line as the engine metered it: customer, entitlement, credit, mode, value, cost, price, overage, billed)
+        // (a vendor's lines are your usage with the provider, not the customer's bill: in `bills`, but not `billed`)
+        const bills = self.data.get('call_context')?.bills ?? [];
+        let billed = 0.0;
+        for (const line in bills) {
+            if (line.get('customer_type') != 'vendor') billed += line.get('billed') ?? 0;
+        }
+        out.insert('bills', <Ai>.plain(bills));
+        out.insert('billed', Num::round(billed, 9));
+        out.insert('margin', Num::round(billed - (self.cost ?? 0), 9));
         if (self.fell_back_from != null) out.insert('fell_back_from', self.fell_back_from);
         if (self.tags != null) out.insert('tags', <Ai>.plain(self.tags));
+        const run = self.request?.meta?.get('run');
+        if (run != null) out.insert('run', run as str);   // a run's calls, or a workflow's (the meta's `run`)
         if (self.error != null) {
             out.insert('error', map(('kind', self.error.get('kind')), ('message', self.error.get('message'))));
         }

@@ -8,7 +8,7 @@ Limitr repo. `!` marks a field that can't be null. Number fields typed `float | 
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `version` | ver | engine version | Set by the engine (0.9.0). |
+| `version` | ver | engine version | Set by the engine (0.9.1). |
 | `credits` | obj | `{}` | Credit name -> `Credit`. |
 | `plans` | obj | `{}` | Plan name -> `Plan`. |
 | `rules` | obj | `{}` | Rule name -> `Rule`: changes on top of a plan for the customers that have them. |
@@ -43,8 +43,14 @@ cache kind without one costs what input does) and the call's token counts (`inpu
 `cache_write`), and each unit costs the call's rate for its kind. Limitr Router passes that context (a hook gets it
 with `self.call_context(call)`), from the model catalog, so the same credit costs more on Opus than on Haiku. Any app
 can pass its own. Without prices in the context, `overhead()` applies as usual. The credit's customer `price` is its
-own, whatever the model: for prices that differ by model, bill the call's USD cost (Ex. a `budget` in `usd` with a
-price per dollar) or use an entitlement per model.
+own (an `amount`, whatever the model), or follows the cost with `overhead_mul` (Ex. 1.2: each token bills its
+model's cost plus 20%, so the margin is the same on Opus and Haiku).
+
+A currency (an exchange pair that ends in runes: `usd`, or Ex. a coin of 0.001 usd) costs its value: $1 of `usd`
+costs $1, unless the credit's `overhead_cost` or `overhead()` says otherwise. It bills at its exchange value, or at
+its own `price` when it declares one (a credit's own price wins over the exchange when it bills; conversions for caps
+and grants still use the exchange). Ex. `credits: { usd: { label: 'USD', unit: 'usd', price: { overhead_mul: 1.2 } } }`
+bills $1.20 for each dollar past a soft `usd` limit.
 
 A currency in the exchange table (`usd` is always there) is a credit without declaring one: a limit or topup with
 `credit: 'usd'` makes the `usd` credit (label `USD`, unit `usd`) when the policy is checked, and so does a customer
@@ -66,8 +72,13 @@ Pricing models, over billable units (past the limit):
 
 ## Price and PriceTier
 
+A price is an `amount` per unit (in runes), or `overhead_mul`: each unit bills its cost (the credit's overhead for
+the call: `overhead()`, its `catalog` rate, or a currency's value) times it. Never both; never negative. Tiered and
+volume bands can use either; a stairstep band's price is a flat fee, so it can't be `overhead_mul`.
+
 ```stof
 price: { amount: 0.00002, id: 'price_123' }       // amount in runes, id optional (Ex. a Stripe price)
+price: { overhead_mul: 1.2 }                      // cost plus 20%
 tiers: [
     { up_to: 100_000, price: { amount: 0.00002 } },
     { up_to: 1_000_000, price: { amount: 0.000015 } },

@@ -111,7 +111,7 @@ or usage from it.
 
 | Event | Payload | From |
 |---|---|---|
-| `router-call` | `customer`, `vendor`, `feature`, `provider`, `model`, `input` (counted), `exact`, `usage` (tokens by kind), `cost` (USD), `outcome` (`ok`, `refused`, `error`, `cancelled`), `ms`, and `error` (`kind`, `message`) when it failed. Prompt and answer text (`messages`, `system`, `text`) only with `router.content: true`. | Limitr Router, once per model call when it's over (`references/router.md`). |
+| `router-call` | `customer`, `vendor`, `feature`, `provider`, `model`, `input` (counted), `exact`, `usage` (tokens by kind), `cost` (USD), `outcome` (`ok`, `refused`, `error`, `cancelled`), `ms`, `error` (`kind`, `message`) when it failed, and the bill: `bills` (each entitlement it metered: `customer`, `entitlement`, `credit`, `mode`, `value`, `cost`, `price`, `overage`, `billed`), `billed` (what it bills in all: overage past what's included, after grants), and `margin` (`billed` less `cost`). `run` when it's part of a `router.run` (or its meta names one). Prompt and answer text (`messages`, `system`, `text`) only with `router.content: true`. | Limitr Router, once per model call when it's over (`references/router.md`). |
 
 ## Which event to use
 

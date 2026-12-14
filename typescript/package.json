@@ -1,6 +1,6 @@
 {
     "name": "@formata/limitr",
-    "version": "0.9.0",
+    "version": "0.9.1",
     "description": "Connect, control, and monetize AI in your app. An open-source AI router that knows your customers: budgets, rate limits, usage-based pricing, credits, and model fallback per customer, from one policy, inside your app.",
     "author": "Formata, Inc. (https://limitr.dev)",
     "type": "module",

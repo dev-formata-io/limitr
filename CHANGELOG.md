@@ -4,6 +4,89 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.9.1
+
+Limitr controls, bills, or both, and the router now follows that at every step. Four things decide it: the router's
+fields say what a call is metered in (`requests`, `tokens`, `cost`, `time`, `parallel`); each limit's `mode` says what
+happens at the limit (hard caps and refuses, soft bills what's past the included amount, observe only meters); each
+credit's `price` says what the customer pays (an `amount`, or `overhead_mul`); and the section or the `vendor` block
+says whose limit it is.
+
+### Fixed
+
+- **The router follows each limit's mode.** 0.9.0's `tokens` and `budget` steps treated every limit as hard: a soft
+  limit trimmed a call's output to what it included and refused the call once nothing was left, so overage was never
+  billed. Now a soft limit never caps or refuses a call, and what it uses past the limit is billed as overage (after
+  grants); an observe limit only meters. Hard limits are unchanged, and caps and the governor apply in every mode.
+- **A currency costs its value.** `$1` metered on a `usd` entitlement reported no cost (`overhead_diff` 0); a currency
+  (an exchange pair that ends in runes: `usd`, or Ex. a coin of 0.001 usd) now costs its value, unless its
+  `overhead_cost` or `overhead()` says otherwise.
+- **A credit's own price wins when it bills.** A currency with a declared `price` was billed at its exchange rate,
+  ignoring the price. Conversions for caps and grants still use the exchange.
+- **A refused call bills nothing.** A call's requests are held before it's sent and counted (and billed) once it is,
+  like its tokens and cost; before, a call refused at a later step had already billed its request.
+- **Every limit is checked on the tier the call runs on.** Requests, time, and parallel calls are checked with tokens
+  and cost for each tier of `models`, so a by-model request limit and the `vendor` block's limits apply to the model
+  and provider the call actually runs on.
+- **Time is metered for a call that was sent and failed** (or was stopped), not only for one that worked.
+- **Limitr Network: a failing `network-receipt` listener no longer fails the receipt.** (Stof 0.14.5's `funcs()` can
+  briefly find a dropped toolbox's untrusted `#[network-receipt]` function, unsealed; the fix goes in the next Stof.)
+
+### Added
+
+- **`price: { overhead_mul }`:** a price that follows the cost, everywhere a price applies: each unit bills its cost
+  times the multiple (Ex. 1.2: cost plus 20%). With a `catalog` credit the margin is the same on every model. Flat,
+  tiered, and volume pricing take it; a price is an `amount` or an `overhead_mul`, never both; a stairstep band's
+  price is a flat fee, so it can't.
+- **Lists:** every router metering field takes a list of entitlements, each metered by its own mode (Ex. `tokens:
+  ['tpm', 'tph', 'monthly']`: hard rates that trim, and a soft monthly allowance that bills). A refusal gives back what
+  the ones before it took.
+- **`cost`:** the field a call's cost (USD) goes on, by a clearer name. `budget` still works as the same field; set
+  one.
+- **`time`:** meters how long a call took on its entitlements, after it, in the credit's `stof_units` (Ex. 's',
+  'min', 'hr'). A hard limit refuses once nothing is left; the call that ran is always metered.
+- **The `vendor` block:** `vendor: { plan, requests, tokens, cost, time, parallel, ... }` meters on each provider's
+  vendor customer, across every customer (Ex. your monthly spend with Anthropic). The section's fields meter on the
+  call's customer only, and the block's on the vendor only: nothing is matched by name, and every name is checked
+  against its plan when the policy loads. `vendor_plan` is shorthand for `vendor: { plan }`.
+- **`overage: 'first' | 'last'`:** with `models`, a soft limit's included amount picks the tier while it covers one
+  whole call; past it, the call runs on the model it asked for (`'first'`, the default) or the cheapest (`'last'`).
+- **The bill on `router-call`:** `bills` (each entitlement the call metered: `customer`, `entitlement`, `credit`,
+  `mode`, `value`, `cost`, `price`, `overage`, `billed`), `billed` (its overage past what's included, after grants),
+  and `margin` (billed less cost). `router.run` returns its totals (`calls`, `cost`, `billed`, `margin`) and a `run`
+  id on every call's event; a meta `run` names a workflow across requests.
+- **A call's bill from the engine:** `allow` and `settle` add each entitlement's line to an event object's `bills`
+  list, when it has one (with `customer_type`: a vendor's lines are in `bills` but not in the call's `billed`).
+- **A vendor's refusal says so:** its reason has `vendor` (Ex. 'vendor:anthropic'), so an app can tell its customer
+  the limit isn't theirs.
+- **Checks:** a price with `overhead_mul` needs a cost to follow (a `catalog`, an `overhead_cost`, or a currency), and
+  a router field naming an entitlement only the vendor plan has is refused (it belongs in the `vendor` block).
+
+### Docs
+
+- Two new Router tutorial chapters, in TypeScript and Python: **12. Charging for it** (soft limits, `overhead_mul`,
+  each call's bill, and the common ways to charge) and **13. Provider limits** (the `vendor` block: caps across every
+  customer, and stepping down a tier when they're crossed).
+- The README's first example charges what tokens cost plus 20%, and every doc and skill uses `cost` and the one rule.
+
+### Upgrading
+
+- **Step overrides:** `call.data`'s `requests`, `parallel`, and `budget` are now lists of `[customer, entitlement,
+  hold]`, and requests are held until the call is sent (`settle_requests`). Overrides that keep the old shapes (one
+  name) still work, but read the new ones if you replace one step and keep the defaults for the others.
+- **Requests are counted when the call is sent:** while a stream runs, its request is held, not counted.
+- **Margins and invoices can change:** a currency now costs its value (a `usd` entitlement's meter records cost), and
+  a credit with both an exchange pair and its own `price` bills at its price.
+- **Control-only limits:** give a rate limit a credit with no cost when another entitlement meters the same usage,
+  so the cost is counted once.
+
+### Tests
+
+- Every router step under hard, soft, and observe limits, near and past them (`src/router/tests/modes.stof`), plus
+  organizations sharing a pool, an org's shared cap, grants before billing, and prepaid credits with top-ups.
+- `overhead_mul`, currency costs, and a currency's own price (`src/tests/pricing.stof`).
+- `.github/check-versions.sh` runs the release's version checks in CI on every push.
+
 ## 0.9.0
 
 ### Added
