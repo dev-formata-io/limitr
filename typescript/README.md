@@ -267,6 +267,9 @@ from [Stof](https://stof.dev) directly.
   Prices go stale fast, so corrections are always welcome.
 - **Tell us what you need.** [Open an issue](https://github.com/dev-formata-io/limitr/issues), or come talk on
   [Discord](https://discord.gg/AUyAUnxAZJ).
+- **Contribute.** Bugs, tests, recipes, docs, and skills are all welcome: the
+  [contributing guide](https://github.com/dev-formata-io/limitr/blob/main/CONTRIBUTING.md) covers setup and what a
+  pull request needs.
 - **Using Limitr in your product?** We'd like to hear about it, and help:
   [book a call with the founders](https://calendly.com/d/ctjd-5gm-qqc/limitr-demo-with-founders).
 

@@ -1,0 +1,25 @@
+name: Bug
+description: Something Limitr does wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: policy
+    attributes:
+      label: The smallest policy and calls that show it
+      description: A policy and the SDK calls (or a Stof test) that reproduce it.
+      render: stof
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Limitr, the SDK (TypeScript or Python), and Node or Python.
+    validations:
+      required: true

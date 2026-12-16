@@ -472,10 +472,10 @@ fn cancel_removes_the_toolbox() {
 #[test]
 fn logic_that_is_only_looked_at_is_confined() {
     // a provider's logic can mark its functions with any attribute: while it's checked (valid(), or before a voucher
-    // is signed), none of them may be found by funcs() and run for the host, unsealed
+    // is signed), none of them may be found by funcs() and run for the host, unsealed or sealed
     using scratch = new {};
     parse('#[limitr_valid] fn veto(policy: obj) -> bool { false } fn tool(input: map) -> unknown { 1 }', scratch, 'stof', 'untrusted');
-    assert(funcs(attributes = 'limitr_valid').any((f: fn): bool => f.obj() == scratch), 'found before it is sealed');
+    assert_not(funcs(attributes = 'limitr_valid').any((f: fn): bool => f.obj() == scratch), 'not found before it is sealed');
     <Network>.confine(scratch);
     assert_not(funcs(attributes = 'limitr_valid').any((f: fn): bool => f.obj() == scratch));
     assert_eq(typeof scratch.get('tool'), 'fn', 'its tools can still be looked at');

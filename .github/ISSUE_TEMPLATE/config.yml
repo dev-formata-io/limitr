@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and help
+    url: https://discord.gg/AUyAUnxAZJ
+    about: Ask on Discord.
+  - name: A security issue
+    url: https://github.com/dev-formata-io/limitr/security/advisories/new
+    about: Report it privately, not as an issue.

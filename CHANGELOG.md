@@ -4,6 +4,23 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.9.2
+
+Limitr on Stof 0.14.7: the same engine and APIs, with a faster router. The engine is compiled with the stof CLI 0.17.7,
+and every existing test passes as before.
+
+### Changed
+
+- **Stof 0.14.7:** the TypeScript SDK depends on `@formata/stof` `^0.14.7` and the Python SDK on `stof>=0.14.7,<0.15`,
+  and the engine is compiled with the stof CLI 0.17.7 (0.14.6 is skipped: with the engine sealed, as the SDKs seal it,
+  a customer couldn't be removed). What the SDKs get from Stof:
+  - **A faster router:** 100 streams at once through the router (200 chunks each, 10 ms apart, TypeScript) went from
+    10.9 s to 6.4 s through `router.fetch`, 12.3 s to 7.5 s with budget hooks, and 9.1 s to 5.8 s through
+    `router.stream`.
+  - **Untrusted code stays out of reach until it's sealed:** a provider's toolbox parsed as untrusted can't be found
+    by `funcs()` or run for the host before its seal is on, so the `network-receipt` listener failure 0.9.1 guarded
+    against no longer happens (the guard stays: a listener that fails still can't undo a receipt).
+
 ## 0.9.1
 
 Limitr controls, bills, or both, and the router now follows that at every step. Four things decide it: the router's

@@ -16,8 +16,8 @@
 
 
 name: 'limitr'
-version: 0.9.1
-authors: ['CJ Cummings <cj@formata.io>']
+version: 0.9.2
+authors: ['CJ Cummings <cj@limitr.dev>']
 description: 'Embedded policy engine for usage, seats, and credits.'
 license: 'Apache-2.0'
 repository: 'https://github.com/dev-formata-io/limitr'
