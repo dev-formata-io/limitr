@@ -1,0 +1,12 @@
+# LiteLLM proxy with Postgres: key and customer budgets are enforced. Same model and prices as the other configs.
+model_list:
+  - model_name: claude-sonnet-5-5
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_base: http://127.0.0.1:8787
+      api_key: sk-bench
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL

@@ -14,6 +14,8 @@ python latency.py
 The router's benchmark is a recipe of its own: `npm run bench` in
 [`typescript/recipes/router`](../typescript/recipes/router).
 
+Budgets under concurrency, Limitr against LiteLLM's budgets (and streaming through both): [`litellm/`](litellm).
+
 ## Concurrent agents and a hard allowance (`overspend.mjs`)
 
 60 agent tasks start at once against a customer's 1,000,000-token monthly allowance. Each uses 25,000 to 45,000

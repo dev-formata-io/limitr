@@ -1,0 +1,9 @@
+{
+  "name": "limitr-bench-litellm",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@formata/limitr": "^0.9.2"
+  }
+}
