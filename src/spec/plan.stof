@@ -54,8 +54,19 @@ Plan: {
     bool hidden: false;
 
     /// Is this the default plan?
-    /// If no plan is provided on create customer, this one should be used.
+    /// If no plan is provided on create customer, this one should be used (with `types`, for those types only).
     bool default: false;
+
+    #[schema(<LimitrValidation>.valid_plan_types)]
+    #[schema_optional]
+    /// The customer types this plan is for (Ex. ['agent', 'vendor'] for internal budgets, ['user', 'org'] for what you
+    /// sell); null for every type. A customer of another type can't be put on it, and as the default it's the default
+    /// for these types only.
+    list types: null;
+
+
+    /// Does this plan take a customer of this type?
+    fn accepts(type: str) -> bool { self.types == null || self.types.contains(type) }
 
 
     /// Period time in ms.

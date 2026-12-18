@@ -27,7 +27,7 @@ fn load() {
 #[limitr_valid]
 fn valid(policy: obj) -> bool { <Router>.check(policy) }
 
-#[limitr_policy_updated]
+#[limitr_policy_updated('router')]
 fn policy_updated(policy: obj, updated: obj) {
     if (typeof updated.router != 'obj') return;
     if (!<Router>.take_update(policy, updated.router)) throw(<LimitrValidation>.error_message);

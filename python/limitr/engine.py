@@ -426,8 +426,10 @@ class Limitr:
         """A plan record by plan ID or customer ID (the default plan when nothing else matches, unless `default` is False)."""
         return self._call_record('policy.plan', id, default)
 
-    def default_plan(self) -> Optional[Record]:
-        return self._call_record('policy.default_plan')
+    def default_plan(self, type: str = 'user') -> Optional[Record]:
+        """The default plan for a customer type: the first default plan whose `types` name it, else the first default
+        plan for every type."""
+        return self._call_record('policy.default_plan', type)
 
     def set_plan(self, id: str, plan_stof: str) -> Optional[str]:
         """Set (add or replace) a plan from Stof source. Returns the plan's node ID."""

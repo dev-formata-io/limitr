@@ -94,7 +94,8 @@ The SDKs read the catalog from the module (`router.catalog()`), and never keep p
   snake_case in Python).
 - **Cloud**: Limitr Cloud loads policies and modules into SDKs and injects Stof functions. A change to a policy's
   shape (Ex. a new section like `policy.router`) needs to load, validate, and take updates
-  (`#[limitr_valid]`, `#[limitr_policy_updated]`), the way `src/network` does.
+  (`#[limitr_valid]`, `#[limitr_policy_updated('part')]`, and the part in `Limitr.keep_module_parts`), the way
+  `src/network` does.
 
 ## Layout
 

@@ -737,3 +737,19 @@ async fn unknown_models_at_the_reported_cost() {
     assert_eq(events.back().get('cost'), 0.0007);
     assert_eq(events.back().get('priced_by'), 'reported');
 }
+
+#[test]
+/// A policy update (Ex. a version published from Limitr Cloud) brings a new router: the policy takes it, keeping its
+/// providers; an update without one leaves it.
+async fn an_update_brings_a_new_router() {
+    using policy = <TestRouting>.policy(self.Open, ['update_1'], [{'text': 'Hi!', 'usage': {'input': 10, 'output': 5}}]);
+    const ai = policy.router.ai;
+    policy.update_policy_internals('{ "policy": { "plans": { "free": { "default": true, "entitlements": {} } }, "router": { "unknown": "reported", "hold": 0.9 } } }', 'json');
+    assert_eq(policy.router.unknown, 'reported');
+    assert_eq(policy.router.hold, 0.9);
+    assert_eq(policy.router.ai, ai, 'the providers stay');
+    policy.update_policy_internals('{ "policy": { "hold_ttl": 60000 } }', 'json');
+    assert_eq(policy.router.unknown, 'reported');
+    const response = await policy.router.chat(<TestRouting>.request('update_1'));
+    assert_eq(response.get('text'), 'Hi!');
+}

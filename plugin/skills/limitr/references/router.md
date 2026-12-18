@@ -248,6 +248,11 @@ router: {
   The tiers start at the call's own model, so a call asking for Sonnet never moves up to Opus. `models` can also be
   a lambda returning the list for a call (`(call: obj): list => call.input < 2000 ? [...] : [...]`): its list applies
   from the call's model when it's in it, else from its start (so a function routes every call).
+- **Per entitlement (model fallbacks):** an entitlement can carry its own `models`; a call whose feature (meta
+  `feature`, else the router's `feature`) is that entitlement, for a customer who has it, runs on that list instead
+  of the router's. A call asking for a model it lists starts there; any other model starts at its first, so a free
+  plan's chat stays on cheaper models whatever it asks for (Ex. `chat: { models: ['anthropic/claude-sonnet-5-5',
+  'anthropic/claude-haiku-5-5'] }` on free, none on pro). Its error fallback follows the same list.
 - **Per tier limits:** the tokens and cost fields take entitlements by model (above), so each tier can have its own
   budget, rate, or cap. A tier the catalog can't price (with `unknown: 'refuse'`) is skipped.
 - **Error fallback:** the models after the call's are also its `fallback` when its provider keeps failing (after its

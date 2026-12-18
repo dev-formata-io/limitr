@@ -94,6 +94,31 @@ LimitrValidation: {
 
     #[static]
     /**
+     * Valid plan types: a list of customer types (non-empty strings), at least one.
+     */
+    fn valid_plan_types(target: Plan, target_val: list) -> bool {
+        if (target_val.len() < 1) return self.error(`Plan "${target.name}" has empty types: list the customer types it's for, or leave types out for every type`);
+        for (const type in target_val) {
+            if (typeof type != 'str' || type.len() < 1) return self.error(`Plan "${target.name}" types must be customer types (strings), not ${type}`);
+        }
+        true
+    }
+
+
+    /**
+     * Valid entitlement models (its router model fallbacks): 'provider/model' names, at least one.
+     */
+    fn valid_entitlement_models(target: obj, target_val: list) -> bool {
+        const name = Obj::name(target);
+        if (target_val.len() < 1) return self.error(`Entitlement "${name}" has empty models: list the models its calls run on, or leave models out`);
+        for (const model in target_val) {
+            if (typeof model != 'str' || model.index_of('/') < 1) return self.error(`Entitlement "${name}" models must be 'provider/model' names, not ${model}`);
+        }
+        true
+    }
+
+
+    /**
      * Valid plan trial period.
      */
     fn valid_plan_trial_period(target: Plan, target_val: float | str) -> bool {

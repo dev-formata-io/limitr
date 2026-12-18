@@ -4,6 +4,36 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## Unreleased
+
+On Stof 0.14.8 (its `Time.start_of_period` fix for `monthly:last` and `monthly:29` to `31`): the TypeScript SDK
+depends on `@formata/stof` `^0.14.8` and the Python SDK on `stof>=0.14.8,<0.15`, and the engine is compiled with the
+stof CLI 0.17.8.
+
+### Added
+
+- **Plans for customer types:** a plan's `types` (Ex. `['agent', 'vendor']`) lists the customer types it's for. A
+  customer of another type can't be created on it or moved to it (`create_customer` returns null, `set_customer_plan`
+  false, and the reason is logged), and a default plan with `types` is the default for those types only, so internal
+  budgets and the plans you sell can each have their own default. `default_plan(type = 'user')` takes the type (the
+  SDKs' `defaultPlan(type)` / `default_plan(type)`). A plan without `types` takes every type, as before.
+- **Model fallbacks per entitlement:** an entitlement's `models` ('provider/model' names, in order) are the Router
+  model fallbacks for calls whose feature is that entitlement, in place of the router's `models`. A call asking for
+  a model in the list starts there, and any other model starts at its first (Ex. a free plan's chat stays on Sonnet
+  and Haiku while pro uses the router's list, no lambda needed). The error fallback follows the same list.
+
+### Fixed
+
+- **Resets at the end of a month:** `next_period_start` (when a meter resets next) steps from the current period's
+  start instead of from now, so `monthly:last` on Jan 30 resets on Jan 31 (not Feb 28), a period that started today
+  isn't given again, and a day clamped to a short month (Ex. `monthly:last` in February, `monthly:31`) is found in it.
+  Weekly, quarterly, yearly, semiannual, and nth-weekday schedules are checked every day of 2027 and 2028.
+- **A router or network from Limitr Cloud is kept until its module loads:** a policy update (Ex. a version published
+  in Limitr Cloud) handed `policy.router` and `policy.network` only to a loaded module, so an engine that called
+  `limitr.router()` after Cloud's policy arrived ran with no router section (no metering hooks or tiers). The engine
+  now keeps a module's part as the update has it while no loaded module takes it, and a whole policy without it
+  removes it. Each module names its part on its hook: `#[limitr_policy_updated('router')]`.
+
 ## 0.9.2
 
 Limitr on Stof 0.14.7: the same engine and APIs, with a faster router. The engine is compiled with the stof CLI 0.17.7,

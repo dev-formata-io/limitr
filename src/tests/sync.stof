@@ -94,6 +94,41 @@ SyncTests: {
 
     #[test]
     /**
+     * A module's part of an update (Ex. policy.router from Limitr Cloud) is kept as it comes while that module isn't
+     * loaded, so the module finds it when it loads; a whole policy without it removes it, and a partial update leaves
+     * it.
+     */
+    fn test_update_keeps_module_parts() {
+        using holder = self.fresh();
+        const policy: Limitr = holder.policy;
+        using first = new {};
+        parse('{ "plans": { "p": { "default": true } }, "router": { "requests": "chat" }, "network": { "name": "n1" } }', first, 'json');
+        policy.keep_module_parts(first, []);
+        assert_eq(policy.router.requests, 'chat');
+        assert_eq(policy.network.name, 'n1');
+
+        using next = new {};
+        parse('{ "router": { "requests": "ask" } }', next, 'json');
+        policy.keep_module_parts(next, []);
+        assert_eq(policy.router.requests, 'ask');
+        assert_eq(policy.network.name, 'n1'); // a partial update leaves the rest
+
+        using taken = new {};
+        parse('{ "plans": { "p": { "default": true } }, "router": { "requests": "loaded" } }', taken, 'json');
+        policy.keep_module_parts(taken, ['router', 'network']);
+        assert_eq(policy.router.requests, 'ask'); // a loaded module's part is the module's to take
+        assert_eq(policy.network.name, 'n1');
+
+        using whole = new {};
+        parse('{ "plans": { "p": { "default": true } } }', whole, 'json');
+        policy.keep_module_parts(whole, []);
+        assert_null(policy.router);
+        assert_null(policy.network);
+    }
+
+
+    #[test]
+    /**
      * A customer record from Cloud replaces the local one, with its alt IDs.
      */
     fn test_update_customer_internals() {

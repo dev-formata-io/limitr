@@ -322,6 +322,31 @@ Limitr Tiered: {
     }
 }
 
+/// Model fallbacks by plan: free chat runs on its entitlement's own models (Sonnet, then Haiku), pro chat on the
+/// router's (Opus first).
+Limitr FallbacksByPlan: {
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                chat: { models: ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5'] }
+                spend: { limit: { credit: 'usd', value: 1 } }
+            }
+        }
+        pro: {
+            entitlements: {
+                chat: {}
+                spend: { limit: { credit: 'usd', value: 1 } }
+            }
+        }
+    }
+    router: {
+        feature: 'chat'
+        budget: 'spend'
+        models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']
+    }
+}
+
 /// Tiers picked by a function of the call: short prompts go to Haiku first, long ones start at Sonnet.
 Limitr RoutedBySize: {
     plans: { free: { default: true, entitlements: { spend: { limit: { credit: 'usd', value: 1 } } } } }
@@ -1062,6 +1087,58 @@ async fn models_refuse_when_no_tier_fits() {
     assert_eq(event.get('model'), 'claude-opus-5-5');
     assert_eq(policy.held('tier_6', 'opus_spend'), 0);
     assert_eq(policy.held('tier_6', 'spend'), 0);
+}
+
+#[test]
+/// An entitlement's own `models` win over the router's for its feature: a free customer asking for Opus runs on its
+/// first (Sonnet), one asking for a model it lists starts there, and a pro customer (no models of its own) keeps the
+/// router's. The fallback when a provider fails follows the same list.
+async fn entitlement_models_win_for_their_feature() {
+    using policy = <TestRouting>.policy(self.FallbacksByPlan, ['fb_free', 'fb_pro'], [self.reply, self.reply, self.reply, self.reply]);
+    assert(policy.set_customer_plan('fb_pro', 'pro'));
+
+    await policy.router.chat(self.tier_request('fb_free', 'anthropic/claude-opus-5-5', 40));
+    let event = <TestRouting>.events(self, 'fb_free')[0];
+    assert_eq(event.get('model'), 'claude-sonnet-5-5', "free chat doesn't run on Opus");
+    assert_eq(event.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    assert_eq(<TestRouting>.sent(policy)[0].get('model'), 'claude-sonnet-5-5');
+
+    await policy.router.chat(self.tier_request('fb_free', 'anthropic/claude-haiku-5-5', 40));
+    event = <TestRouting>.events(self, 'fb_free')[1];
+    assert_eq(event.get('model'), 'claude-haiku-5-5', 'a model it lists starts there');
+    assert_null(event.get('fell_back_from'));
+
+    await policy.router.chat(self.tier_request('fb_pro', 'anthropic/claude-opus-5-5', 40));
+    event = <TestRouting>.events(self, 'fb_pro')[0];
+    assert_eq(event.get('model'), 'claude-opus-5-5', "pro chat keeps the router's models");
+
+    await policy.router.chat(self.meta_request('fb_free', 'anthropic/claude-opus-5-5', 40, {'feature': 'other'}));
+    event = <TestRouting>.events(self, 'fb_free')[2];
+    assert_eq(event.get('model'), 'claude-opus-5-5', "another feature keeps the router's models");
+
+    const fallback = policy.router.with_fallback(self.tier_request('fb_free', 'anthropic/claude-sonnet-5-5'));
+    assert_eq(fallback.get('fallback'), ['anthropic/claude-haiku-5-5'], "free's fallback is its own list");
+    const unlisted = policy.router.with_fallback(self.tier_request('fb_free', 'anthropic/claude-opus-5-5'));
+    assert_eq(unlisted.get('fallback'), ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5'], 'all of it for a model it doesn\'t list');
+    const pro = policy.router.with_fallback(self.tier_request('fb_pro', 'anthropic/claude-opus-5-5'));
+    assert_eq(pro.get('fallback'), ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5'], "pro's from the router's");
+    const body = {'model': 'claude-sonnet-5-5', 'messages': []};
+    assert_eq(policy.router.forward_options('anthropic', body, 'anthropic', {'customer': 'fb_free'}).get('fallback'), ['anthropic/claude-haiku-5-5']);
+}
+
+#[test]
+/// An entitlement's models must be 'provider/model' names, and at least one.
+fn entitlement_models_are_checked() {
+    using empty = new {};
+    parse("Limitr policy: { plans: { p: { default: true, entitlements: { chat: { models: [] } } } } }", empty, 'stof');
+    assert_not(empty.policy.valid(), 'empty models');
+    assert(<LimitrValidation>.error_message.contains('empty models'), <LimitrValidation>.error_message);
+    using bare = new {};
+    parse("Limitr policy: { plans: { p: { default: true, entitlements: { chat: { models: ['claude-sonnet-5-5'] } } } } }", bare, 'stof');
+    assert_not(bare.policy.valid(), 'a model without its provider');
+    using good = new {};
+    parse("Limitr policy: { plans: { p: { default: true, entitlements: { chat: { models: ['anthropic/claude-sonnet-5-5'] } } } } }", good, 'stof');
+    assert(good.policy.valid(), <LimitrValidation>.error_message);
 }
 
 /// A tier request whose meta carries `extra` too.

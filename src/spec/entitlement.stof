@@ -200,6 +200,15 @@ Entitlement: {
     /// Hidden entitlement?
     bool hidden: false;
 
+    #[schema(<LimitrValidation>.valid_entitlement_models)]
+    #[schema_optional]
+    /// Model fallbacks for the Limitr Router ('provider/model' names, in order): when this entitlement is a router
+    /// call's feature (meta `feature`, or the router's `feature`), the call runs on these instead of the router's
+    /// `models`. A call asking for one starts there; a call asking for any other model starts at the first (Ex. a
+    /// free plan's chat stays on cheaper models whatever it asks for). The ones after are its fallback when a
+    /// provider fails.
+    list models: null;
+
     /// Send a feature-checked event each time this entitlement is checked for a customer (check(), allow(),
     /// and features()), with whether it was on. For measuring a rollout or an experiment (Ex. in Limitr
     /// Cloud); off by default, since checks are frequent.

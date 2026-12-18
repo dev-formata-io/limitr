@@ -686,7 +686,8 @@ one budget.
    `policy.network` and how the provider fits the policy (offered plans exist, route entitlements are in the
    plans they reach, no two routes on one method and path). **Done.**
 4e. Policy updates: the engine's `update_policy_internals` hands every loaded module's
-   `#[limitr_policy_updated]` (this policy, the update's) its part of a new version. The Network's (`Network.take_update`) takes a new
+   `#[limitr_policy_updated('network')]` (this policy, the update's) its part of a new version (a part no loaded
+   module takes is kept as the update has it, for the module to take when it loads). The Network's (`Network.take_update`) takes a new
    `policy.network` in place, keeping what the policy holds of its own: its key and identity statement, connections,
    budgets, a provider's sweeps and leases, and an operator's vouchers, budgets, listings (and identities when the
    update has none); a field the update leaves out goes back to its default. An update without a network leaves it as

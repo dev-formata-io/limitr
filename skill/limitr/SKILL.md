@@ -211,7 +211,16 @@ flag), given a `credit`.
 ## Customers, plans, and scope
 
 - `create_customer(id, plan = '', type = 'user', label = 'User', refs?, alts?, metadata?)`. With no plan, the plan
-  comes from the first ref that has one, then the default plan.
+  comes from the first ref that has one, then the default plan for the customer's type.
+- **Plans for customer types:** `types: ['agent', 'vendor']` on a plan makes it for those types only: a customer of
+  another type can't be made on it or moved to it (null, false, and an error logged), and as `default: true` it's the
+  default for those types. A type no typed default names gets the first default plan without `types`. Ex. internal
+  budgets (`agent`, `vendor`; the Router makes `vendor` customers) beside the plans a business sells (`user`, `org`).
+  Limitr Cloud treats `agent` and `vendor` customers as internal by default, so don't use those types for customers
+  you bill.
+- **Model fallbacks per entitlement:** `models: ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']` on an
+  entitlement makes Router calls for that feature run on that list instead of the router's `models` (any other
+  model asked for starts at its first). Ex. free chat on cheaper models, pro on the router's. See references/router.md.
 - **Refs** link customers (user to team to org). A customer with no plan of its own uses its refs' plan.
 - **Scope:** `scope: 'org'` on an entitlement meters it on the nearest customer of that type through the refs chain
   (breadth-first). A user calling `increment('user_1', 'seats')` moves the org's seat meter. A caller with no

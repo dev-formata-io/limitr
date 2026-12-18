@@ -31,7 +31,7 @@ fn load() {
 /// policy without one).
 fn valid(policy: obj) -> bool { <Network>.check(policy) }
 
-#[limitr_policy_updated]
+#[limitr_policy_updated('network')]
 /// A policy update (Ex. a published version from Limitr Cloud) brings a new network: take it, keeping this policy's
 /// own state (Network.take_update()). One without a network leaves this one as it is.
 fn policy_updated(policy: obj, updated: obj) {

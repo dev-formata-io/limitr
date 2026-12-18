@@ -107,7 +107,8 @@ Router: {
     /// list for that call (from its start, or from the asked model when that's in it): the place for routing by input
     /// size, feature, meta, or anything the call knows. A request's meta `fallback: false` keeps it on its model.
     /// Through a provider's SDK, a tier on the SDK's provider runs where the SDK sent the call (`on_provider`). The
-    /// steps are `choose_model`, `tiers_for`, `use_model` and `hold_spend`: override any of them to build on it.
+    /// steps are `choose_model`, `tiers_for`, `use_model` and `hold_spend`: override any of them to build on it. An
+    /// entitlement's own `models` (for the call's feature and customer) win over these (see Entitlement `models`).
     unknown models: null
     /// Requests: the entitlements each call counts one of before it's sent (Ex. 'calls', 60 a minute). Past its limit
     /// the call is refused: as a rate limit (a 429 with `retry_after`, which SDKs retry) when the limit resets, else
@@ -1001,10 +1002,13 @@ Router: {
     }
 
     /// The tiers this call may run on, from the model it asked for (see `models`), or null when it isn't routed.
+    /// An entitlement's own `models` for the call's feature win over the router's, and a call asking for a model that
+    /// isn't in them starts at their first.
     fn tiers_for(call: obj) -> list {
-        const spec = self.models;
-        if (spec == null) return null;
         if (call.request?.meta?.get('fallback') == false) return null;
+        const own = self.entitlement_models(call.customer, call.feature);
+        const spec = own ?? self.models;
+        if (spec == null) return null;
         const listed = typeof spec == 'fn' ? spec(call) : spec;
         if (listed == null || listed.len() < 1) return null;
         const full = `${call.provider}/${call.model}`;
@@ -1013,8 +1017,8 @@ Router: {
             if (start < 0 && (listed[i] == full || listed[i] == call.model)) start = i;
         }
         if (start < 0) {
-            if (typeof spec != 'fn') return null; // a listed set of tiers leaves other models alone
-            start = 0;                            // a function's list applies to the call wherever it starts
+            if (own == null && typeof spec != 'fn') return null; // a listed set of tiers leaves other models alone
+            start = 0; // an entitlement's or a function's list applies to the call wherever it starts
         }
         const tiers = [];
         for (let i = start; i < listed.len(); i += 1) tiers.push_back(listed[i]);
@@ -1063,17 +1067,34 @@ Router: {
         `${came}/${name}`
     }
 
+    /// The `models` of the entitlement `feature` for `customer` (see Entitlement `models`), or null when it has none.
+    fn entitlement_models(customer: str, feature: str) -> list {
+        if (customer == null || feature == null) return null;
+        const models = self.policy()?.entitlement(customer, feature)?.models;
+        typeof models == 'list' && models.len() > 0 ? models : null
+    }
+
+    /// The entitlement `models` for a request (see `entitlement_models`): its meta `customer` and `feature`, else this
+    /// router's. Null when it has none.
+    fn request_models(meta: unknown) -> list {
+        const customer = <Router>.meta_customer(meta) ?? self.customer ?? <Router>.DEFAULT;
+        const feature = (typeof meta == 'map' ? meta.get('feature') : null) ?? self.feature;
+        self.entitlement_models(customer, feature as str)
+    }
+
     /// The models after `model` in a listed `models` (the fallback when it fails), each where it runs for a call that
-    /// came in on the Ai provider `came` (see `on_provider`), or null.
-    fn fallback_after(model: str, came: str = null) -> list {
-        const listed = self.models;
+    /// came in on the Ai provider `came` (see `on_provider`), or null. With an entitlement's own list (`own`, see
+    /// `request_models`), that list instead, and all of it for a model it doesn't list.
+    fn fallback_after(model: str, came: str = null, own: list = null) -> list {
+        const listed = own ?? self.models;
         if (listed == null || typeof listed == 'fn') return null;
         let start = -1;
         for (let i = 0; i < listed.len(); i += 1) {
             const tier = listed[i] as str;
             if (start < 0 && (tier == model || tier.ends_with('/' + model))) start = i;
         }
-        if (start < 0 || start + 1 >= listed.len()) return null;
+        if (start < 0 && own == null) return null;
+        if (start + 1 >= listed.len()) return null;
         const after = [];
         for (let i = start + 1; i < listed.len(); i += 1) after.push_back(self.on_provider(came, listed[i] as str));
         after
@@ -1589,7 +1610,7 @@ Router: {
         const options = {'retries': 0};
         const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
         const model = typeof parsed == 'map' ? parsed.get('model') : null;
-        const fallback = model != null && meta?.get('fallback') != false ? self.fallback_after(model as str, provider) : null;
+        const fallback = model != null && meta?.get('fallback') != false ? self.fallback_after(model as str, provider, self.request_models(meta)) : null;
         if (fallback != null) options.insert('fallback', fallback);
         options
     }
@@ -1954,7 +1975,7 @@ Router: {
     fn with_fallback(request: map!) -> map {
         if (request.get('fallback') != null || request.get('meta')?.get('fallback') == false) return request;
         const model = (request.get('model') ?? '') as str;
-        const fallback = self.fallback_after(model, <Router>.provider_of(model));
+        const fallback = self.fallback_after(model, <Router>.provider_of(model), self.request_models(request.get('meta')));
         if (fallback == null) return request;
         const out = <Router>.shallow(request);
         out.insert('fallback', fallback);

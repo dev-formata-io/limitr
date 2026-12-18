@@ -1276,7 +1276,7 @@ Limitr: {
             const found = self.customer_access(customer, entitlement);
             if (found[0]) return found[1];
         }
-        self.default_plan()?.entitlements.get(entitlement)
+        self.default_plan(customer?.type ?? 'user')?.entitlements.get(entitlement)
     }
 
 
@@ -1367,6 +1367,10 @@ Limitr: {
     fn create_customer(id: str!, plan: str! = '', type: str! = 'user', label: str! = 'User', refs?: list, alts?: list, metadata?: str | obj) -> Customer {
         if (!<Customer>.valid_id(id)) return null;
         let pn = self.plan(plan, default = false);
+        if (pn != null && !pn.accepts(type)) {
+            err(`Limitr: plan '${pn.name}' is for ${pn.types.join(', ')} customers, not '${type}' (customer '${id}' wasn't set)`);
+            return null;
+        }
         if (pn == null && refs != null) {
             for (const ref in refs) {
                 pn = self.plan_for(ref, default = false);
@@ -1377,7 +1381,7 @@ Limitr: {
             }
         }
         if (pn == null) {
-            pn = self.default_plan();
+            pn = self.default_plan(type);
             if (pn != null) plan = pn.name;
         }
         if (pn != null) {
@@ -1507,6 +1511,10 @@ Limitr: {
         const sub = self.customer(id);
         const prev = self.plan_for(id);
         const pn: Plan = self.plans.get(plan); // dont use self.plan(plan) because plan cannot be a customer ID here
+        if (pn != null && sub != null && !pn.accepts(sub.type)) {
+            err(`Limitr: plan '${plan}' is for ${pn.types.join(', ')} customers, not '${sub.type}' (customer '${id}' stays on its plan)`);
+            return false;
+        }
         if (pn != null && sub != null && prev != pn) {
             // grants from before 0.7.2 don't say which plan they came from: the plan the customer is leaving
             if (prev != null) {
@@ -2164,7 +2172,7 @@ Limitr: {
             return pn;
         }
         pn = self.plan_for(id, false);
-        if (pn == null && default) pn = self.default_plan();
+        if (pn == null && default) pn = self.default_plan(self.customer(id)?.type ?? 'user');
         pn
     }
 
@@ -2194,7 +2202,7 @@ Limitr: {
                     if (pn != null) break;
                 }
             }
-            if (pn == null && default) pn = self.default_plan();
+            if (pn == null && default) pn = self.default_plan(customer.type);
             return pn;
         }
         null
@@ -2202,17 +2210,26 @@ Limitr: {
 
 
     /**
-     * Get the (first) default plan in this policy.
+     * The default plan for a customer type: the first default plan whose types name it, else the first default plan
+     * for every type (no types). A customer that isn't in the policy yet is a 'user', as create_customer makes it.
      */
-    fn default_plan() -> Plan {
+    fn default_plan(type: str = 'user') -> Plan {
+        let open: Plan = null;
         for (const pair in self.plans.fields()) {
             const plan: Plan = pair[1];
             if (plan.default) {
-                plan.name = pair[0];
-                return plan;
+                if (plan.types == null) {
+                    if (open == null) {
+                        plan.name = pair[0];
+                        open = plan;
+                    }
+                } else if (plan.types.contains(type)) {
+                    plan.name = pair[0];
+                    return plan;
+                }
             }
         }
-        null
+        open
     }
 
 
@@ -2735,6 +2752,27 @@ Limitr: {
 
 
     /**
+     * A module's part of an update (policy.router, policy.network) that no loaded module takes (`taken`: the parts of
+     * the loaded modules' #[limitr_policy_updated] hooks) is kept as the update has it, for the module to take when it
+     * loads (Ex. limitr.router() after a policy from Limitr Cloud arrives). A whole policy (one with plans) without it
+     * removes it.
+     */
+    fn keep_module_parts(updated: obj!, taken: list!) {
+        for (const part in ['router', 'network']) { // src/router, src/network
+            if (taken.contains(part)) continue;
+            const next = updated.get(part);
+            if (typeof next == 'obj') {
+                self.remove(part, shallow = false);
+                self.insert(part, next);
+                next.move(self);
+            } else if (typeof updated.plans == 'obj') {
+                self.remove(part, shallow = false);
+            }
+        }
+    }
+
+
+    /**
      * Replace the current active self internals in this document with a new one.
      */
     fn update_policy_internals(updated: unknown!, format: str! = 'json') {
@@ -2806,9 +2844,16 @@ Limitr: {
                 }
             }
 
-            // Loaded modules take their parts of an update too: a module marks it #[limitr_policy_updated] (two params,
-            // this policy and the update's). Ex. the Network module takes policy.network, keeping its own state.
-            for (const update in funcs(attributes = 'limitr_policy_updated')) {
+            // Loaded modules take their parts of an update too: a module marks it #[limitr_policy_updated('part')] (two
+            // params, this policy and the update's). Ex. the Network module takes policy.network, keeping its own state.
+            const hooks = funcs(attributes = 'limitr_policy_updated');
+            const taken = [];
+            for (const update in hooks) {
+                const part = update.attributes().get('limitr_policy_updated');
+                if (part != null) taken.push_back(part);
+            }
+            self.keep_module_parts(p.policy, taken);
+            for (const update in hooks) {
                 if (update.params().len() == 2) update(self, p.policy);
             }
 
@@ -3140,21 +3185,22 @@ Limitr: {
 
 
     /**
-     * Compute the next calendar period boundary after now for a given schedule.
-     * Uses Time::add_months or Time::add_days to step into the next period,
-     * then calls Time::start_of_period to find its start.
+     * The next calendar period boundary after now: the start of the period after the one holding now. Steps from the
+     * current period's start, not from now, so a boundary a day or two away isn't skipped (Ex. 'monthly:last' on Jan 30
+     * is Jan 31) and a period that started today isn't given again. Months, quarters, and years look at the last moment
+     * of the next one, so a day clamped to a short month (Ex. 'monthly:last' in February) is still found in it.
      */
     fn next_period_start(now: ms, reset_sch: str) -> ms {
-        let next_ts = now;
-        if (reset_sch.starts_with('weekly')) next_ts = Time::add_days(now, 7);
-        else if (reset_sch.starts_with('yearly')) next_ts = Time::add_months(now, 12);
-        else if (reset_sch.starts_with('semiannual')) return <Limitr>.reset_period_start(<Limitr>.reset_period_start(now, reset_sch) + 190days, reset_sch);
-        else if (reset_sch.starts_with('quarterly')) next_ts = Time::add_months(now, 3);
-        else next_ts = Time::add_months(now, 1);
-        // Note: for nth_weekday schedules, returns null if the Nth occurrence
-        // doesn't exist in the target month (e.g. 5th Tuesday in a short month).
-        // Callers should handle null gracefully.
-        <Limitr>.reset_period_start(next_ts, reset_sch)
+        const current = <Limitr>.reset_period_start(now, reset_sch);
+        if (current == null) return null;
+        if (reset_sch.starts_with('weekly')) return <Limitr>.reset_period_start(current + 7days, reset_sch);
+        if (reset_sch.starts_with('semiannual')) return <Limitr>.reset_period_start(current + 190days, reset_sch);
+        let months = 1;
+        if (reset_sch.starts_with('yearly')) months = 12;
+        else if (reset_sch.starts_with('quarterly')) months = 3;
+        // the last moment of the month `months` after the current period's month
+        const probe = Time::add_months(Time::start_of_month(current), months + 1) - 1ms;
+        <Limitr>.reset_period_start(probe, reset_sch)
     }
 
 

@@ -172,3 +172,87 @@ Limitr TestPlansPolicy: {
         drop(ctx);
     }
 }
+
+/**
+ * Plans for customer types: internal budgets for agents and vendors beside the plans a business sells.
+ */
+Limitr TestTypedPlansPolicy: {
+    credits: {
+        usd: { price: { amount: 1 } }
+        request: {}
+    }
+    plans: {
+        free: {
+            default: true
+            types: ['user', 'org']
+            entitlements: { chat: { limit: { credit: 'request', value: 10 } } }
+        }
+        paid: {
+            types: ['user', 'org']
+            entitlements: { chat: { limit: { credit: 'request', value: 1000 } } }
+        }
+        agent_budget: {
+            default: true
+            types: ['agent', 'vendor']
+            entitlements: { spend: { limit: { credit: 'usd', value: 5 } } }
+        }
+        anyone: {
+            default: true
+            entitlements: { chat: { limit: { credit: 'request', value: 1 } } }
+        }
+    }
+
+
+    #[test]
+    /**
+     * Each type gets the default plan that names it; a type no typed default names gets the default for every type.
+     */
+    fn default_plan_by_type() {
+        assert_eq(self.default_plan('agent').name, 'agent_budget');
+        assert_eq(self.default_plan('vendor').name, 'agent_budget');
+        assert_eq(self.default_plan('user').name, 'free');
+        assert_eq(self.default_plan().name, 'free', 'a customer not in the policy yet is a user');
+        assert_eq(self.default_plan('workspace').name, 'anyone');
+
+        assert_eq(self.create_customer('typed_agent', type = 'agent').plan, 'agent_budget');
+        assert_eq(self.create_customer('typed_user').plan, 'free');
+        assert_eq(self.create_customer('typed_ws', type = 'workspace').plan, 'anyone');
+        assert(self.allow('typed_agent', 'spend', 5, false));
+        assert_not(self.allow('typed_agent', 'spend', 6, false));
+        assert(self.allow('typed_user', 'chat', 10, false));
+        assert_not(self.allow('typed_user', 'spend', 1, false), 'an internal budget is not on a user plan');
+        assert_eq(self.entitlement('typed_unknown', 'chat').limit.value, 10, 'a customer not in the policy gets the user default');
+    }
+
+
+    #[test]
+    /**
+     * A customer can't be put on a plan for other types, made or moved.
+     */
+    fn plan_refuses_other_types() {
+        assert_null(self.create_customer('typed_agent_2', 'paid', 'agent'));
+        assert_null(self.customer('typed_agent_2'));
+        assert_not_null(self.create_customer('typed_agent_3', type = 'agent'));
+        assert_not(self.set_customer_plan('typed_agent_3', 'paid'));
+        assert_eq(self.customer('typed_agent_3').plan, 'agent_budget');
+        assert_not_null(self.create_customer('typed_user_2'));
+        assert(self.set_customer_plan('typed_user_2', 'paid'));
+        assert(self.set_customer_plan('typed_user_2', 'anyone'), 'a plan without types takes every type');
+    }
+
+
+    #[test]
+    /**
+     * A plan's types are checked: a list of customer types, not empty.
+     */
+    fn plan_types_are_checked() {
+        assert(self.valid());
+        using holder = new {};
+        parse("Limitr policy: { plans: { p: { default: true, types: [], entitlements: {} } } }", holder, 'stof');
+        assert_not(holder.policy.valid());
+        assert(<LimitrValidation>.error_message.contains('empty types'), <LimitrValidation>.error_message);
+        using other = new {};
+        parse("Limitr policy: { plans: { p: { default: true, types: ['user', 3], entitlements: {} } } }", other, 'stof');
+        assert_not(other.policy.valid());
+    }
+}

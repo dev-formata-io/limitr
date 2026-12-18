@@ -535,10 +535,11 @@ export class Limitr {
 
 
     /**
-     * Get the default plan if any.
+     * The default plan for a customer type ('user' when not given), if any: the first default plan whose `types` name
+     * it, else the first default plan for every type.
      */
-    async defaultPlan(): Promise<Record<string, unknown> | undefined> {
-        const planNode = await this.gate.run(() => this.doc.sync_call('policy.default_plan'));
+    async defaultPlan(type: string = 'user'): Promise<Record<string, unknown> | undefined> {
+        const planNode = await this.gate.run(() => this.doc.sync_call('policy.default_plan', type));
         if (typeof planNode === 'string') return this.doc.record(planNode);
         return undefined;
     }

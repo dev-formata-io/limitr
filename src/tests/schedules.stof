@@ -144,6 +144,50 @@ Limitr TestSchedulesPolicy: {
 
 
     #[test]
+    fn test_next_period_start_end_of_month() {
+        const at = (day: str): ms => Time::from_rfc3339(day + 'T12:00:00Z');
+        const start = (day: str): ms => Time::from_rfc3339(day + 'T00:00:00Z');
+        // a boundary a day or two away isn't skipped
+        assert_eq(self.next_period_start(at('2027-01-30'), 'monthly:last'), start('2027-01-31'));
+        assert_eq(self.next_period_start(at('2027-03-30'), 'monthly:last'), start('2027-03-31'));
+        assert_eq(self.next_period_start(at('2027-01-29'), 'monthly:30'), start('2027-01-30'));
+        assert_eq(self.next_period_start(at('2027-01-28'), 'monthly:29'), start('2027-01-29'));
+        // a period that started today ends at the next boundary, not today
+        assert_eq(self.next_period_start(at('2027-02-28'), 'monthly:last'), start('2027-03-31'));
+        assert_eq(self.next_period_start(at('2027-04-30'), 'monthly:last'), start('2027-05-31'));
+        assert_eq(self.next_period_start(at('2027-02-28'), 'monthly:29'), start('2027-03-29'));
+        // a day clamped to a short month is found in it
+        assert_eq(self.next_period_start(at('2027-02-10'), 'monthly:last'), start('2027-02-28'));
+        assert_eq(self.next_period_start(at('2028-02-10'), 'monthly:last'), start('2028-02-29'));
+        assert_eq(self.next_period_start(at('2027-01-31'), 'monthly:31'), start('2027-02-28'));
+        assert_eq(self.next_period_start(at('2027-01-30'), 'quarterly:31'), start('2027-01-31'));
+        assert_eq(self.next_period_start(at('2027-04-30'), 'quarterly:31'), start('2027-07-31'));
+        assert_eq(self.next_period_start(at('2027-02-28'), 'yearly:2-29'), start('2028-02-29'));
+        assert_eq(self.next_period_start(at('2027-03-17'), 'weekly:mon'), start('2027-03-22'));
+        assert_eq(self.next_period_start(at('2027-03-15'), 'nth_weekday:4:sun'), start('2027-03-28'));
+    }
+
+
+    #[test]
+    fn test_next_period_start_every_day() {
+        // every day of 2027 and 2028: the next boundary is after now, is a boundary, and nothing starts in between
+        const schedules = ['monthly:last', 'monthly:31', 'monthly:30', 'monthly:29', 'monthly:15', 'monthly', 'weekly:wed',
+            'nth_weekday:2:fri', 'quarterly:31', 'quarterly', 'yearly:2-29', 'yearly:12-31', 'semiannual:8-31'];
+        let day = Time::from_rfc3339('2027-01-01T12:00:00Z');
+        const end = Time::from_rfc3339('2029-01-01T00:00:00Z');
+        while (day < end) {
+            for (const sch in schedules) {
+                const next = self.next_period_start(day, sch);
+                assert(next > day);
+                assert_eq(<Limitr>.reset_period_start(next, sch), next);
+                assert_eq(<Limitr>.reset_period_start(next - 1ms, sch), <Limitr>.reset_period_start(day, sch));
+            }
+            day = day + 1days;
+        }
+    }
+
+
+    #[test]
     fn test_semiannual_limit_resets() {
         const id = 'sch_halves';
         self.create_customer(id, 'scheduled');

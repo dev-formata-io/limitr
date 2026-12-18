@@ -116,7 +116,8 @@ for live rates. Any pair can be a limit's or topup's credit without a `credits` 
 | `entitlements` | obj! | `{}` | Entitlement name -> `Entitlement`. |
 | `topups` | obj! | `{}` | Topup name -> `Topup`. |
 | `hidden` | bool | false | Hide from pricing pages. |
-| `default` | bool | false | Used when a customer is created without a plan. |
+| `default` | bool | false | Used when a customer is created without a plan (with `types`, for those types only). |
+| `types` | list | null | The customer types this plan is for (Ex. `['agent', 'vendor']`); null for every type. Other types can't be put on it. |
 
 ## Rule
 
@@ -143,6 +144,7 @@ customer's own changes have. No customers or dates of its own: whoever assigns i
 | `scope` | str | null | Meter on the nearest customer of this type through refs (Ex. `'org'`). |
 | `hidden` | bool | false | |
 | `enabled` | bool, fn | (absent) | Whether it's on for a call, after plan, gives, and takes. Absent: on. A bool: everyone (`false` is a kill switch). A function `(customer: Customer, entitlement: str, context?: obj) -> bool`, inline (`fn enabled`) or a field pointing at a shared one (`enabled: <Rollouts>.x`). Only narrows; gates usage only; failing is off. |
+| `models` | list | null | Router model fallbacks ('provider/model', in order) for calls whose feature is this entitlement: they run on these instead of the router's `models`, from the asked model when listed, else from the first. Not empty. |
 | `track` | bool | false | Send `feature-checked` each time it's checked (`check`, `allow`, `features`). |
 | `estimate_basis` | str | null | Event data field a call's size depends on (Ex. `'input'`). Estimates learn a fixed amount per call plus an amount per unit of it. Same in every plan. |
 | `estimate_segment` | str | null | Event data field that picks the estimate segment (Ex. `'model'`). Keep its values few. |
