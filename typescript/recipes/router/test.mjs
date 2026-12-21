@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { Limitr, LimitrRouterError } from '@formata/limitr';
+import { StofDoc } from '@formata/stof';
 import { fakeAPI } from './fake-api.mjs';
 
 
@@ -607,6 +608,160 @@ await test("a provider the catalog doesn't have, in a format it knows: its setti
     await call('openai_chat', base('openai_chat', api.url), router, 'acme-1');
     assert.equal(events[1].provider, 'acme');
     assert.equal(round(events[1].cost), round((10 * 3 + 5 * 6) / 1e6));
+    api.close();
+});
+
+await test("a keyring's keys are the router's, opened with the app's unlock key, each only for its sealed hosts", async () => {
+    const api = await fakeAPI();
+    const { policy, router } = await setup(OPEN, ['acme'], {
+        customer: 'acme', providers: { anthropic: { url: api.url } }, hosts: { anthropic: [api.host], openai: [api.host] },
+    });
+    const unlock = StofDoc.unlockKey();
+    const keyring = StofDoc.sealKeyring([StofDoc.unlockPublic(unlock)], {
+        anthropic: { key: 'sk-keyring', hosts: [api.host] },
+        openai: { key: 'sk-elsewhere', hosts: ['api.openai.com'] },
+    });
+    assert.deepEqual((await policy.keyring(keyring, unlock)).sort(), ['anthropic', 'openai']);
+    const request = { model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] };
+    assert.equal((await router.chat(request)).text, 'Hello there');
+    assert.equal(api.requests[0].key, 'sk-keyring', "the keyring's key went to its provider");
+    await call('anthropic', api.url, router, 'claude-sonnet-5-5');
+    assert.equal(api.requests[1].key, 'sk-keyring', "and through the SDK, over the request's own");
+    await call('openai', `${api.url}/v1`, router, 'gpt-6.2-sol');
+    assert.notEqual(api.requests[2].key, 'sk-elsewhere', 'a key never goes to a host it was not sealed for');
+    const warn = console.warn;
+    console.warn = () => {};
+    await assert.rejects(policy.keyring(keyring, StofDoc.unlockKey()), /keyring/, 'an unlock key it was not sealed to');
+    console.warn = warn;
+    assert.deepEqual(policy.keyringNames(), [], 'and nothing is left open');
+    await assert.rejects(router.chat({ model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] }),
+        (error) => error instanceof LimitrRouterError && error.kind === 'auth', 'a call says the key is locked');
+    api.close();
+});
+
+await test("a keyring with Limitr Cloud: Cloud's unlock keys open it, and revoking them locks its keys", async () => {
+    const api = await fakeAPI();
+    const { policy, router } = await setup(OPEN, ['acme'], {
+        customer: 'acme', providers: { anthropic: { url: api.url } }, hosts: { anthropic: [api.host] },
+    });
+    const [unlock, spare] = [StofDoc.unlockKey(), StofDoc.unlockKey()];
+    const keyring = StofDoc.sealKeyring([StofDoc.unlockPublic(unlock), StofDoc.unlockPublic(spare)], {
+        anthropic: { key: 'sk-keyring', hosts: [api.host] },
+    });
+    const seen = [];
+    policy.addHandler('keyring', (name, value) => { if (name.startsWith('keyring')) seen.push([name, value.names]); });
+    const unlocked = (keys) => ({ data: JSON.stringify({ type: 'keyring-unlock', keys }) });
+    policy.ws = { readyState: 0, send() {} };   // as if connecting to Limitr Cloud (Limitr.cloud({ token, keyring }))
+    assert.deepEqual(await policy.keyring(keyring), [], 'nothing opens it until Cloud sends unlock keys');
+    await policy.cloudMessageReceived(unlocked([unlock, spare]));
+    assert.deepEqual(policy.keyringNames(), ['anthropic']);
+    const request = { model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] };
+    await router.chat(request);
+    assert.equal(api.requests[0].key, 'sk-keyring');
+
+    await policy.cloudMessageReceived(unlocked([spare]));   // one revoked: the spare still opens it
+    assert.deepEqual(policy.keyringNames(), ['anthropic']);
+    const warn = console.warn;
+    console.warn = () => {};
+    await policy.cloudMessageReceived(unlocked([]));   // all revoked
+    console.warn = warn;
+    assert.deepEqual(policy.keyringNames(), []);
+    assert.deepEqual(seen, [['keyring-opened', ['anthropic']], ['keyring-locked', ['anthropic']]]);
+    await call('anthropic', api.url, router, 'claude-sonnet-5-5');
+    assert.equal(api.requests[1].key, 'sk-request', "the keyring's key is gone: only the request's own goes");
+    await assert.rejects(router.chat(request), (error) => error instanceof LimitrRouterError && error.kind === 'auth'
+        && /keyring's 'anthropic' key is locked/.test(error.message), 'a call without it says why');
+    await policy.cloudMessageReceived(unlocked([spare]));   // a working unlock key again
+    await router.chat(request);
+    assert.equal(api.requests.at(-1).key, 'sk-keyring');
+    delete policy.ws;
+    api.close();
+});
+
+await test("a keyring that drops a key locks just that one, and removing the keyring removes them all", async () => {
+    const api = await fakeAPI();
+    const { policy, router } = await setup(OPEN, ['acme'], {
+        customer: 'acme', providers: { anthropic: { url: api.url }, openai: { url: `${api.url}/v1` } },
+        hosts: { anthropic: [api.host], openai: [api.host] },
+    });
+    const unlock = StofDoc.unlockKey();
+    const seal = (keys) => StofDoc.sealKeyring([StofDoc.unlockPublic(unlock)], keys);
+    const both = { anthropic: { key: 'sk-a', hosts: [api.host] }, openai: { key: 'sk-o', hosts: [api.host] } };
+    const seen = [];
+    policy.addHandler('keyring', (name, value) => { if (name.startsWith('keyring')) seen.push([name, value.names]); });
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+        await policy.keyring(seal(both), unlock);
+        assert.deepEqual(await policy.keyring(seal({ anthropic: both.anthropic }), unlock), ['anthropic']);
+        assert.deepEqual(seen.at(-1), ['keyring-locked', ['openai']], 'the key it no longer gives is locked');
+        assert.match(policy.keyringLocked('openai'), /no longer gives/);
+        await assert.rejects(router.chat({ model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: 'Hi' }] }),
+            (error) => error instanceof LimitrRouterError && error.kind === 'auth');
+        await router.chat({ model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] });
+        assert.equal(api.requests.at(-1).key, 'sk-a', 'the one it still gives works');
+        await policy.removeKeyring();
+        assert.deepEqual([policy.keyringNames(), policy.hasKeyring(), policy.keyringLocked('openai')], [[], false, undefined]);
+        assert.deepEqual(seen.at(-1), ['keyring-locked', ['anthropic']]);
+        await assert.rejects(router.chat({ model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] }));
+    } finally {
+        console.warn = warn;
+        api.close();
+    }
+});
+
+await test("a keyring's keys outlast a policy update from Limitr Cloud", async () => {
+    const api = await fakeAPI();
+    const { policy, router } = await setup(OPEN, ['acme'], {
+        customer: 'acme', providers: { anthropic: { url: api.url } }, hosts: { anthropic: [api.host] },
+    });
+    const unlock = StofDoc.unlockKey();
+    const keyring = StofDoc.sealKeyring([StofDoc.unlockPublic(unlock)], { anthropic: { key: 'sk-keyring', hosts: [api.host] } });
+    policy.ws = { readyState: 0, send() {} };   // as if connected to Limitr Cloud
+    await policy.keyring(keyring);
+    await policy.cloudMessageReceived({ data: JSON.stringify({ type: 'keyring-unlock', keys: [unlock] }) });
+    const request = { model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] };
+    await router.chat(request);
+    assert.equal(api.requests.at(-1).key, 'sk-keyring');
+
+    // a published policy version
+    await policy.cloudMessageReceived({ data: JSON.stringify({ type: 'policy-source', source: OPEN }) });
+    await router.chat(request);
+    assert.equal(api.requests.at(-1).key, 'sk-keyring', 'and keeps them through a policy update');
+    assert.deepEqual(policy.keyringNames(), ['anthropic']);
+    delete policy.ws;
+    api.close();
+});
+
+await test("policy code uses a keyring key in its own requests as Keyring::secret, only on the key's hosts", async () => {
+    const api = await fakeAPI();
+    const policy = await Limitr.new(`${OPEN.slice(0, -1)}
+        async fn search(url: str) -> int { (await Http::fetch(url, bearer = Keyring::secret('search'))).get('status') }
+    }`);
+    policy.doc.allowPrivateNetwork();
+    policy.doc.allowHttp([api.host]);
+    const unlock = StofDoc.unlockKey();
+    await policy.keyring(StofDoc.sealKeyring([StofDoc.unlockPublic(unlock)], { search: { key: 'sk-search', hosts: [api.host] } }), unlock);
+    await policy.docCall('policy.search', `${api.url}/search`);
+    assert.equal(api.requests.at(-1).key, 'sk-search');
+    const other = await fakeAPI();
+    policy.doc.allowHttp([api.host, other.host]);
+    await assert.rejects(policy.docCall('policy.search', `${other.url}/search`), 'a request carrying it to another host fails');
+    assert.equal(other.requests.length, 0, 'and is never sent');
+    other.close();
+    api.close();
+});
+
+await test("a router's own key wins over the keyring's key with the same name", async () => {
+    const api = await fakeAPI();
+    const { policy, router } = await setup(OPEN, ['acme'], {
+        customer: 'acme', keys: { anthropic: 'sk-router' }, providers: { anthropic: { url: api.url } }, hosts: { anthropic: [api.host] },
+    });
+    const unlock = StofDoc.unlockKey();
+    const keyring = StofDoc.sealKeyring([StofDoc.unlockPublic(unlock)], { anthropic: { key: 'sk-keyring', hosts: [api.host] } });
+    await policy.keyring(keyring, unlock);
+    await router.chat({ model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Hi' }] });
+    assert.equal(api.requests[0].key, 'sk-router');
     api.close();
 });
 

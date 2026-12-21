@@ -225,6 +225,20 @@ own keys. Nothing else is in the path of a call.
 The engine is free and open source, and runs on its own. You keep the policy in your repo and customer data in your
 own database ([how](https://github.com/dev-formata-io/limitr/blob/main/typescript/tutorial/11-running-it-in-your-app.md)).
 
+## Your keys and prompts stay yours
+
+- **Prompts and answers** go from your app straight to the provider, with no proxy in between. Limitr Cloud never
+  gets their text (it's on `router-call` events only when your policy sets `router.content: true`).
+- **Provider keys** are used by the engine but never read by its code or your policy, and each goes only to its own
+  provider's hosts.
+- **One secret for all of them:** a [keyring](KEYRING.md) seals every provider key into one string, opened by an
+  unlock key kept somewhere else. With Limitr Cloud, Cloud holds the unlock keys (never the provider keys) and can
+  revoke them on every server in about a second.
+
+```ts
+const limitr = await Limitr.cloud({ token: process.env.LIMITR_TOKEN!, keyring: process.env.LIMITR_KEYRING });
+```
+
 ## Limitr Cloud
 
 **The engine decides every call. [Limitr Cloud](https://limitr.dev) runs the business around it.** It's fully managed

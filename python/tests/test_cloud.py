@@ -13,6 +13,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from limitr import Limitr
+from pystof import Doc
 
 POLICY = """
 policy: {
@@ -58,6 +59,8 @@ class FakeCloud:
         self.connections = []
         self.topup_ok = True
         self.refuse = False          # refuse tickets (Ex. while testing a disconnect)
+        self.unlock = []             # the workspace's unlock keys (sent to engines that accept 'keyring')
+        self.policy_bstf = None      # send the policy as a whole document (servers before policy-source)
         cloud = self
 
         class Tickets(BaseHTTPRequestHandler):
@@ -118,9 +121,16 @@ class FakeCloud:
         if kind == 'hello':
             self.hellos.append(m)
             ws.send(json.dumps({'type': 'hello', 'features': self.features}))
+            if 'keyring' in m.get('accepts', []):
+                ws.send(json.dumps({'type': 'keyring-unlock', 'keys': self.unlock}))
             return m.get('instance')
+        if kind == 'keyring-unlock':
+            ws.send(json.dumps({'type': 'keyring-unlock', 'keys': self.unlock}))
         if kind == 'policy':
-            ws.send(json.dumps({'type': 'policy-source', 'source': self.policy_source, 'handlers': HANDLERS}))
+            if self.policy_bstf is not None:
+                ws.send(self.policy_bstf)
+            else:
+                ws.send(json.dumps({'type': 'policy-source', 'source': self.policy_source, 'handlers': HANDLERS}))
         elif kind == 'customer':
             record = self.customers.get(m['id'])
             if record is None:
@@ -165,10 +175,106 @@ def test_the_policy_comes_from_cloud(cloud):
         assert policy.connected
         assert policy.plan('free') is not None
         hello = cloud.hellos[0]
-        assert hello['sdk'] == '0.9.2' and hello['policy'] == 'active'
+        assert hello['sdk'] == '0.9.3' and hello['policy'] == 'active'
         assert hello['accepts'] == ['policy-source', 'meter-seq', 'router-catalog'] and len(hello['instance']) == 32
     finally:
         policy.close()
+
+
+def test_a_keyring_opens_with_clouds_unlock_keys_and_locks_when_they_are_revoked(cloud):
+    unlock, spare = Doc.unlock_key(), Doc.unlock_key()
+    keyring = Doc.seal_keyring([Doc.unlock_public(unlock), Doc.unlock_public(spare)],
+                               {'anthropic': {'key': 'sk-keyring', 'hosts': ['api.anthropic.com']}})
+    cloud.unlock = [unlock, spare]
+    policy = cloud.connect(keyring=keyring)
+    try:
+        seen = []
+        policy.add_handler('keyring', lambda name, value: seen.append((name, value['names'])) if name.startswith('keyring') else None)
+        assert 'keyring' in cloud.hellos[0]['accepts'], 'an engine with a keyring asks for the unlock keys'
+        assert wait_for(lambda: policy.keyring_names() == ['anthropic'])
+        cloud.unlock = [spare]
+        cloud.push({'type': 'keyring-unlock', 'keys': cloud.unlock})   # one revoked: the spare still opens it
+        time.sleep(0.3)
+        assert policy.keyring_names() == ['anthropic']
+        cloud.unlock = []
+        cloud.push({'type': 'keyring-unlock', 'keys': []})   # all revoked
+        assert wait_for(lambda: policy.keyring_names() == [])
+        assert seen == [('keyring-locked', ['anthropic'])]
+        assert 'no unlock key' in policy.keyring_locked('anthropic')
+    finally:
+        policy.close()
+
+
+def test_a_keyring_given_after_connecting_asks_cloud_for_its_unlock_keys(cloud):
+    unlock = Doc.unlock_key()
+    cloud.unlock = [unlock]
+    policy = cloud.connect()
+    try:
+        assert 'keyring' not in cloud.hellos[0]['accepts'], 'an engine without a keyring gets no unlock keys'
+        keyring = Doc.seal_keyring([Doc.unlock_public(unlock)], {'search': {'key': 'sk', 'hosts': ['api.search.dev']}})
+        assert policy.keyring(keyring) == [], 'nothing opens it until Cloud answers'
+        assert wait_for(lambda: policy.keyring_names() == ['search'])
+    finally:
+        policy.close()
+
+
+def keyring_router(policy, api):
+    """A router on a Cloud engine to the stand-in API, for one customer."""
+    policy.doc.allow_private_network()   # the stand-in API is on this machine
+    policy.ensure_customer('ada')
+    return policy.router(customer='ada', providers={'anthropic': {'url': api.url}}, hosts={'anthropic': [api.host]})
+
+
+CHAT = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]}
+
+
+def test_a_keyrings_keys_outlast_a_policy_update_and_a_reconnect_asks_for_the_unlock_keys_again(cloud):
+    from test_router import FakeAPI
+    api = FakeAPI()
+    unlock = Doc.unlock_key()
+    keyring = Doc.seal_keyring([Doc.unlock_public(unlock)], {'anthropic': {'key': 'sk-keyring', 'hosts': [api.host]}})
+    cloud.unlock = [unlock]
+    cloud.customers['ada'] = ada()
+    policy = cloud.connect(keyring=keyring)
+    try:
+        assert wait_for(lambda: policy.keyring_names() == ['anthropic'])
+        router = keyring_router(policy, api)
+        router.chat(CHAT)
+        assert api.requests[-1]['key'] == 'sk-keyring'
+        cloud.push({'type': 'policy-source', 'source': POLICY.replace('value: 10', 'value: 20'), 'handlers': HANDLERS})
+        assert wait_for(lambda: policy.limit('ada', 'api') == 20), 'the update arrived'
+        router.chat(CHAT)
+        assert api.requests[-1]['key'] == 'sk-keyring', 'and the keys are still there'
+
+        cloud.unlock = []   # revoked while the engine was away
+        cloud.drop_connections()
+        assert wait_for(lambda: len(cloud.hellos) == 2)
+        assert 'keyring' in cloud.hellos[1]['accepts'], 'a reconnect asks for the unlock keys again'
+        assert wait_for(lambda: policy.keyring_names() == [])
+        with pytest.raises(Exception, match="keyring's 'anthropic' key is locked"):
+            router.chat(CHAT)
+    finally:
+        policy.close()
+        api.close()
+
+
+def test_a_keyring_opens_in_a_document_cloud_replaces(cloud):
+    from test_router import FakeAPI
+    api = FakeAPI()
+    unlock = Doc.unlock_key()
+    keyring = Doc.seal_keyring([Doc.unlock_public(unlock)], {'anthropic': {'key': 'sk-keyring', 'hosts': [api.host]}})
+    cloud.unlock = [unlock]
+    cloud.customers['ada'] = ada()
+    cloud.policy_bstf = bytes(Limitr(POLICY).doc.binary_export('bstf'))   # the unlock keys come first, then this
+    policy = cloud.connect(keyring=keyring)
+    try:
+        assert wait_for(lambda: policy.keyring_names() == ['anthropic'])
+        router = keyring_router(policy, api)
+        router.chat(CHAT)
+        assert api.requests[-1]['key'] == 'sk-keyring'
+    finally:
+        policy.close()
+        api.close()
 
 
 # -- customers -----------------------------------------------------------------------------------------------------

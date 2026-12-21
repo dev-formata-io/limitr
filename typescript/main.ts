@@ -29,7 +29,7 @@ export * from './router.js';
  * This SDK's version. It's sent to Limitr Cloud when connecting, so Cloud can send an engine this SDK can read
  * (or refuse clearly). Matches the package version.
  */
-export const LIMITR_SDK_VERSION = '0.9.2';
+export const LIMITR_SDK_VERSION = '0.9.3';
 
 
 /**
@@ -37,6 +37,14 @@ export const LIMITR_SDK_VERSION = '0.9.2';
  * 'policy-source': Cloud sends the policy only, and this SDK keeps the engine it ships with.
  */
 const CLOUD_ACCEPTS = ['policy-source', 'meter-seq', 'router-catalog'];
+
+/**
+ * What this engine takes from Limitr Cloud: CLOUD_ACCEPTS, and 'keyring' when it has a keyring (Cloud then sends
+ * its unlock keys in a 'keyring-unlock' record, only to engines that ask, and only on secret-token connections).
+ */
+function cloudAccepts(limitr: { hasKeyring(): boolean }): string[] {
+    return limitr.hasKeyring() ? [...CLOUD_ACCEPTS, 'keyring'] : CLOUD_ACCEPTS;
+}
 
 /** Limitr Cloud's operator, from its reply to hello (only for a workspace with Limitr Network). */
 interface CloudNetworkOperator { url: string; key: string; label: string; roles: string[] }
@@ -108,6 +116,14 @@ export interface LimitrCloudInit {
 
     /** Validate the cloud policy once loaded (recommended and on by default)? */
     validate?: boolean;
+
+    /**
+     * A keyring (`stof-keyring-1:...`, Ex. process.env.LIMITR_KEYRING): the app's provider keys, sealed to the
+     * workspace's unlock keys in Limitr Cloud. Cloud sends the unlock keys over this connection and the engine opens
+     * the keyring with them, so the keys are the router's (and any Http::fetch's in the policy), each for its own
+     * hosts only. Revoking an unlock key in Cloud removes the keys it opened. See limitr.keyring().
+     */
+    keyring?: string;
 
     /**
      * Hosts the policy can reach over HTTP. Any public host by default (true), so capabilities can call the services
@@ -266,6 +282,117 @@ export class Limitr {
         } catch (error) {
             console.error(`Limitr Cloud's router catalog wasn't applied: ${error}`);
         }
+    }
+
+
+    /** The keyring this engine opens (limitr.keyring()), its unlock keys from the app and from Limitr Cloud. */
+    private _keyring?: string;
+    private _keyringUnlock: string[] = [];
+    private _cloudUnlock: string[] = [];
+    private _keyringNames: string[] = [];
+    /** Keys the keyring gave that are locked now, and why. */
+    private _keyringLocked: Map<string, string> = new Map();
+    /** Called after the keyring opens or closes (a router gives its own keys again, so they win). */
+    private _keyringListeners: Set<(doc: StofDoc) => void> = new Set();
+
+    /**
+     * Give this engine a keyring: many keys (Ex. one per model provider) sealed into one string, `stof-keyring-1:...`,
+     * with `stof keyring seal` (the stof CLI) or StofDoc.sealKeyring. Any one of the unlock keys it was sealed to opens
+     * it. The keys go to the engine's document the way a router's `keys` do: the router uses a key named for a
+     * provider (Ex. 'openai') for that provider, policy code uses any of them as `Keyring::secret(name)`, and each key
+     * goes only to the hosts sealed in with it. Neither your code nor the policy ever reads a key.
+     *
+     * Pass `unlock` (Ex. process.env.LIMITR_UNLOCK) to open it now: an error if none of them opens it. Without
+     * `unlock` on a Limitr Cloud engine, Cloud's unlock keys open it as they arrive, and revoking one in Cloud removes
+     * the keys again (a `keyring-locked` event). Returns the keys' names (never the keys).
+     */
+    async keyring(keyring: string, unlock?: string | string[]): Promise<string[]> {
+        if (typeof keyring !== 'string' || !keyring.startsWith('stof-keyring-')) {
+            throw new Error("Limitr: not a keyring (one starts with 'stof-keyring-'; make one with `stof keyring seal`)");
+        }
+        const local = unlock === undefined ? [] : Array.isArray(unlock) ? unlock : [unlock];
+        if (local.length === 0 && !this.ws) {
+            throw new Error('Limitr: no unlock key for the keyring (pass one, or connect to Limitr Cloud with Limitr.cloud())');
+        }
+        const asked = this.hasKeyring();
+        this._keyring = keyring;
+        this._keyringUnlock = local;
+        const names = await this.gate.run(async () => this.openKeyring(this.doc, local.length > 0));
+        // a Cloud engine that had no keyring at hello: ask Cloud for its unlock keys now
+        if (!asked && this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'keyring-unlock' }));
+        return names;
+    }
+
+    /** The names of the keys the keyring gave (none until it opens, and none once it's locked). */
+    keyringNames(): string[] {
+        return [...this._keyringNames];
+    }
+
+    /** Why the keyring's key `name` is locked (it was open, and isn't now), or undefined. */
+    keyringLocked(name: string): string | undefined {
+        return this._keyringLocked.get(name);
+    }
+
+    /** True once this engine has a keyring (limitr.keyring(), or Limitr.cloud's `keyring`). */
+    hasKeyring(): boolean {
+        return this._keyring !== undefined;
+    }
+
+    /** Remove the keyring and the keys it gave. */
+    async removeKeyring() {
+        this._keyring = undefined;
+        this._keyringUnlock = [];
+        await this.gate.run(async () => this.openKeyring(this.doc));
+    }
+
+    /** Listen for the keyring opening or closing (the router uses this). Returns a function that stops listening. */
+    onKeyring(listener: (doc: StofDoc) => void): () => void {
+        this._keyringListeners.add(listener);
+        return () => this._keyringListeners.delete(listener);
+    }
+
+    /**
+     * Open the keyring in `doc` with every unlock key there is (the app's, then Cloud's), and remove the keys it gave
+     * before that it no longer gives. `strict`: throw when it doesn't open. Emits `keyring-opened` with the names
+     * when it gives new ones, and `keyring-locked` with the names it lost (Ex. an unlock key revoked in Limitr Cloud).
+     */
+    protected openKeyring(doc: StofDoc = this.doc, strict: boolean = false): string[] {
+        const before = this._keyringNames;
+        const unlock = [...this._keyringUnlock, ...this._cloudUnlock];
+        let names: string[] = [];
+        let error: unknown;
+        if (this._keyring !== undefined && unlock.length > 0) {
+            try {
+                names = doc.keyring(this._keyring, unlock);
+            } catch (e) {
+                error = e;
+            }
+        }
+        for (const name of before) if (!names.includes(name)) doc.removeSecret(name);
+        this._keyringNames = names;
+        for (const listener of this._keyringListeners) {
+            try {
+                listener(doc);
+            } catch (e) {
+                console.error('Limitr: a keyring listener failed:', e);
+            }
+        }
+        const lost = before.filter((name) => !names.includes(name));
+        for (const name of names) this._keyringLocked.delete(name);
+        if (this._keyring === undefined) this._keyringLocked.clear();
+        if (lost.length > 0) {
+            const reason = this._keyring === undefined ? 'the keyring was removed'
+                : unlock.length === 0 ? 'no unlock key opens the keyring (Ex. revoked in Limitr Cloud)'
+                : `${error ?? 'the keyring no longer gives them'}`;
+            if (this._keyring !== undefined) for (const name of lost) this._keyringLocked.set(name, reason);
+            console.warn(`Limitr: the keyring's keys are locked (${lost.join(', ')}): ${reason}`);
+            this.emit('keyring-locked', { names: lost, reason });
+        }
+        if (names.some((name) => !before.includes(name))) {
+            this.emit('keyring-opened', { names });
+        }
+        if (error !== undefined && strict) throw error;
+        return names;
     }
 
 
@@ -1640,6 +1767,7 @@ export class Limitr {
         if (typeof options !== 'string' && options.httpHosts !== undefined) limitr.cloudHttpHosts = options.httpHosts;
         if (typeof options !== 'string' && options.maxExecutionTime !== undefined) limitr.setMaxExecutionTime(options.maxExecutionTime);
         if (typeof options !== 'string' && options.batchMs !== undefined) limitr.cloudBatchMs = Math.max(0, options.batchMs);
+        if (typeof options !== 'string' && options.keyring) limitr._keyring = options.keyring;
         const awaitInit = async () => {
             await new Promise<boolean>((resolve, reject) => {
                 const intervalMs = 50;
@@ -1691,7 +1819,7 @@ export class Limitr {
                 // A new connection starts with no subscriptions on the Cloud side: say who we are, which customers
                 // this engine holds, and catch up on policy changes published while we were away.
                 const customers = Object.keys(await limitr.customers() ?? {});
-                ws.send(JSON.stringify({ type: 'hello', sdk: LIMITR_SDK_VERSION, policy, customers, accepts: CLOUD_ACCEPTS, instance: limitr.cloudInstance }));
+                ws.send(JSON.stringify({ type: 'hello', sdk: LIMITR_SDK_VERSION, policy, customers, accepts: cloudAccepts(limitr), instance: limitr.cloudInstance }));
                 ws.send(JSON.stringify({ type: 'policy', id: policy, format: 'bstf' }));
                 return true;
             } catch {
@@ -1720,7 +1848,7 @@ export class Limitr {
         limitr.ws.onmessage = (m)=>limitr.cloudMessageReceived(m);
         await waitOpen;
 
-        limitr.ws.send(JSON.stringify({ type: 'hello', sdk: LIMITR_SDK_VERSION, policy, accepts: CLOUD_ACCEPTS, instance: limitr.cloudInstance }));
+        limitr.ws.send(JSON.stringify({ type: 'hello', sdk: LIMITR_SDK_VERSION, policy, accepts: cloudAccepts(limitr), instance: limitr.cloudInstance }));
         limitr.ws.send(JSON.stringify({ type: 'policy', id: policy, format: 'bstf' }));
         await awaitInit();
         if (validate) {
@@ -2038,6 +2166,10 @@ export class Limitr {
             this.wsSendDebounced(id, data, debounceMs);
         });
         for (const name of this.modules.keys()) this.loadModule(this.doc, name);
+        if (this._keyring !== undefined) {
+            this._keyringNames = [];   // a new document: the keyring's keys go in it
+            this.openKeyring(this.doc);
+        }
         if (this.eventHandlers.size > 0) {
             this.doc.lib('App', 'event_handler', (key: string, value: unknown) => this.emit(key, value));
         }
@@ -2134,6 +2266,11 @@ export class Limitr {
                     // router.catalog still goes over it); null clears it
                     this._routerCatalog = record.catalog ?? null;
                     if (this.modules.has('LimitrRouter')) await this.gate.run(async () => this.applyRouterCatalog(this.doc));
+                } else if (record.type === 'keyring-unlock') {
+                    // Limitr Cloud's unlock keys for this engine's keyring (all of them, each time): open it again,
+                    // so a revoked one stops opening it
+                    this._cloudUnlock = Array.isArray(record.keys) ? record.keys.filter((key: unknown) => typeof key === 'string') : [];
+                    await this.gate.run(async () => this.openKeyring(this.doc));
                 } else if (record.type === 'hello') {
                     // the server's reply: what it supports, and its Limitr Network operator for this workspace
                     this.cloudFeatures = new Set(Array.isArray(record.features) ? record.features : []);

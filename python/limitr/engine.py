@@ -56,7 +56,7 @@ CLOUD_OPERATOR = 'limitr'
 
 # This SDK's version, sent to Limitr Cloud when connecting so Cloud sends a policy this SDK can read (or refuses
 # clearly). Matches the package version.
-SDK_VERSION = '0.9.2'
+SDK_VERSION = '0.9.3'
 
 
 def _engine() -> bytes:
@@ -157,6 +157,13 @@ class Limitr:
         self._max_execution_time: Optional[float] = 5000
         self._cloud: Optional['CloudConnection'] = None
         self._network: Optional['LimitrNetwork'] = None
+        # the keyring this engine opens (keyring()), its unlock keys from the app and from Limitr Cloud
+        self._keyring: Optional[str] = None
+        self._keyring_unlock: List[str] = []
+        self._cloud_unlock: List[str] = []
+        self._keyring_names: List[str] = []
+        self._keyring_locked: Dict[str, str] = {}
+        self._keyring_listeners: List[Callable[[Doc], None]] = []
         self.deny_unconnected = True   # with Limitr Cloud: refuse calls while disconnected (see Limitr.cloud)
 
         self.doc.binary_import(_engine(), 'bstf')   # the compiled engine (src/spec)
@@ -237,6 +244,114 @@ class Limitr:
             self._router_catalog = record.get('catalog')
             if 'LimitrRouter' in self._modules:
                 self._apply_router_catalog()
+
+    # ------------------------------------------------------------------------------------------------------------
+    # Keyring
+    # ------------------------------------------------------------------------------------------------------------
+
+    def keyring(self, keyring: str, unlock: Union[str, List[str], None] = None) -> List[str]:
+        """
+        Give this engine a keyring: many keys (Ex. one per model provider) sealed into one string,
+        `stof-keyring-1:...`, with `stof keyring seal` (the stof CLI) or Doc.seal_keyring. Any one of the unlock keys
+        it was sealed to opens it. The keys go to the engine's document the way a router's `keys` do: the router uses
+        a key named for a provider (Ex. 'openai') for that provider, policy code uses any of them as
+        `Keyring::secret(name)`, and each key goes only to the hosts sealed in with it. Neither your code nor the
+        policy ever reads a key.
+
+        Pass `unlock` (Ex. os.environ['LIMITR_UNLOCK']) to open it now: ValueError if none of them opens it. Without
+        `unlock` on a Limitr Cloud engine, Cloud's unlock keys open it as they arrive, and revoking one in Cloud
+        removes the keys again (a `keyring-locked` event). Returns the keys' names (never the keys).
+        """
+        if not isinstance(keyring, str) or not keyring.startswith('stof-keyring-'):
+            raise ValueError("Limitr: not a keyring (one starts with 'stof-keyring-'; make one with `stof keyring seal`)")
+        local = [] if unlock is None else [unlock] if isinstance(unlock, str) else list(unlock)
+        if not local and self._cloud is None:
+            raise ValueError('Limitr: no unlock key for the keyring (pass one, or connect to Limitr Cloud with Limitr.cloud())')
+        asked = self.has_keyring()
+        self._keyring = keyring
+        self._keyring_unlock = local
+        with self._using():
+            names = self._open_keyring(strict=bool(local))
+        if not asked and self._cloud is not None and self._cloud.open.is_set():
+            # a Cloud engine that had no keyring at hello: ask Cloud for its unlock keys now
+            self._cloud.send_now(json.dumps({'type': 'keyring-unlock'}))
+        return names
+
+    def keyring_names(self) -> List[str]:
+        """The names of the keys the keyring gave (none until it opens, and none once it's locked)."""
+        return list(self._keyring_names)
+
+    def keyring_locked(self, name: str) -> Optional[str]:
+        """Why the keyring's key `name` is locked (it was open, and isn't now), or None."""
+        return self._keyring_locked.get(name)
+
+    def has_keyring(self) -> bool:
+        """True once this engine has a keyring (keyring(), or Limitr.cloud's `keyring`)."""
+        return self._keyring is not None
+
+    def remove_keyring(self) -> None:
+        """Remove the keyring and the keys it gave."""
+        self._keyring = None
+        self._keyring_unlock = []
+        with self._using():
+            self._open_keyring()
+
+    def on_keyring(self, listener: Callable[[Doc], None]) -> Callable[[], None]:
+        """Listen for the keyring opening or closing (the router uses this). Returns a function that stops it."""
+        self._keyring_listeners.append(listener)
+        return lambda: self._keyring_listeners.remove(listener) if listener in self._keyring_listeners else None
+
+    def _cloud_keyring_unlock(self, record: Dict[str, Any]) -> None:
+        """Limitr Cloud's unlock keys (all of them, each time): open the keyring again, so a revoked one stops it."""
+        keys = record.get('keys')
+        self._cloud_unlock = [key for key in keys if isinstance(key, str)] if isinstance(keys, list) else []
+        with self._using():
+            self._open_keyring()
+
+    def _open_keyring(self, doc: Optional[Doc] = None, strict: bool = False) -> List[str]:
+        """
+        Open the keyring in `doc` with every unlock key there is (the app's, then Cloud's), and remove the keys it gave
+        before that it no longer gives (in the lock). `strict`: raise when it doesn't open. Emits `keyring-opened` with
+        the names when it gives new ones, and `keyring-locked` with the names it lost (Ex. an unlock key revoked in Cloud).
+        """
+        doc = doc or self.doc
+        before = self._keyring_names
+        unlock = self._keyring_unlock + self._cloud_unlock
+        names: List[str] = []
+        error: Optional[Exception] = None
+        if self._keyring is not None and unlock:
+            try:
+                names = list(doc.keyring(self._keyring, unlock))
+            except Exception as e:   # noqa: BLE001 - locked below, raised when strict
+                error = e
+        for name in before:
+            if name not in names:
+                doc.remove_secret(name)
+        self._keyring_names = names
+        for listener in list(self._keyring_listeners):
+            try:
+                listener(doc)
+            except Exception:
+                log.exception('Limitr: a keyring listener failed')
+        lost = [name for name in before if name not in names]
+        for name in names:
+            self._keyring_locked.pop(name, None)
+        if self._keyring is None:
+            self._keyring_locked.clear()
+        if lost:
+            reason = ('the keyring was removed' if self._keyring is None
+                      else 'no unlock key opens the keyring (Ex. revoked in Limitr Cloud)' if not unlock
+                      else str(error) if error is not None else 'the keyring no longer gives them')
+            if self._keyring is not None:
+                for name in lost:
+                    self._keyring_locked[name] = reason
+            log.warning("Limitr: the keyring's keys are locked (%s): %s", ', '.join(lost), reason)
+            self._emit('keyring-locked', {'names': lost, 'reason': reason})
+        if any(name not in before for name in names):
+            self._emit('keyring-opened', {'names': names})
+        if error is not None and strict:
+            raise error
+        return names
 
     def module(self, name: str, data: bytes, setup: Optional[Callable[[Doc], None]] = None) -> None:
         """
@@ -927,7 +1042,8 @@ class Limitr:
     def cloud(cls, token: str, policy: str = 'active', ws_address: str = 'wss://api.limitr.dev',
               ticket_address: str = 'https://api.limitr.dev', connect_timeout: float = 5000,
               deny_unconnected: bool = True, validate: bool = True, http_hosts: Union[List[str], bool] = True,
-              max_execution_time: Optional[float] = 5000, batch_ms: float = 250) -> Optional['Limitr']:
+              max_execution_time: Optional[float] = 5000, batch_ms: float = 250,
+              keyring: Optional[str] = None) -> Optional['Limitr']:
         """
         A policy from Limitr Cloud, kept in step with it: Cloud sends the policy (and every update you publish),
         customers when a call needs them, and keeps their state, ledgers, and invoices. Every decision still runs here,
@@ -939,6 +1055,9 @@ class Limitr:
         - `http_hosts`: hosts the policy's Http::fetch can reach: any public host (True, the default), a list, or
           False for none.
         - `batch_ms`: how long to collect usage before sending it to Cloud together (0 sends each right away).
+        - `keyring`: a keyring (`stof-keyring-1:...`, Ex. os.environ['LIMITR_KEYRING']) of the app's provider keys,
+          sealed to the workspace's unlock keys in Limitr Cloud. Cloud sends the unlock keys over the connection and
+          the engine opens it with them; revoking one in Cloud removes the keys it opened. See keyring().
 
         Call `close()` when you're done, so batched usage is sent.
 
@@ -955,6 +1074,8 @@ class Limitr:
         limitr.deny_unconnected = deny_unconnected
         if max_execution_time != 5000:
             limitr.set_max_execution_time(max_execution_time)
+        if keyring:
+            limitr._keyring = keyring   # before hello, so Cloud sends its unlock keys
         limitr._cloud = CloudConnection(limitr, token, policy, ws_address, ticket_address, connect_timeout,
                                         http_hosts, batch_ms, SDK_VERSION)
         if not limitr._cloud.start():
@@ -1038,6 +1159,9 @@ class Limitr:
         self.doc.lib('CloudWS', 'send_debounced', send_debounced)
         for name in self._modules:
             self._load_module(name)
+        if self._keyring is not None:
+            self._keyring_names = []   # a new document: the keyring's keys go in it
+            self._open_keyring()
         self._register_handler()
 
     def _cloud_policy_source(self, record: Dict[str, Any]) -> None:

@@ -613,6 +613,11 @@ the catalog provider whose `hosts` include that host (the app's `hosts` first): 
 have (`unknown`). The router's own key for a provider goes only to that provider's hosts; elsewhere the request's own
 key is used, for that host only.
 
+Provider keys can also come from the engine's keyring (`limitr.keyring(keyring, unlock)`, or `Limitr.cloud`'s
+`keyring` with Limitr Cloud's unlock keys): a key named for a catalog provider is that provider's key, on the hosts it
+was sealed with, and the router's own `keys` win over it. Policy code uses any keyring key as `Keyring::secret(name)`
+(the same placeholder as `Http::secret(name)`); it never reads one.
+
 ## The router-call event
 
 Sent when each call is over (after `after` or `error`), as `router-call`:

@@ -4,14 +4,24 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
-## Unreleased
+## 0.9.3
 
-On Stof 0.14.8 (its `Time.start_of_period` fix for `monthly:last` and `monthly:29` to `31`): the TypeScript SDK
-depends on `@formata/stof` `^0.14.8` and the Python SDK on `stof>=0.14.8,<0.15`, and the engine is compiled with the
-stof CLI 0.17.8.
+On Stof 0.14.9 (0.14.8's `Time.start_of_period` fix for `monthly:last` and `monthly:29` to `31`, and 0.14.9's
+post-quantum `Age` keys and `Keyring` library): the TypeScript SDK depends on `@formata/stof` `^0.14.9` and the Python
+SDK on `stof>=0.14.9,<0.15`, and the engine is compiled with the stof CLI 0.17.9.
 
 ### Added
 
+- **Keyrings: one secret for every provider key** ([KEYRING.md](KEYRING.md)). `limitr.keyring(keyring, unlock)`
+  (Python `limitr.keyring(keyring, unlock)`) opens a keyring sealed with `stof keyring seal` (Stof 0.14.9's
+  post-quantum `Keyring`) and gives the engine its keys: the router uses a key named for a catalog provider as that
+  provider's (a router's own `keys` still win), and policy code uses any as `Keyring::secret(name)`. Each key goes only
+  to the hosts sealed with it, and neither the app's code nor the policy reads one. With Limitr Cloud,
+  `Limitr.cloud({ token, keyring })` (Python `keyring=`) asks Cloud for its unlock keys (`keyring` in hello's
+  `accepts`), Cloud sends them in `keyring-unlock` records, and the engine opens the keyring again on each one, so
+  revoking an unlock key in Cloud removes its keys. Events `keyring-opened` and `keyring-locked`; a router call that
+  needs a locked key fails with a `LimitrRouterError` of kind `auth` that says so. Also `keyringNames()`,
+  `keyringLocked(name)`, `hasKeyring()`, and `removeKeyring()` (snake_case in Python).
 - **Plans for customer types:** a plan's `types` (Ex. `['agent', 'vendor']`) lists the customer types it's for. A
   customer of another type can't be created on it or moved to it (`create_customer` returns null, `set_customer_plan`
   false, and the reason is logged), and a default plan with `types` is the default for those types only, so internal

@@ -36,7 +36,8 @@ import json
 import re
 import threading
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+import weakref
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 from pystof import StofError
@@ -144,6 +145,7 @@ class LimitrRouter:
         self.request_keys = request_keys
         self.timeout = timeout
         self._configured: List[int] = []   # ids of the documents this router gave its providers to
+        self._stop_keyring: Optional[Callable[[], None]] = None
 
     # ------------------------------------------------------------------------------------------------------------
     # Calls
@@ -350,7 +352,7 @@ class LimitrRouter:
             doc.secret(carried, key, [found['host']])
         origin = found['base'].split('/', 3)
         self._limitr.allow_network_host('/'.join(origin[:3]), doc)
-        return doc.call('LimitrRouter.target', [found['format'], found['base'], found['host'], list(self.keys), carried])
+        return doc.call('LimitrRouter.target', [found['format'], found['base'], found['host'], self._keyed(), carried])
 
     def ready(self) -> 'Doc':
         """
@@ -382,12 +384,39 @@ class LimitrRouter:
                     settings['adapter'] = 'host'
                     settings['host'] = name
                 doc.call('LimitrRouter.configure', [name, settings])
-            for provider, key in self.keys.items():
-                hosts = doc.call('LimitrRouter.hosts', [provider])
-                doc.secret(provider, key, hosts)
-                for host in hosts:
-                    limitr.allow_network_host(f'https://{host}', doc)
+            self._give_keys(doc)
+            if self._stop_keyring is None:
+                # the keyring opened or closed (Ex. Limitr Cloud revoked an unlock key): give this router's keys again
+                configured = self._configured
+                router = weakref.ref(self)
+
+                def changed(d: 'Doc') -> None:
+                    r = router()
+                    if r is not None and id(d) in configured:
+                        r._give_keys(d)
+                self._stop_keyring = limitr.on_keyring(changed)
         return doc
+
+    def _keyed(self) -> List[str]:
+        """The providers this router has keys for: its own `keys`, then the engine's keyring's."""
+        return list(dict.fromkeys(list(self.keys) + self._limitr.keyring_names()))
+
+    def _give_keys(self, doc: 'Doc') -> None:
+        """
+        Give the document this router's own keys (each for its provider's hosts, and winning over the keyring's), and
+        let the policy reach the hosts of the providers it has keys for.
+        """
+        limitr = self._limitr
+        for name in limitr.keyring_names():
+            if name in self.keys:
+                continue
+            for host in doc.call('LimitrRouter.hosts', [name]) or []:
+                limitr.allow_network_host(f'https://{host}', doc)
+        for provider, key in self.keys.items():
+            hosts = doc.call('LimitrRouter.hosts', [provider])
+            doc.secret(provider, key, hosts)
+            for host in hosts:
+                limitr.allow_network_host(f'https://{host}', doc)
 
     def _run(self, path: str, args: List[Any]) -> Any:
         """
@@ -398,10 +427,22 @@ class LimitrRouter:
         try:
             return doc.call(path, args, timeout=float('inf') if self.timeout is None else self.timeout)
         except StofError as error:
+            locked = self._locked_key(error)
+            if locked is not None:
+                raise locked from None
             value = getattr(error, 'value', None)
             if isinstance(value, dict) and 'kind' in value:
                 raise LimitrRouterError(value) from None
             raise
+
+    def _locked_key(self, error: Exception) -> Optional['LimitrRouterError']:
+        """A call that failed for want of a key the keyring gave and has locked since: an 'auth' error saying why."""
+        match = re.search(r"no key named '([^']+)'", str(error))
+        reason = self._limitr.keyring_locked(match.group(1)) if match else None
+        if reason is None:
+            return None
+        return LimitrRouterError({'kind': 'auth', 'retry': False,
+                                  'message': f"the keyring's '{match.group(1)}' key is locked: {reason}"})
 
 
 def _plain_answer(answer: Any) -> Any:

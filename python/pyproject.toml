@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "limitr"
-version = "0.9.2"
+version = "0.9.3"
 description = "Connect, control, and monetize AI in your app. An open-source AI router that knows your customers: budgets, rate limits, usage-based pricing, credits, and model fallback per customer, from one policy, inside your app."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "Formata, Inc.", email = "info@limitr.dev" }]
-dependencies = ["stof>=0.14.8,<0.15", "websockets>=13"]
+dependencies = ["stof>=0.14.9,<0.15", "websockets>=13"]
 keywords = ["ai-router", "llm-router", "ai-gateway", "anthropic", "openai", "usage-based-billing", "usage-based-pricing", "entitlements", "metering", "feature-flags", "rate-limiting", "llm", "ai-agents", "credits"]
 classifiers = [
     "Programming Language :: Python :: 3",

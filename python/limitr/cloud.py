@@ -150,7 +150,9 @@ class CloudConnection:
         except Exception as error:   # refused, timed out, or not a WebSocket
             log.debug('Limitr Cloud connection failed: %s', error)
             return False
-        hello: Dict[str, Any] = {'type': 'hello', 'sdk': self.sdk, 'policy': self.policy, 'accepts': CLOUD_ACCEPTS,
+        # 'keyring' when the engine has one: Cloud then sends its unlock keys (only to engines that ask)
+        accepts = CLOUD_ACCEPTS + (['keyring'] if self.limitr.has_keyring() else [])
+        hello: Dict[str, Any] = {'type': 'hello', 'sdk': self.sdk, 'policy': self.policy, 'accepts': accepts,
                                  'instance': self.instance}
         if self.init.is_set():
             # a new connection starts with no subscriptions on Cloud's side: the customers this engine holds
@@ -599,6 +601,8 @@ class CloudConnection:
             limitr._cloud_policy_source(record)
         elif kind == 'router-catalog':
             limitr._cloud_router_catalog(record)
+        elif kind == 'keyring-unlock':
+            limitr._cloud_keyring_unlock(record)
         elif kind in ('hello', 'network-operator'):
             self._received_now(data)
         elif kind == 'sdk-unsupported':

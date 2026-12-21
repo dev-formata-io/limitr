@@ -106,7 +106,7 @@ These meter nothing and show the current period (0 after a pending reset).
 |---|---|---|
 | `valid()` | bool | Schema-check the policy. Error in `<LimitrValidation>.error_message`. |
 | `plan(id, default = true)` | Plan | Plan ID or customer ID, falling back to the default plan. |
-| `plan_for(customer_id, default = true)` / `default_plan()` | Plan | |
+| `plan_for(customer_id, default = true)` / `default_plan(type = 'user')` | Plan | The default plan for a customer type: a default plan with `types` serves those types only. |
 | `set_plan(id, stof)` / `delete_plan(id)` | Plan / bool | Add or replace a plan from Stof. |
 | `plan_period(id)` / `plan_trial_period(id)` / `plan_sub_entitlement_name(id)` | | |
 | `set_notification(name, note)` | | `note` has `matches(type, event)` and `fire`, its own or from a type of its own (it's never cast). |

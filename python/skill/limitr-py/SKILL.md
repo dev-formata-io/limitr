@@ -273,7 +273,8 @@ limitr = Limitr.cloud(os.environ['LIMITR_TOKEN'])   # None if Cloud refuses the 
 - Cloud sends the active policy (and updates to it, live), and customers on demand. Everything else is the same API.
 - Keyword options: `policy` (an ID, or `'active'`), `connect_timeout` (ms, 5000), `deny_unconnected` (default True:
   refuse calls while disconnected, with the reason `unconnected`), `validate`, `http_hosts` (True: any public host),
-  `max_execution_time` (ms), `batch_ms` (250; 0 sends each update right away).
+  `max_execution_time` (ms), `batch_ms` (250; 0 sends each update right away), `keyring` (the app's provider keys as
+  one keyring, opened with the unlock keys Cloud sends; see the router's keys).
 - A customer not loaded locally is fetched from Cloud on first use (`add_cloud_customer`), with the customers its refs
   lead to, and `ensure_customer` creates it only when Cloud doesn't have it. `connected` says whether it's connected;
   it reconnects on its own.
@@ -352,6 +353,12 @@ client.messages.create(model='claude-sonnet-5-5', max_tokens=1024, messages=mess
   `timeout` (seconds, 600 by default). `router.catalog()` returns the catalog; local servers (Ollama, vLLM, LM Studio)
   need `limitr.doc.allow_private_network()`. A model of your own is a generator function in `providers` (`{'mine':
   mine}`, yielding text, usage and stop events), priced in the policy's `router.catalog`.
+- **Keyring (one secret for every key):** `limitr.keyring(os.environ['LIMITR_KEYRING'], os.environ['LIMITR_UNLOCK'])`
+  opens a keyring (`stof-keyring-1:...`, sealed with `stof keyring seal`) and returns its key names; then leave out
+  `keys`. A key named for a catalog provider is that provider's, only on the hosts sealed with it; policy code uses any
+  as `Keyring::secret(name)`. A wrong unlock key raises ValueError. With Limitr Cloud, `Limitr.cloud(token,
+  keyring=...)`: Cloud sends the unlock keys, and revoking them locks the keys (`keyring-locked` event;
+  `LimitrRouterError` of kind `auth`). `keyring_names()`, `keyring_locked(name)`, `remove_keyring()`.
 - **Calls side by side:** a call lets go of the engine while it waits on the provider, so one `Limitr` serves model
   calls from many threads at once, and a stream doesn't hold up the others. The async client runs engine calls on a
   worker thread, so the event loop keeps going.

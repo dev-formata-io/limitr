@@ -337,6 +337,9 @@ Errors the engine logs (Ex. a failing cost function) go to `console.error`.
 const limitr = await Limitr.cloud({ token: process.env.LIMITR_TOKEN! });
 ```
 
+- `keyring: process.env.LIMITR_KEYRING` gives it the app's provider keys as one keyring, opened with the unlock keys
+  Cloud sends (see Keys under the router).
+
 - Cloud sends the active policy (and updates to it), and customers on demand. Everything else is the same API.
 - Options: `policy` (an ID, or `'active'`), `connectTimeout` (5s), `denyUnconnected` (default true: deny `allow`
   while disconnected, to protect shared state), `validate`, `httpHosts`, `maxExecutionTime` (ms, default 5000),
@@ -433,6 +436,14 @@ await anthropic.messages.create({ model: 'claude-sonnet-5-5', max_tokens: 1024, 
   router key goes only to its provider's hosts (the catalog's, or `hosts: { openai: ['llm-proxy.internal'] }` for a
   proxy, which also prices that host's requests as OpenAI); anywhere else the request's own key is used, for that host
   only. `providers` sets a provider's settings over the catalog's for `chat` and `stream` (Ex. `{ ollama: { url } }`).
+- **Keyring (one secret for every key):** `await limitr.keyring(process.env.LIMITR_KEYRING!, process.env.LIMITR_UNLOCK!)`
+  opens a keyring (`stof-keyring-1:...`, sealed with `stof keyring seal`) and returns its key names; then leave out
+  `keys`. A key named for a catalog provider (`anthropic`, `openai`, ...) is that provider's, and each goes only to the
+  hosts sealed with it; policy code uses any as `Keyring::secret(name)`. A wrong unlock key throws. With Limitr Cloud,
+  `Limitr.cloud({ token, keyring })` and no unlock key: Cloud sends its unlock keys over the connection, and revoking
+  them locks the keys (`keyring-locked` event; a call needing one throws a `LimitrRouterError` of kind `auth`).
+  A router's own `keys` win over the keyring's. Never put a keyring's unlock key in a browser. See KEYRING.md in the
+  limitr repo.
 - **Providers:** the catalog (in the limitr skill's `references/router.md`) has the providers' URLs, hosts, and
   prices; `await router.catalog()` returns it. A provider or model it doesn't have goes in the policy's
   `router.catalog`; a model of your own is a function in `providers` (`{ mine: async function* (call) { yield

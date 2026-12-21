@@ -27,7 +27,9 @@ import { limitrRouter } from "./limitr.js";
 export interface LimitrRouterInit {
     /**
      * Provider keys by provider (Ex. { anthropic: process.env.ANTHROPIC_API_KEY }). The document uses them but never
-     * reads them, and each goes only to its provider's hosts. A key given here wins over one a request carries.
+     * reads them, and each goes only to its provider's hosts. A key given here wins over one a request carries, and
+     * over the engine's keyring's key with the same name. With a keyring (limitr.keyring(), or Limitr.cloud's
+     * `keyring`), leave this out: the keyring's key named for a provider is that provider's.
      */
     keys?: Record<string, string>;
 
@@ -538,7 +540,7 @@ export class LimitrRouter {
             doc.secret(carried, key, [url.host]);
         }
         this.limitr.allowNetworkHost(url.origin, doc);
-        const keyed = Object.keys(this.init.keys ?? {});
+        const keyed = this.keyed();
         return doc.sync_call('LimitrRouter.target', route.format, route.base, url.host, keyed, carried) as string;
     }
 
@@ -586,13 +588,45 @@ export class LimitrRouter {
                 }
                 doc.sync_call('LimitrRouter.configure', name, new Map<string, unknown>(Object.entries(settings)));
             }
-            for (const [provider, key] of Object.entries(this.init.keys ?? {})) {
-                const hosts = doc.sync_call('LimitrRouter.hosts', provider) as string[];
-                doc.secret(provider, key, hosts);
-                for (const host of hosts) this.limitr.allowNetworkHost(`https://${host}`, doc);
-            }
+            this.giveKeys(doc);
+            // the keyring opened or closed (Ex. Limitr Cloud revoked an unlock key): give this router's keys again
+            this.stopKeyring ??= this.limitr.onKeyring((changed) => {
+                if (this.configured.has(changed)) this.giveKeys(changed);
+            });
         }
         return doc;
+    }
+
+
+    private stopKeyring?: () => void;
+
+    /** A call that failed for want of a key the keyring gave and has locked since: an 'auth' error that says why. */
+    private lockedKey(error: unknown): LimitrRouterError | undefined {
+        const name = /no key named '([^']+)'/.exec(String(error instanceof Error ? error.message : error))?.[1];
+        const reason = name !== undefined ? this.limitr.keyringLocked(name) : undefined;
+        if (reason === undefined) return undefined;
+        return new LimitrRouterError({ kind: 'auth', retry: false, message: `the keyring's '${name}' key is locked: ${reason}` });
+    }
+
+    /** The providers this router has keys for: its own `keys`, then the engine's keyring's. */
+    private keyed(): string[] {
+        return [...new Set([...Object.keys(this.init.keys ?? {}), ...this.limitr.keyringNames()])];
+    }
+
+    /**
+     * Give the document this router's own keys (each for its provider's hosts, and winning over the keyring's), and
+     * let the policy reach the hosts of the providers it has keys for.
+     */
+    private giveKeys(doc: StofDoc) {
+        for (const name of this.limitr.keyringNames()) {
+            if (this.init.keys?.[name] != null) continue;
+            for (const host of doc.sync_call('LimitrRouter.hosts', name) as string[]) this.limitr.allowNetworkHost(`https://${host}`, doc);
+        }
+        for (const [provider, key] of Object.entries(this.init.keys ?? {})) {
+            const hosts = doc.sync_call('LimitrRouter.hosts', provider) as string[];
+            doc.secret(provider, key, hosts);
+            for (const host of hosts) this.limitr.allowNetworkHost(`https://${host}`, doc);
+        }
     }
 
 
@@ -602,7 +636,7 @@ export class LimitrRouter {
         try {
             return await doc.procCall(path, args, { timeout: this.timeout }).result;
         } catch (error) {
-            throw routerError(error);   // the AI package's error, as a LimitrRouterError
+            throw this.lockedKey(error) ?? routerError(error);   // the AI package's error, as a LimitrRouterError
         }
     }
 }

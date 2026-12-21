@@ -113,6 +113,11 @@ or usage from it.
 |---|---|---|
 | `router-call` | `customer`, `vendor`, `feature`, `provider`, `model`, `input` (counted), `exact`, `usage` (tokens by kind), `cost` (USD), `outcome` (`ok`, `refused`, `error`, `cancelled`), `ms`, `error` (`kind`, `message`) when it failed, and the bill: `bills` (each entitlement it metered: `customer`, `entitlement`, `credit`, `mode`, `value`, `cost`, `price`, `overage`, `billed`), `billed` (what it bills in all: overage past what's included, after grants), and `margin` (`billed` less `cost`). `run` when it's part of a `router.run` (or its meta names one). Prompt and answer text (`messages`, `system`, `text`) only with `router.content: true`. | Limitr Router, once per model call when it's over (`references/router.md`). |
 
+## Keyring events
+
+Sent by the SDK (not the policy) when the engine's keyring changes: `keyring-opened` (`names`, the keys now open) and
+`keyring-locked` (`names`, `reason`) when keys that were open are locked (Ex. Limitr Cloud revoked the unlock keys).
+
 ## Which event to use
 
 - **Bill usage:** `meter-overage` (`overage_price` is what to charge in runes, after grants), or read meters at

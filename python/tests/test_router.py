@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from limitr import Limitr, LimitrRouterError
+from pystof import Doc
 
 try:
     import anthropic
@@ -361,6 +362,99 @@ def test_the_routers_own_key_goes_only_to_its_providers_hosts():
     assert events[1]['provider'] != 'openai', 'and is priced as a model the catalog does not have'
     mine.close()
     elsewhere.close()
+
+
+def test_a_keyrings_keys_are_the_routers_opened_with_the_apps_unlock_key_each_only_for_its_sealed_hosts():
+    api = FakeAPI()
+    policy, router, _ = setup(OPEN, ['acme'], customer='acme', providers={'anthropic': {'url': api.url}},
+                              hosts={'anthropic': [api.host]})
+    unlock = Doc.unlock_key()
+    keyring = Doc.seal_keyring([Doc.unlock_public(unlock)], {
+        'anthropic': {'key': 'sk-keyring', 'hosts': [api.host]},
+        'openai': {'key': 'sk-elsewhere', 'hosts': ['api.openai.com']},
+    })
+    assert sorted(policy.keyring(keyring, unlock)) == ['anthropic', 'openai']
+    request = {'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]}
+    assert router.chat(request)['text'] == 'Hello there'
+    assert api.requests[0]['key'] == 'sk-keyring', "the keyring's key went to its provider"
+    with pytest.raises(ValueError):
+        policy.keyring(keyring, Doc.unlock_key())   # an unlock key it was not sealed to
+    assert policy.keyring_names() == [], 'and nothing is left open'
+    with pytest.raises(LimitrRouterError) as raised:
+        router.chat(request)
+    assert raised.value.kind == 'auth' and "keyring's 'anthropic' key is locked" in str(raised.value), 'a call says why'
+    assert sorted(policy.keyring(keyring, unlock)) == ['anthropic', 'openai']
+    router.chat(request)
+    assert api.requests[-1]['key'] == 'sk-keyring', 'open again'
+    api.close()
+
+
+@needs_sdks
+def test_a_keyrings_key_goes_through_the_sdk_but_never_to_a_host_it_was_not_sealed_for():
+    api = FakeAPI()
+    policy, router, _ = setup(OPEN, ['acme'], hosts={'anthropic': [api.host], 'openai': [api.host]})
+    unlock = Doc.unlock_key()
+    policy.keyring(Doc.seal_keyring([Doc.unlock_public(unlock)], {
+        'anthropic': {'key': 'sk-keyring', 'hosts': [api.host]},
+        'openai': {'key': 'sk-elsewhere', 'hosts': ['api.openai.com']},
+    }), unlock)
+    call('anthropic', api.url, router, 'claude-sonnet-5-5')
+    assert api.requests[0]['key'] == 'sk-keyring', "the keyring's key, over the request's own"
+    call('openai', f'{api.url}/v1', router, 'gpt-6.2-sol')
+    assert api.requests[1]['key'] != 'sk-elsewhere', 'a key never goes to a host it was not sealed for'
+    api.close()
+
+
+def test_a_keyring_that_drops_a_key_locks_just_that_one_and_removing_the_keyring_removes_them_all():
+    api = FakeAPI()
+    policy, router, _ = setup(OPEN, ['acme'], customer='acme',
+                              providers={'anthropic': {'url': api.url}, 'openai': {'url': f'{api.url}/v1'}},
+                              hosts={'anthropic': [api.host], 'openai': [api.host]})
+    unlock = Doc.unlock_key()
+    both = {'anthropic': {'key': 'sk-a', 'hosts': [api.host]}, 'openai': {'key': 'sk-o', 'hosts': [api.host]}}
+    seen = []
+    policy.add_handler('keyring', lambda name, value: seen.append((name, value['names'])) if name.startswith('keyring') else None)
+    policy.keyring(Doc.seal_keyring([Doc.unlock_public(unlock)], both), unlock)
+    assert policy.keyring(Doc.seal_keyring([Doc.unlock_public(unlock)], {'anthropic': both['anthropic']}), unlock) == ['anthropic']
+    assert seen[-1] == ('keyring-locked', ['openai']), 'the key it no longer gives is locked'
+    with pytest.raises(LimitrRouterError) as raised:
+        router.chat({'model': 'openai/gpt-6.2-sol', 'messages': [{'role': 'user', 'content': 'Hi'}]})
+    assert raised.value.kind == 'auth'
+    router.chat({'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]})
+    assert api.requests[-1]['key'] == 'sk-a', 'the one it still gives works'
+    policy.remove_keyring()
+    assert (policy.keyring_names(), policy.has_keyring(), policy.keyring_locked('openai')) == ([], False, None)
+    assert seen[-1] == ('keyring-locked', ['anthropic'])
+    api.close()
+
+
+def test_policy_code_uses_a_keyring_key_in_its_own_requests_only_on_the_keys_hosts():
+    api, other = FakeAPI(), FakeAPI()
+    policy = Limitr(OPEN[:OPEN.rindex('}')] + """
+        async fn search(url: str) -> int { (await Http::fetch(url, 'post', '{}', bearer = Keyring::secret('search'))).get('status') }
+    }""")
+    policy.doc.allow_private_network()
+    policy.doc.allow_http_hosts([api.host, other.host])
+    unlock = Doc.unlock_key()
+    policy.keyring(Doc.seal_keyring([Doc.unlock_public(unlock)], {'search': {'key': 'sk-search', 'hosts': [api.host]}}), unlock)
+    policy.doc_call('policy.search', f'{api.url}/search')
+    assert api.requests[-1]['key'] == 'sk-search'
+    with pytest.raises(Exception):
+        policy.doc_call('policy.search', f'{other.url}/search')
+    assert other.requests == [], 'a request carrying it to another host is never sent'
+    api.close()
+    other.close()
+
+
+def test_a_routers_own_key_wins_over_the_keyrings_key_with_the_same_name():
+    api = FakeAPI()
+    policy, router, _ = setup(OPEN, ['acme'], customer='acme', keys={'anthropic': 'sk-router'},
+                              providers={'anthropic': {'url': api.url}}, hosts={'anthropic': [api.host]})
+    unlock = Doc.unlock_key()
+    policy.keyring(Doc.seal_keyring([Doc.unlock_public(unlock)], {'anthropic': {'key': 'sk-keyring', 'hosts': [api.host]}}), unlock)
+    router.chat({'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': 'Hi'}]})
+    assert api.requests[0]['key'] == 'sk-router'
+    api.close()
 
 
 @needs_sdks
