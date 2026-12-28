@@ -18,6 +18,7 @@ Limitr policy: {
                                 // 'reported': price it at what its provider says it cost (Ex. OpenRouter)
         unknown_prices: null    // USD per million tokens: { input, output, cache_read?, cache_write? }
         content: false          // put the request and answer text on router-call events
+        off: null               // models and providers turned off: ['openai', 'anthropic/claude-opus-5-5']
         catalog: null           // catalog entries over the bundled ones (same shape, below)
 
         // what a call is metered in, and on which entitlements (each: a name, a list, by model, or a function)
@@ -264,7 +265,13 @@ router: {
   proxy stays the proxy); a tier on another provider is sent to that provider with the router's key for it, and the
   answer comes back in the SDK's format.
 - **Reported:** the call is priced, held, settled, and reported as the model it ran on; `call.fell_back_from` (and the
-  event's `fell_back_from`) is the 'provider/model' it asked for, when it moved.
+  event's `fell_back_from`) is the 'provider/model' it asked for, when it moved, and `fell_back_because` says why:
+  `off` (turned off, below), `unpriced` (the catalog can't price it), or the first refusal of a tier before it (Ex.
+  its budget), else `limit`.
+- **Turned off (`off`):** a kill switch for an outage or a bad model. `off: ['openai']` turns off a whole provider,
+  `off: ['anthropic/claude-opus-5-5']` one model. A call asking for one runs on the next model in its `models` that's
+  on (`fell_back_because: 'off'`), and is refused when there's none (or it isn't in a `models` list). An error never
+  falls back to a model that's off. It's a policy field, so it changes live with the policy (Limitr Cloud pushes it).
 - **Building on it:** `choose_model(call)` runs the passes; it calls `tiers_for(call)` (the list for the call, or
   null when it isn't routed), `use_model(call, model, max_tokens)` (moves the call to a model: the request's model and
   `max_tokens`, the catalog entry, the vendor, the input count) and `hold_spend(call)` (tokens then budget, giving the
@@ -340,6 +347,7 @@ Each hook gets the call:
 | `outcome` | after/error | `ok`, `refused`, `error`, or `cancelled` (a stream stopped early). |
 | `tags` | before | The request's meta `tags`, else null. |
 | `fell_back_from` | before | The 'provider/model' the call asked for, when `models` moved it to another (else null). |
+| `fell_back_because` | before | Why it moved: `off`, `unpriced`, the first tier's refusal, or `limit` (else null). |
 
 Functions:
 
@@ -633,7 +641,7 @@ Sent when each call is over (after `after` or `error`), as `router-call`:
 
 A refused call bills nothing (its requests are held, not counted, until it's sent). A vendor's lines (`customer_type:
 'vendor'`) are in `bills` but not in `billed`: they're your usage with the provider. A call in a `router.run` (or with
-a meta `run`) adds `run`. A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
+a meta `run`) adds `run`. A failed or refused call adds `error` (`kind`, `message`); a call `models` moved adds `fell_back_from` and `fell_back_because`; a call with meta `tags` adds `tags`. With `router.content: true`, it also carries `messages`,
 `system`, and the answer's `text`; it never does otherwise. Handle it like any event (`#[router-call]` in the policy,
 or the SDK's handler). The hooks' own engine calls send their usual meter events.
 

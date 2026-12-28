@@ -4,6 +4,19 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.9.4
+
+On the same Stof (0.14.9) and stof CLI (0.17.9) as 0.9.3.
+
+### Added
+
+- Router `off`: models and providers turned off (`['openai']`, `['anthropic/claude-opus-5-5']`), a kill switch that
+  changes live with the policy. A call asking for one runs on the next model in its `models` that's on, else it's
+  refused; a provider's failure never falls back to one.
+- `router-call` events (and `RouterCall`) carry `fell_back_because` next to `fell_back_from`: `off`, `unpriced`, the
+  refusal of the first tier that didn't fit (Ex. its budget), or `limit`.
+- Catalog: Claude Opus 5.6 and Sonnet 5.6 (Anthropic's pricing and models pages, checked 2026-12-28).
+
 ## 0.9.3
 
 On Stof 0.14.9 (0.14.8's `Time.start_of_period` fix for `monthly:last` and `monthly:29` to `31`, and 0.14.9's

@@ -44,6 +44,10 @@ RouterCall: {
     map error: null
     /// The model the call asked for, when the router's `models` moved it to another (a cheaper tier that fit).
     str fell_back_from: null
+    /// Why it moved: 'off' (the model asked for is turned off, see the router's `off`), 'unpriced' (the catalog can't
+    /// price it), 'limit' (it didn't fit, without a refusal to say why), or the refusal of the first tier that didn't fit
+    /// (Ex. its budget).
+    str fell_back_because: null
     /// The request's meta `tags` (strings), put on its event as they are: for grouping calls in analytics.
     list tags: null
     str outcome: 'pending'
@@ -187,6 +191,7 @@ RouterCall: {
         out.insert('billed', Num::round(billed, 9));
         out.insert('margin', Num::round(billed - (self.cost ?? 0), 9));
         if (self.fell_back_from != null) out.insert('fell_back_from', self.fell_back_from);
+        if (self.fell_back_because != null) out.insert('fell_back_because', self.fell_back_because);
         if (self.tags != null) out.insert('tags', <Ai>.plain(self.tags));
         const run = self.request?.meta?.get('run');
         if (run != null) out.insert('run', run as str);   // a run's calls, or a workflow's (the meta's `run`)

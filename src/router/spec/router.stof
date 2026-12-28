@@ -93,6 +93,11 @@ Router: {
     obj vendor: null
     /// Put the request and answer text on `router-call` events. Off by default: the router keeps nothing.
     bool! content: false
+    /// Models and providers turned off: 'provider' (all its models) or 'provider/model'. A call for one runs on the
+    /// next model in its `models` that's on (its event says `fell_back_because: 'off'`), and is refused without one;
+    /// a provider's failure never falls back to one. A kill switch for an outage or a bad model, changed live with the
+    /// policy (Limitr Cloud pushes it to every engine).
+    list off: null
     /// Catalog entries over the bundled catalog, in its shape (`providers.<name>.models.<id>`).
     obj catalog: null
 
@@ -314,6 +319,15 @@ Router: {
             for (const model in models) {
                 if (typeof model != 'str' || !(model as str).contains('/')) {
                     return <LimitrValidation>.error(`The router's models must name each as 'provider/model': ${model}`);
+                }
+            }
+        }
+        const off = router.off;
+        if (off != null) {
+            if (typeof off != 'list') return <LimitrValidation>.error("The router's off must be a list of 'provider' or 'provider/model' names");
+            for (const name in off) {
+                if (typeof name != 'str' || (name as str).len() < 1) {
+                    return <LimitrValidation>.error(`The router's off must name each as 'provider' or 'provider/model': ${name}`);
                 }
             }
         }
@@ -729,7 +743,8 @@ Router: {
         }
         if (typeof meta == 'map' && meta.get('tags') != null) call.tags = copy(meta.get('tags'));
 
-        const unpriced = self.price_entry(call);
+        let unpriced = self.price_entry(call);
+        if (unpriced != null && self.turned_off(call.provider, call.model) != null && self.around_off(call)) unpriced = null;
         if (unpriced != null) {
             call.outcome = 'refused';
             return unpriced;
@@ -785,6 +800,8 @@ Router: {
     /// Find the catalog entry `call` is priced at (for its provider and model): null, or why the call is refused (a
     /// model the catalog doesn't have, when unknown models are refused).
     fn price_entry(call: obj!) -> str {
+        const off = self.turned_off(call.provider, call.model);
+        if (off != null) return off;
         call.entry = self.model(call.provider, call.model);
         if (call.entry != null) return null;
         const reported = self.reports_cost(call.provider);
@@ -916,6 +933,7 @@ Router: {
         const asked_max = call.request.max_tokens;
         const came = <Router>.provider_of(call.request.model);
         let refusal = null;
+        let why = null; // why a tier before the one it runs on didn't take it (the event's fell_back_because)
         // whole within what soft limits include, then whole past them (overage), then trimmed to what hard limits allow
         const overage = self.overage == 'last' ? tiers.reversed() : tiers;
         for (const pass in [[true, true], [true, false], [false, false]]) {
@@ -924,16 +942,24 @@ Router: {
             // past what soft limits include: only different from the first pass when a soft limit took part
             if (whole && !included && call.data.get('included_seen') != true) continue;
             for (const tier in (whole && !included ? overage : tiers)) {
-                if ((await self.use_model(call, self.on_provider(came, tier), asked_max)) != null) continue; // unpriced
+                const unusable = await self.use_model(call, self.on_provider(came, tier), asked_max);
+                if (unusable != null) { // unpriced, or turned off
+                    if (why == null) why = self.turned_off(call.provider, call.model) != null ? 'off' : 'unpriced';
+                    continue;
+                }
                 if (whole) call.data.insert('whole', true);
                 if (included) call.data.insert('included', true);
                 const refused = self.hold_spend(call);
                 call.data.remove('whole');
                 call.data.remove('included');
                 if (refused == null) {
-                    if (`${call.provider}/${call.model}` != asked) call.fell_back_from = asked;
+                    if (`${call.provider}/${call.model}` != asked) {
+                        call.fell_back_from = call.fell_back_from ?? asked;
+                        call.fell_back_because = call.fell_back_because ?? why ?? 'limit';
+                    }
                     return null;
                 }
+                if (why == null) why = typeof refused == 'str' ? refused as str : 'limit';
                 if (!whole && refusal == null) refusal = refused;
             }
         }
@@ -1096,8 +1122,58 @@ Router: {
         if (start < 0 && own == null) return null;
         if (start + 1 >= listed.len()) return null;
         const after = [];
-        for (let i = start + 1; i < listed.len(); i += 1) after.push_back(self.on_provider(came, listed[i] as str));
-        after
+        for (let i = start + 1; i < listed.len(); i += 1) {
+            const tier = self.on_provider(came, listed[i] as str);
+            if (!self.is_off(tier)) after.push_back(tier);
+        }
+        after.len() > 0 ? after : null
+    }
+
+    /// Why the model `model` on `provider` (catalog names) can't take calls because the policy turned it off (see
+    /// `off`), or null.
+    fn turned_off(provider: str, model: str) -> str {
+        const off = self.off;
+        if (off == null || off.len() < 1) return null;
+        const full = `${provider}/${model}`;
+        for (const name in off) {
+            if (name == provider) return `the provider '${provider}' is turned off in the policy (router.off)`;
+            if (name == full) return `the model '${full}' is turned off in the policy (router.off)`;
+        }
+        null
+    }
+
+    /// Whether the policy turned off a model named 'provider/model' (as an Ai provider names it).
+    fn is_off(model: str) -> bool {
+        if (self.off == null || self.off.len() < 1) return false;
+        const (provider, name) = self.ai.resolve(model);
+        self.turned_off(provider.get('catalog') ?? provider.name, name) != null
+    }
+
+    /// A call asking for a model that's turned off: moved to the next model in its `models` that's on and priced
+    /// (true), or false when there's none (so it's refused). Its event says `fell_back_from` and `fell_back_because:
+    /// 'off'`.
+    fn around_off(call: obj) -> bool {
+        const tiers = self.tiers_for(call);
+        if (tiers == null) return false;
+        const asked = `${call.provider}/${call.model}`;
+        const came = <Router>.provider_of(call.request.model);
+        for (const tier in tiers) {
+            const model = self.on_provider(came, tier as str);
+            const (provider, name) = self.ai.resolve(model);
+            call.provider = provider.get('catalog') ?? provider.name;
+            call.model = name;
+            if (self.price_entry(call) == null) {
+                call.request.model = model;
+                call.fell_back_from = asked;
+                call.fell_back_because = 'off';
+                return true;
+            }
+        }
+        const (provider, name) = self.ai.resolve(asked);
+        call.provider = provider.get('catalog') ?? provider.name;
+        call.model = name;
+        self.price_entry(call);
+        false
     }
 
     /// After the call: its time is metered, the token and cost holds settle at what the call used, and its parallel

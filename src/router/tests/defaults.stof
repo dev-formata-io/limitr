@@ -985,11 +985,45 @@ async fn models_fall_to_the_next_tier_that_fits_whole() {
     event = <TestRouting>.events(self, 'tier_1')[1];
     assert_eq(event.get('model'), 'claude-sonnet-5-5', "60 more of Opus wouldn't fit what's left of its budget whole");
     assert_eq(event.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    const because = event.get('fell_back_because') as str;
+    assert(because != null && because != 'off' && because != 'unpriced', `why it moved: Opus's budget (${because})`);
     assert_eq(Num::round(event.get('cost'), 9), Num::round((10 * 2 + 5 * 10) / 1_000_000.0, 9), 'priced as Sonnet');
     assert_eq(<TestRouting>.sent(policy)[1].get('max_tokens'), 60, 'whole on Sonnet');
     assert_eq(<TestRouting>.sent(policy)[1].get('model'), 'claude-sonnet-5-5', 'and sent to Sonnet');
     assert(policy.value('tier_1', 'spend') > 0, "Sonnet's call is on Sonnet's budget");
     assert_eq(policy.held('tier_1', 'opus_spend'), 0, 'and nothing stayed held on Opus');
+}
+
+#[test]
+/// A model turned off (`off`) takes no calls: one asking for it runs on the next model in `models` that's on, its
+/// event saying why; a whole provider off, or a model with no tier after it, refuses; a provider's failure never falls
+/// back to one; and turning it back on is a field change.
+async fn models_turned_off_move_or_refuse() {
+    using policy = <TestRouting>.policy(self.Tiered, ['off_1'], [self.reply, self.reply, self.reply]);
+    policy.router.off = ['anthropic/claude-opus-5-5'];
+    await policy.router.chat(self.tier_request('off_1', 'anthropic/claude-opus-5-5', 10));
+    let event = <TestRouting>.events(self, 'off_1')[0];
+    assert_eq(event.get('model'), 'claude-sonnet-5-5', 'Opus is off: the call runs on Sonnet');
+    assert_eq(event.get('fell_back_from'), 'anthropic/claude-opus-5-5');
+    assert_eq(event.get('fell_back_because'), 'off');
+    assert_eq(<TestRouting>.sent(policy)[0].get('model'), 'claude-sonnet-5-5');
+    assert_eq(policy.router.fallback_after('anthropic/claude-opus-5-5'), ['anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5']);
+    assert_null(policy.router.fallback_after('anthropic/claude-sonnet-5-5', null, ['anthropic/claude-sonnet-5-5', 'anthropic/claude-opus-5-5']), 'no failing over to a model that is off');
+
+    policy.router.off = ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5'];
+    await policy.router.chat(self.tier_request('off_1', 'anthropic/claude-sonnet-5-5', 10));
+    event = <TestRouting>.events(self, 'off_1')[1];
+    assert_eq(event.get('model'), 'claude-haiku-5-5', 'past every tier that is off');
+    assert_eq(event.get('fell_back_because'), 'off');
+
+    policy.router.off = ['anthropic'];
+    const error = await self.refused(policy, self.tier_request('off_1', 'anthropic/claude-haiku-5-5', 10));
+    assert((error.get('message') as str).contains('turned off'), 'the whole provider is off');
+    assert_eq(<TestRouting>.sent(policy).len(), 2, 'nothing sent');
+
+    policy.router.off = null;
+    await policy.router.chat(self.tier_request('off_1', 'anthropic/claude-opus-5-5', 10));
+    assert_eq(<TestRouting>.sent(policy)[2].get('model'), 'claude-opus-5-5', 'back on');
 }
 
 #[test]
