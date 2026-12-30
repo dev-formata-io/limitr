@@ -8,7 +8,7 @@ Limitr repo. `!` marks a field that can't be null. Number fields typed `float | 
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `version` | ver | engine version | Set by the engine (0.9.4). |
+| `version` | ver | engine version | Set by the engine (0.9.5). |
 | `credits` | obj | `{}` | Credit name -> `Credit`. |
 | `plans` | obj | `{}` | Plan name -> `Plan`. |
 | `rules` | obj | `{}` | Rule name -> `Rule`: changes on top of a plan for the customers that have them. |
@@ -122,7 +122,8 @@ for live rates. Any pair can be a limit's or topup's credit without a `credits` 
 ## Rule
 
 A named set of changes on top of a plan, for the customers that have it (`Customer.rules`). The same shapes a
-customer's own changes have. No customers or dates of its own: whoever assigns it decides who and when.
+customer's own changes have. No customers or dates of its own: whoever applies it decides who and when
+(`apply_customer_rule`, `set_customer_rules`, a notification's `apply`, or Limitr Cloud's segments and contracts).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -133,6 +134,9 @@ customer's own changes have. No customers or dates of its own: whoever assigns i
 | `taken` | obj | null | Entitlement -> `{}` (as `take_entitlement`). No `expires_on`. |
 | `overrides` | obj | null | Entitlement -> `Limit` in place of the plan's. No `override_expires_on`. |
 | `caps` | obj | null | Cap name -> `Cap`. Each customer keeps its own usage as `rule:<rule>:<cap>` in `caps`. No `expires_on`. |
+| `duration` | ms | null | How long it lasts for each customer, from when it starts for them (Ex. `90days`). Null: until it's removed. |
+| `on_start` | obj | null | Credits when it starts: name -> `{ credit, value }`. Positive: a grant, with a `Topup`'s options (Ex. `expires_after`; one that `resets` refills while the customer has the rule, and goes when it ends), given once per customer. Negative: takes that much of the balance in that credit, never below zero, each time. No `price`. |
+| `on_end` | obj | null | The same when it ends (its time is up, or it's removed). No resets. |
 | `prices` | obj | null | `'credit:<name>'` or `'topup:<name>'` -> price override, for Limitr Cloud's invoices (the engine doesn't read it). |
 
 ## Entitlement
@@ -295,6 +299,20 @@ notifications: {
 
 `fire` may be async. Without `fire`, a match sends the event again under the notification's name (Ex.
 `low_balance`), which hosts can subscribe to.
+
+`apply` (str, optional) names a rule to apply to the event's customer, for the rule's `duration` (required), with or
+without a `fire`. Matching again while the customer has it doesn't make it longer, and if it's removed early it isn't
+applied again until it would have ended.
+
+```stof
+rules: { restricted: { duration: 1day, taken: { opus: {} } } }
+notifications: {
+    burst: {
+        apply: 'restricted'
+        fn matches(type: str, event: obj) -> bool { type == 'meter-changed' && event.entitlement == 'chat' && event.meter.value > 500 }
+    }
+}
+```
 
 ## Capability
 

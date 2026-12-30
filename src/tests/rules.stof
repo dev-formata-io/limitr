@@ -354,3 +354,340 @@ Limitr TestRulesPolicy: {
         assert_eq(policy.customer('rules_update').rules, ['r']);
     }
 }
+
+
+//
+// Rules that start and end: applied for a time (apply_customer_rule()), by a notification's `apply`, with the
+// credits a rule gives or takes when it starts (on_start) and ends (on_end).
+//
+Limitr TestRuleTimesPolicy: {
+    credits: {
+        req: { label: 'Request' }
+        coin: { label: 'Coin' }
+    }
+
+    plans: {
+        free: {
+            default: true
+            entitlements: {
+                api: { limit: { credit: 'req', mode: 'hard', value: 20 } }
+                pay: { limit: { credit: 'coin', mode: 'hard', value: 0 } }
+                opus: {}
+            }
+            topups: {
+                pack: { credit: 'coin', value: 10 }
+                gift: { credit: 'req', value: 6, included: true }
+            }
+        }
+    }
+
+    rules: {
+        restricted: {
+            duration: 1day
+            taken: { opus: {} }
+            overrides: { api: { credit: 'req', mode: 'hard', value: 5, grants_apply: false } }
+            caps: { calls: { credit: 'req', value: 100, exchangeable: false } }
+        }
+        promo: {
+            on_start: { welcome: { credit: 'coin', value: 50 } }
+            on_end: { bye: { credit: 'coin', value: 5 } }
+        }
+        clawback: {
+            on_start: { back: { credit: 'coin', value: -8 } }
+            on_end: { rest: { credit: 'coin', value: -100 } }
+        }
+        gift_back: { on_start: { all: { credit: 'req', value: -100 } } }
+        monthly: { on_start: { refill: { credit: 'coin', value: 30, resets: true, reset_sch: 'monthly:1' } } }
+    }
+
+    notifications: {
+        burst: {
+            apply: 'restricted'
+            fn matches(type: str, event: obj) -> bool {
+                type == 'meter-changed' && event.entitlement == 'api' && event.customer.id.starts_with('rt_burst') && event.meter.value >= 3
+            }
+            fn fire(event: obj) {}
+        }
+    }
+
+    // move a rule's end time into the past, as if its time had gone by
+    fn time_passes(id: str, rule: str) {
+        self.customer(id).rule_state.get(rule).ends = Time::now() - 1ms;
+    }
+
+    // customer id -> 'started:<rule>:<reason>' and 'ended:<rule>:<why>' in order
+    map log: map();
+
+    fn note(id: str, line: str) {
+        const lines = self.log.get(id) ?? [];
+        lines.push_back(line);
+        self.log.insert(id, lines);
+    }
+
+    #[customer-rule-started]
+    fn on_started(event: obj) {
+        if (event.customer.parent().parent() != self) return;
+        self.note(event.customer.id, `started:${event.rule}:${event.reason}`);
+    }
+
+    #[customer-rule-ended]
+    fn on_ended(event: obj) {
+        if (event.customer.parent().parent() != self) return;
+        self.note(event.customer.id, `ended:${event.rule}:${event.why}`);
+    }
+
+
+    #[test]
+    fn test_rule_times_policy_valid() {
+        assert(self.valid());
+    }
+
+
+    #[test]
+    /**
+     * A rule applied for a time stops by itself: its takes, limits, and caps go, and its events say when and why.
+     */
+    fn test_rule_ends_by_itself() {
+        const id = 'rt_ends';
+        self.create_customer(id, 'free');
+        assert(self.apply_customer_rule(id, 'restricted', Time::now() + 1hr, 'Review'));
+        assert_eq(self.limit(id, 'api', false), 5);
+        assert_not(self.check(id, 'opus'));
+        assert_eq(self.customer(id).rule_state.restricted.reason, 'Review');
+        assert(self.customer_cap(id, 'rule:restricted:calls') != null);
+        self.time_passes(id, 'restricted');
+        assert(self.features(id).contains('opus'));
+        assert_eq(self.limit(id, 'api', false), 20);
+        assert(self.check(id, 'opus'));
+        assert_null(self.customer(id).rules);
+        assert_null(self.customer_cap(id, 'rule:restricted:calls'));
+        assert_eq(self.log.get(id), ['started:restricted:Review', 'ended:restricted:expired']);
+
+        assert_not(self.apply_customer_rule(id, 'nope'));
+        assert_not(self.apply_customer_rule('rt_nobody', 'promo'));
+        assert_not(self.apply_customer_rule(id, 'promo', Time::now() - 1ms));
+    }
+
+
+    #[test]
+    /**
+     * A rule a customer already had, that nothing started (Ex. from before 0.9.5), starts when it's set or applied
+     * again, or a notification applies it: its end time and credits, once.
+     */
+    fn test_rule_from_before_starts() {
+        for (const id in ['rt_before_set', 'rt_before_apply']) {
+            self.create_customer(id, 'free');
+            self.customer(id).rules = ['restricted', 'promo'];
+            assert(self.check(id, 'api', 5));
+            assert_null(self.customer(id).rule_state);
+        }
+        for (const _ in 2) {
+            self.set_customer_rules('rt_before_set', ['restricted', 'promo']);
+            self.apply_customer_rule('rt_before_apply', 'promo');
+            self.apply_customer_rule('rt_before_apply', 'restricted');
+        }
+        for (const id in ['rt_before_set', 'rt_before_apply']) {
+            const customer = self.customer(id);
+            assert_eq(customer.rules, ['restricted', 'promo']);
+            assert(customer.rule_state.restricted.ends > Time::now());
+            assert_eq(self.credit_remaining(id, 'coin'), 50);
+            assert_eq(self.log.get(id).len(), 2);
+        }
+
+        self.create_customer('rt_burst_before', 'free');
+        self.customer('rt_burst_before').rules = ['restricted'];
+        self.allow('rt_burst_before', 'api', 3);
+        assert(self.customer('rt_burst_before').rule_state.restricted.ends > Time::now());
+    }
+
+
+    #[test]
+    /**
+     * Applying a rule the customer has sets its new end time, and set_customer_rules() keeps the end time of the
+     * rules that stay.
+     */
+    fn test_rule_extended_and_kept() {
+        const id = 'rt_extend';
+        self.create_customer(id, 'free');
+        self.apply_customer_rule(id, 'restricted');
+        const day = self.customer(id).rule_state.restricted.ends - Time::now();
+        assert(day > 23hr && day <= 24hr);                // the rule's own duration
+        const later = Time::now() + 30days;
+        assert(self.apply_customer_rule(id, 'restricted', later));
+        assert(self.set_customer_rules(id, ['promo', 'restricted']));
+        assert_eq(self.customer(id).rule_state.restricted.ends, later);
+        assert_null(self.customer(id).rule_state.promo.ends);
+        assert_not(self.check(id, 'opus'));
+        self.time_passes(id, 'restricted');
+        assert(self.check(id, 'opus'));
+        assert_eq(self.customer(id).rules, ['promo']);
+    }
+
+
+    #[test]
+    /**
+     * An expired rule on an org stops reaching its users, whoever makes the call.
+     */
+    fn test_rule_ends_through_refs() {
+        const org = 'rt_org';
+        const user = 'rt_org_user';
+        self.create_customer(org, 'free', 'org');
+        self.create_customer(user, '', 'user', 'User', [org]);
+        self.customer(user).plan = '';
+        self.set_customer_rules(org, ['restricted']);     // Ex. a segment's: it ends after its duration too
+        assert_not(self.check(user, 'opus'));
+        self.time_passes(org, 'restricted');
+        assert(self.check(user, 'opus'));
+        assert(self.allow(user, 'api', 1, false));
+        assert_null(self.customer(org).rules);          // the user's call ended it
+    }
+
+
+    #[test]
+    /**
+     * A rule gives its credits when it starts and when it ends, once per customer however often it's applied, and
+     * what's left of a one-time grant stays.
+     */
+    fn test_rule_gives_credits_once() {
+        const id = 'rt_promo';
+        self.create_customer(id, 'free');
+        assert_not(self.check(id, 'pay', 1));
+        self.apply_customer_rule(id, 'promo');
+        assert_eq(self.credit_remaining(id, 'coin'), 50);
+        assert(self.allow(id, 'pay', 20, false));
+        self.apply_customer_rule(id, 'promo');           // it has it already
+        assert_eq(self.credit_remaining(id, 'coin'), 30);
+        assert(self.remove_customer_rule(id, 'promo'));
+        assert_eq(self.credit_remaining(id, 'coin'), 35);
+        assert_not(self.remove_customer_rule(id, 'promo'));
+        assert(self.allow(id, 'pay', 35, false));         // every grant used up, and gone
+        self.apply_customer_rule(id, 'promo');
+        self.remove_customer_rule(id, 'promo');
+        assert_eq(self.credit_remaining(id, 'coin'), 0);
+    }
+
+
+    #[test]
+    /**
+     * A rule takes credits from the balance in that credit, never below zero, each time it starts or ends.
+     */
+    fn test_rule_takes_credits() {
+        const id = 'rt_claw';
+        self.create_customer(id, 'free');
+        self.apply_customer_topup(id, 'pack');
+        self.apply_customer_topup(id, 'pack');
+        self.apply_customer_rule(id, 'clawback');
+        assert_eq(self.credit_remaining(id, 'coin'), 12);
+        self.remove_customer_rule(id, 'clawback');
+        assert_eq(self.credit_remaining(id, 'coin'), 0);
+        self.apply_customer_topup(id, 'pack');
+        self.apply_customer_rule(id, 'clawback');
+        assert_eq(self.credit_remaining(id, 'coin'), 2);
+    }
+
+
+    #[test]
+    /**
+     * Included credits a rule takes stay taken: the plan doesn't grant them again on the next overage.
+     */
+    fn test_taken_included_credits_stay_taken() {
+        const id = 'rt_gift';
+        self.create_customer(id, 'free');
+        self.ensure_included_topups(id);
+        assert_eq(self.credit_remaining(id, 'req'), 6);
+        self.apply_customer_rule(id, 'gift_back');
+        assert_eq(self.credit_remaining(id, 'req'), 0);
+        assert(self.allow(id, 'api', 20, false));
+        assert_not(self.allow(id, 'api', 1, false));
+        self.ensure_included_topups(id);
+        assert_eq(self.credit_remaining(id, 'req'), 0);
+    }
+
+
+    #[test]
+    /**
+     * One-time included credits are granted once: using them up while other credits are left doesn't bring them back.
+     */
+    fn test_used_included_credits_not_granted_again() {
+        const id = 'rt_included_once';
+        self.create_customer(id, 'free');
+        self.ensure_included_topups(id);                  // 6 requests
+        self.apply_customer_topup(id, 'pack');            // 10 coins, no use here
+        assert(self.allow(id, 'api', 26, false));         // the limit of 20 and all 6
+        assert_not(self.allow(id, 'api', 1, false));
+        assert_eq(self.credit_remaining(id, 'req'), 0);
+        self.ensure_included_topups(id);
+        assert_eq(self.credit_remaining(id, 'req'), 0);
+    }
+
+
+    #[test]
+    /**
+     * Credits that refill are the rule's: they go when it ends.
+     */
+    fn test_refilling_credits_end_with_rule() {
+        const id = 'rt_refill';
+        self.create_customer(id, 'free');
+        self.apply_customer_topup(id, 'pack');
+        self.apply_customer_rule(id, 'monthly', Time::now() + 1hr);
+        assert_eq(self.credit_remaining(id, 'coin'), 40);
+        self.time_passes(id, 'monthly');
+        assert_eq(self.credit_remaining(id, 'coin'), 10);
+    }
+
+
+    #[test]
+    /**
+     * A notification's `apply` puts the event's customer on a rule for a time. Matching again doesn't make it
+     * longer, it ends by itself, and once someone removes it, it stays off until it would have ended.
+     */
+    fn test_notification_applies_rule() {
+        const id = 'rt_burst_a';
+        const calm = 'rt_burst_b';
+        self.create_customer(id, 'free');
+        self.create_customer(calm, 'free');
+        assert(self.allow(calm, 'api', 2));
+        assert_null(self.customer(calm).rules);
+
+        assert(self.allow(id, 'api', 3));
+        assert_eq(self.customer(id).rules, ['restricted']);
+        assert_eq(self.customer(id).rule_state.restricted.reason, 'burst');
+        const ends = self.customer(id).rule_state.restricted.ends;
+        assert(self.allow(id, 'api', 1));
+        assert_eq(self.customer(id).rule_state.restricted.ends, ends);
+        assert_not(self.allow(id, 'api', 2));             // the rule's limit of 5
+
+        assert(self.remove_customer_rule(id, 'restricted'));
+        assert(self.allow(id, 'api', 1));                 // matches, but someone removed it
+        assert_null(self.customer(id).rules);
+        self.customer(id).rule_state.restricted.hold_until = Time::now() - 1ms;
+        assert(self.allow(id, 'api', 1));                 // that time is over
+        assert_eq(self.customer(id).rules, ['restricted']);
+    }
+
+
+    #[test]
+    fn test_rule_credits_and_apply_validation() {
+        for (const bad in [
+            `rules: { r: { on_start: { a: { credit: 'nope', value: 5 } } } }`,
+            `rules: { r: { on_start: { a: { credit: 'tok' } } } }`,
+            `rules: { r: { on_start: { a: { credit: 'tok', value: 5, price: { amount: 1 } } } } }`,
+            `rules: { r: { on_start: { a: { credit: 'tok', value: -5, resets: true } } } }`,
+            `rules: { r: { on_end: { a: { credit: 'tok', value: 5, resets: true } } } }`,
+            `rules: { r: {} }, notifications: { n: { apply: 'nope' } }`,
+            `rules: { r: {} }, notifications: { n: { apply: 'r' } }`,
+            `rules: { r: { duration: 0 } }`,
+        ]) {
+            using holder = new {};
+            parse(`Limitr policy: { credits: { tok: {} }, plans: { p: { default: true, entitlements: { a: { limit: { credit: 'tok', value: 10 } } } } }, ${bad} }`, holder, 'stof');
+            const policy: Limitr = holder.policy;
+            assert_not(policy.valid(), bad);
+        }
+        using good = new {};
+        parse(`Limitr policy: { credits: { tok: {} }, plans: { p: { default: true, entitlements: { a: { limit: { credit: 'tok', value: 10 } } } } }
+            rules: { r: { duration: 90days, on_start: { a: { credit: 'tok', value: 5, expires_after: 7days }, b: { credit: 'usd', value: 2 } }, on_end: { c: { credit: 'tok', value: -5 } } } }
+            notifications: { n: { apply: 'r' } } }`, good, 'stof');
+        const policy: Limitr = good.policy;
+        assert(policy.valid(), <LimitrValidation>.error_message);
+    }
+}

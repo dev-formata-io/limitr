@@ -137,6 +137,8 @@ limitr.take_entitlement(org_id, 'exports')                                     #
 limitr.restore_entitlement(org_id, 'exports')
 
 limitr.set_customer_rules(org_id, ['acme_2027'])                               # the policy's rules, by name
+limitr.apply_customer_rule(user_id, 'restricted', time.time() * 1000 + 86_400_000, 'Under review')  # one rule, for a day
+limitr.remove_customer_rule(user_id, 'restricted')                             # or end it early
 limitr.entitlement_source(user_id, 'api')       # {'access': 'ref:org_1', 'limit': 'plan', 'customer': user_id}
 ```
 

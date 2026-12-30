@@ -33,6 +33,9 @@ Grant: {
     /// Plan whose topup this grant came from (null on grants from before 0.7.2: the customer's plan).
     str plan: null;
 
+    /// The rule this grant came from (its on_start or on_end), or null.
+    str rule: null;
+
     /// Created on timestamp.
     ms! created_on: 0;
 

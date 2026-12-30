@@ -83,7 +83,9 @@ These meter nothing and show the current period (0 after a pending reset).
 | `give_entitlement(id, entitlement, plan?, expires?)` | bool | Give an entitlement whatever the plan says, defined by `plan` or the closest plan that has it. False if no plan has it. |
 | `take_entitlement(id, entitlement, expires?)` | bool | Deny it even though the plan has it. Meters and overrides are kept. |
 | `restore_entitlement(id, entitlement)` | bool | Undo a give or take. False when there was neither. |
-| `set_customer_rules(id, rules, event = true)` | bool | The policy's rules that apply to the customer, by name, replacing the last list (empty clears). Its rule caps follow right away. |
+| `set_customer_rules(id, rules, event = true)` | bool | The policy's rules that apply to the customer, by name, replacing the last list (empty clears). Its rule caps follow right away. Rules added start and rules dropped end (credits, end time, events); one that stays keeps its end time. |
+| `apply_customer_rule(id, rule, expires?, reason?, event = true)` | bool | Apply one rule beside the ones the customer has, until `expires` (ms), else for the rule's `duration`, else until removed. Again on a rule it has: a new end time and reason, no new credits (a rule that never started, Ex. from before 0.9.5, starts). False when the customer or rule doesn't exist. |
+| `remove_customer_rule(id, rule, event = true)` | bool | Remove one rule early. False when the customer doesn't have it. |
 | `rule(name)` | Rule | A rule by name, or null. |
 | `entitlement_source(id, entitlement)` | map | Where it comes from: `access` (given, taken, `rule:<name>`, plan, `ref:<id>`, default), `limit` (override, `rule:<name>`, plan, null), and `customer` (whose meter). |
 | `closest_plan_with(customer, entitlement)` | Plan | The plan a give without `plan` uses. |

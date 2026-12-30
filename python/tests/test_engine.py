@@ -158,6 +158,23 @@ def test_give_take_and_features(policy):
     assert policy.features('nobody') is None
 
 
+def test_rules_for_a_time():
+    policy = Limitr(POLICY.rstrip().rstrip('}') + """
+        rules: { coupon: { duration: 90days, given: { sso: {} }, on_start: { gift: { credit: 'req', value: 5 } } } }
+    }""")
+    policy.ensure_customer('ada')
+    assert policy.apply_customer_rule('ada', 'coupon', reason='SPRING')
+    assert policy.check('ada', 'sso') and policy.remaining_credit('ada', 'req') == 5
+    state = policy.customer('ada')['rule_state']['coupon']
+    assert state['reason'] == 'SPRING' and state['ends'] - state['started'] == pytest.approx(90 * 86_400_000, abs=1000)
+    assert policy.remove_customer_rule('ada', 'coupon') and not policy.check('ada', 'sso')
+    assert not policy.apply_customer_rule('ada', 'nope')
+    ends = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert policy.apply_customer_rule('ada', 'coupon', ends)
+    assert policy.customer('ada')['rule_state']['coupon']['ends'] == pytest.approx(ends.timestamp() * 1000, abs=1)
+    assert policy.remaining_credit('ada', 'req') == 5   # given once
+
+
 def test_expiry_and_periods(policy):
     policy.ensure_customer('ada')
     assert policy.set_customer_expires('ada', datetime.now(timezone.utc) - timedelta(seconds=1))

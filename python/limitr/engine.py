@@ -56,7 +56,7 @@ CLOUD_OPERATOR = 'limitr'
 
 # This SDK's version, sent to Limitr Cloud when connecting so Cloud sends a policy this SDK can read (or refuses
 # clearly). Matches the package version.
-SDK_VERSION = '0.9.4'
+SDK_VERSION = '0.9.5'
 
 
 def _engine() -> bytes:
@@ -734,6 +734,15 @@ class Limitr:
     def set_customer_rules(self, customer: str, rules: List[str], event: bool = True) -> bool:
         """Set the policy's rules that apply to a customer, by name (an empty list clears them)."""
         return bool(self._call('policy.set_customer_rules', customer, rules, event))
+
+    def apply_customer_rule(self, customer: str, rule: str, expires_on: Time = None, reason: Optional[str] = None, event: bool = True) -> bool:
+        """Apply one of the policy's rules to a customer, beside the ones it has, until `expires_on` (else for the rule's
+        `duration`, else until it's removed). On a rule it has, sets a new end time and reason."""
+        return bool(self._call('policy.apply_customer_rule', customer, rule, _ms(expires_on), reason, event))
+
+    def remove_customer_rule(self, customer: str, rule: str, event: bool = True) -> bool:
+        """Remove one rule from a customer, before its end time or with none. False when it doesn't have the rule."""
+        return bool(self._call('policy.remove_customer_rule', customer, rule, event))
 
     def entitlement_source(self, customer: str, entitlement: str) -> Optional[EntitlementSource]:
         """Where a customer's entitlement comes from, and whose meter it is."""

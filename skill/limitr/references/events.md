@@ -4,7 +4,8 @@ The engine reports every state change as an event. Each event is delivered, in o
 
 1. **Policy notifications** (meter and cap events only): every object in `policy.notifications` whose
    `matches(type, event)` returns true. Its `fire` runs (`fire(event)`, `fire(name, event)`, or `fire()`; async is
-   fine). With no `fire`, the event is sent again under the notification's name.
+   fine). With no `fire`, the event is sent again under the notification's name. With `apply: '<rule>'`, it also
+   puts the event's customer on that rule for the rule's `duration`.
 2. **Stof functions whose attributes include the event name**, anywhere in the document:
    `#[meter-overage] fn bill(event: obj) { ... }` (one parameter, or none).
 3. **The host app**, through the `App` library's `event_handler(name, json)` when the SDK registers it. Objects
@@ -90,7 +91,9 @@ scoped entitlement), that holder also gets a `customer-set`.
 | `customer-entitlement-given` | `customer`, `entitlement`, `plan` (whose definition), `expires_on` | `give_entitlement` |
 | `customer-entitlement-taken` | `customer`, `entitlement`, `expires_on` | `take_entitlement` |
 | `customer-entitlement-restored` | `customer`, `entitlement` | `restore_entitlement` |
-| `customer-rules-set` | `customer`, `rules` (now), `previous` | `set_customer_rules` |
+| `customer-rules-set` | `customer`, `rules` (now), `previous` | any change to which rules the customer has |
+| `customer-rule-started` | `customer`, `rule`, `ends` (ms, or null), `reason` | a rule starts for the customer |
+| `customer-rule-ended` | `customer`, `rule`, `why` (`expired` or `removed`), `reason` (it was applied with) | a rule ends. An expired one ends at the customer's next call or read (it stops applying on time either way) |
 | `plan-set` | the Plan | `set_plan` |
 | `plan-removed` | the Plan | `delete_plan` |
 | `exchange-pair-set` | `name`, `value`, `currency`, `previous_value`, `previous_currency` (null for a new pair) | `set_exchange_pair` |

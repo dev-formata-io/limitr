@@ -33,6 +33,11 @@ export interface LimitrCustomer {
     taken?: Record<string, { expires_on: number | null }> | null,
     /** The policy's rules that apply to this customer, by name (setCustomerRules; on Limitr Cloud, also from a rule's segments and from contracts). */
     rules?: string[] | null,
+    /** What the engine keeps about each rule this customer has or had: when it started and ends (ms), and why it was applied. */
+    rule_state?: Record<string, {
+        started: number | null, ends: number | null, reason: string | null,
+        ended: number | null, hold_until: number | null, granted?: boolean, end_granted?: boolean,
+    }> | null,
     grants: Record<string, unknown>,
     metadata: Record<string, unknown> | null,
     /** Start of the current billing period (ms), which 'period' reset schedules follow. Limitr Cloud sets it. */

@@ -312,6 +312,11 @@ calls made by users.
 - **Keep a feature through a downgrade:** give it before `set_customer_plan`; gives are stored on the customer.
 - **Pause one feature** (abuse, unpaid invoice): `take_entitlement(id, 'exports')`, then `restore_entitlement`.
   Usage so far is kept. On an org, it applies to the users on the org's plan.
+- **Restrict an account for a while** (abuse): a rule with a `duration` that takes the costly entitlements, applied by a
+  notification (`apply: 'restricted'`) or `apply_customer_rule`. Put `grants_apply: false` on a limit it lowers, or the
+  customer's credits still run past it.
+- **Coupon or promotion:** a rule with `on_start` credits, and a `duration` when it's temporary. Its credits are given
+  once per customer, so redeeming it twice gives nothing more.
 
 ## Soft limits with a spend ceiling
 

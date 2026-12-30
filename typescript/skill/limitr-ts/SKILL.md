@@ -154,6 +154,8 @@ await limitr.restoreEntitlement(orgId, 'exports');
 
 // Deals for many customers: the policy's rules (policy.rules), by name
 await limitr.setCustomerRules(orgId, ['acme_2027']);
+await limitr.applyCustomerRule(userId, 'restricted', Date.now() + 86_400_000, 'Under review'); // one rule, for a day
+await limitr.removeCustomerRule(userId, 'restricted');                                         // or end it early
 const why = await limitr.entitlementSource(userId, 'api'); // { access: 'ref:org_1', limit: 'plan', customer: userId }
 ```
 

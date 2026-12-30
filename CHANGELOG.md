@@ -4,6 +4,43 @@ The Limitr spec (`src/spec`) defines the engine: policy types, metering, pricing
 same compiled spec, so this changelog covers the spec and the SDKs together. The version is `Limitr.version` in
 `src/spec/limitr.stof`, and `pkg.stof` and each SDK package (Ex. `typescript/package.json`) use the same version.
 
+## 0.9.5
+
+On Stof 0.14.10: the TypeScript SDK depends on `@formata/stof` `^0.14.10` and the Python SDK on `stof>=0.14.10,<0.15`,
+and the engine is compiled with the stof CLI 0.17.10.
+
+### Added
+
+- **Rules that last a set time:** a rule's `duration` (Ex. `1day`, `90days`) ends it for each customer that long after it
+  starts for them, whoever applied it. For a coupon, a promotion, or a temporary restriction.
+- **Rules that give or take credits:** `on_start` and `on_end` are named credits, `{ credit, value }`, applied when the
+  rule starts and ends for a customer. A positive value is a grant with a topup's options (Ex. `expires_after`), given
+  once per customer however often the rule is applied; in `on_start` it can reset, and then refills while the customer
+  has the rule. A negative value takes that much of the customer's balance in the credit, never below zero.
+- **Notifications that apply a rule:** a notification's `apply: 'restricted'` puts the event's customer on that rule for
+  its `duration`. Matching again doesn't make it longer, and a rule someone removes early isn't applied again until it
+  would have ended.
+- `apply_customer_rule(id, rule, expires?, reason?)` and `remove_customer_rule(id, rule)` (`applyCustomerRule` and
+  `removeCustomerRule` in TypeScript) change one rule and leave the customer's others. `Customer.rule_state` has when
+  each started and ends, and why. New events: `customer-rule-started` and `customer-rule-ended` (`why`: `expired` or
+  `removed`).
+- A customer who already had a rule before 0.9.5 (or came with one on its list) has no start time for it: that rule
+  starts, with its end time and credits, when it's next set or applied. A `duration` or credits added to a rule later
+  are for customers who start it from then on.
+
+### Fixed
+
+- **One-time included credits granted twice:** when a customer used up a plan's included topup that doesn't reset and
+  still had other credits, the next overage granted the included topup again. A used-up included grant now stays on the
+  customer at 0.
+
+### Stof 0.14.10
+
+What it brings to policy code: a memory limit for a sealed plugin that lasts from call to call
+(`seal(plugin, reads = [], memory = 10MB)`), a warning when a for loop's own `index`, `length`, `first`, `last`, or
+`iterable` hides a variable, and a merge of two BSTF copies that keeps what both added. The bundled Stof skill covers
+them.
+
 ## 0.9.4
 
 On the same Stof (0.14.9) and stof CLI (0.17.9) as 0.9.3.

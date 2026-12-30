@@ -289,6 +289,45 @@ LimitrValidation: {
 
     #[static]
     /**
+     * Validate a rule's credits (`field`: 'on_start' or 'on_end'): name -> { credit, value }, a topup's fields when it
+     * gives, only those two when it takes (a negative value).
+     */
+    fn valid_rule_credits(target: Rule, field: str!, target_val: obj) -> bool {
+        for (const pair in target_val.fields()) {
+            const what = `Rule "${target.name}" ${field} "${pair[0]}"`;
+            const change = pair[1];
+            if (typeof change != 'obj' || change.credit == null || change.value == null) return self.error(`${what}: credits are { credit: '<credit>', value: <amount> } (negative takes them)`);
+            let amount = 0;
+            try { amount = change.value as float; } catch { return self.error(`${what}: "${change.value}" isn't a valid number/units`); }
+            const policy = self.get_policy(target);
+            if (policy != null && policy.credit_or_currency(change.credit) == null) return self.error(`${what} is in "${change.credit}", which isn't a credit in this policy`);
+            const resets = change.resets == true || change.reset_sch != null || change.reset_inc != null;
+            if (amount < 0) {
+                if (resets || change.expires_after != null) return self.error(`${what} takes credits, which happens once: resets and expires_after are for credits it gives`);
+                continue;
+            }
+            if (change.price != null) return self.error(`${what} has a price: a rule's credits aren't bought (use a plan's topup)`);
+            if (field == 'on_end' && resets) return self.error(`${what} resets: credits that refill go in on_start (they refill while the customer has the rule)`);
+            change as Topup;
+            if (!<Topup>.schemafy(change)) return self.error_message != '' ? false : self.error(`${what} isn't valid`);
+        }
+        true
+    }
+
+
+    #[static]
+    /**
+     * Validate a notification's `apply`: a rule in the policy with a duration (what an alert does always ends).
+     */
+    fn valid_notification_apply(policy: Limitr, name: str!, apply: unknown) -> bool {
+        const rule: Rule = typeof apply == 'str' ? policy.rules.get(apply) : null;
+        if (rule == null) return self.error(`Notification "${name}" applies "${apply}", which isn't a rule in this policy`);
+        rule.duration != null ? true : self.error(`Notification "${name}" applies rule "${apply}", which needs a duration (Ex. duration: 1day)`)
+    }
+
+
+    #[static]
+    /**
      * Validate credit tiers.
      */
     fn valid_tiers(target: obj, field: str, target_val: list) -> bool {

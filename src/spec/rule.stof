@@ -20,7 +20,8 @@
  * A Limitr rule: a named set of changes on top of a plan, for the customers it's assigned to (Customer.rules).
  * It holds the same changes a customer can have of its own, in the same shapes: gives, takes, limit overrides,
  * and caps (plus prices, which Limitr Cloud applies when it invoices). Rules have no customers and no dates of
- * their own: who has a rule, and when, is up to whoever assigns it (Ex. Limitr Cloud: a rule's segments, or a contract).
+ * their own: who has a rule, and when, is up to whoever applies it (apply_customer_rule(), a notification's `apply`, or
+ * Limitr Cloud: a rule's segments, or a contract).
  *
  * For a customer, a customer's own change comes first, then its rules (highest priority first, then in the
  * order the policy writes them), then its plan.
@@ -58,6 +59,25 @@ Rule: {
     /// (in customer.caps, as 'rule:<rule>:<cap>'), made the first time it's needed and dropped when the rule
     /// no longer applies to it.
     obj caps: null;
+
+    #[schema((target: Rule, target_val: float): bool => target_val > 0 ? true : <LimitrValidation>.error(`Rule "${target.name}" duration must be greater than zero`))]
+    #[schema_optional]
+    /// How long the rule lasts for each customer, from when it starts for them (Ex. 1day for a restriction, 90days for
+    /// a coupon). Null: until it's removed. apply_customer_rule() can give one customer another end time.
+    ms duration: null;
+
+    #[schema((target: Rule, target_val: obj): bool => <LimitrValidation>.valid_rule_credits(target, 'on_start', target_val))]
+    #[schema_optional]
+    /// Credits given or taken when the rule starts for a customer: name -> { credit, value }. A positive value is a
+    /// grant, with a topup's options (Ex. expires_after, resets), given once per customer; one that resets refills
+    /// while the customer has the rule and goes when it ends. A negative value takes that much from the balance the
+    /// customer has in that credit (never below zero).
+    obj on_start: null;
+
+    #[schema((target: Rule, target_val: obj): bool => <LimitrValidation>.valid_rule_credits(target, 'on_end', target_val))]
+    #[schema_optional]
+    /// Credits given or taken when the rule ends for a customer (its time is up, or it was removed), as on_start.
+    obj on_end: null;
 
     /// Prices for Limitr Cloud's invoices: 'credit:<name>' or 'topup:<name>' -> { price? | modifier? }. The engine
     /// doesn't read these.

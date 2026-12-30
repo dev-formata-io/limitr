@@ -58,6 +58,12 @@ Customer: {
     /// Names the policy doesn't have are skipped. Null when there are none.
     list rules: null;
 
+    /// What the engine keeps about the rules this customer has or had, by rule: { started, ends, reason, ended,
+    /// hold_until, granted }. `ends` is when a rule applied for a time stops (null: until it's removed). It stays
+    /// after a rule ends, so a rule's credits are given once and a notification doesn't put back a rule someone
+    /// removed. Null until the first rule.
+    obj rule_state: null;
+
     /// Credit grants.
     obj! grants: {};
 
@@ -412,6 +418,60 @@ Customer: {
 
 
     /**
+     * Take up to `amount` of a credit from this customer's grants in it, soonest to expire first, never below zero.
+     * Grants in other credits aren't touched. Returns how much was taken.
+     */
+    fn take_credits(policy: Limitr!, credit: str!, amount: float!, units: str = 'float') -> float {
+        // included topups are granted lazily: grant them first, or the next overage would bring back what's taken here
+        if (self.grants.any()) self.update_topup_plan_grants(policy, policy.plan_for(self.id));
+        let left: float = amount;
+        let guard = self.grants.fields().len() + 1;
+        while (Num::round(left, 9) > 0 && guard > 0) {
+            guard -= 1;
+            const grant: Grant = self.best_grant(credit, null, units, policy);
+            if (grant == null) break;
+            const taken: float = min(left, grant.value.remove_units());
+            grant.value -= taken; // an emptied grant stays (at 0), so an included topup isn't granted again
+            left -= taken;
+        }
+        amount - left
+    }
+
+
+    /**
+     * Is a rule this customer has still in its time? (A rule with no end always is.)
+     */
+    fn rule_in_time(name: str!) -> bool {
+        const ends: ms = self.rule_state?.get(name)?.ends;
+        ends == null || Time::now() < ends
+    }
+
+
+    /**
+     * Was a rule this customer has started (its end time set, its credits given)? Not when it came with the customer
+     * from before rules started (0.9.4), or was only put on its list.
+     */
+    fn rule_running(name: str!) -> bool {
+        const state = self.rule_state?.get(name);
+        state?.started != null && state.ended == null
+    }
+
+
+    /**
+     * What the engine keeps about one of this customer's rules (see rule_state), created if missing.
+     */
+    fn ensure_rule_state(name: str!) -> obj {
+        if (self.rule_state == null) self.insert('rule_state', new {} on self);
+        let state = self.rule_state.get(name);
+        if (state == null) {
+            state = new { started: null, ends: null, reason: null, ended: null, hold_until: null, granted: false } on self.rule_state;
+            self.rule_state.insert(name, state);
+        }
+        state
+    }
+
+
+    /**
      * Get the remaining amount of a credit from this customer's grants.
      * `position` is the billable position (units past the included amount) the grants would
      * start covering from - it only matters for tier-priced credits. Grants in the same credit
@@ -493,8 +553,10 @@ Customer: {
                     pos += credit_grant_value;
                     grant.value = 0;
 
-                    // if grant doesn't reset, then remove completely
-                    if (!grant.resets && grant.reset_sch == null) self.grants.remove(grant.id, shallow = false);
+                    // if grant doesn't reset, then remove completely. An included topup's stays (at 0): with it gone,
+                    // update_topup_plan_grants() would grant the topup again
+                    const top: Topup = policy.plans.get(grant.plan ?? '')?.topups.get(grant.topup ?? '');
+                    if (!grant.resets && grant.reset_sch == null && top?.included != true) self.grants.remove(grant.id, shallow = false);
                 }
             } else {
                 break;

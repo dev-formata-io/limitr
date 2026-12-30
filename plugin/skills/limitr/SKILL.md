@@ -324,12 +324,21 @@ policy: {
 ```
 
 - **Order, always:** the customer's own change, then its rules (highest `priority`, ties in the policy's order),
-  then its plan. A rule can't invent entitlements, and has no dates (whoever assigns it decides when).
+  then its plan. A rule can't invent entitlements, and has no dates (whoever applies it decides when).
 - **Refs:** like gives and takes, a rule's gives and takes reach the customers on its plan through refs (users on
   their org's plan). A rule's limit applies to the meter of the customer that has the rule, as an override does: to
   set each user's limit, give the users the rule too. A `shared` rule cap on an org covers everyone who refs it.
 - **Rule caps** keep usage per customer (`caps['rule:<rule>:<cap>']`), follow the rule when the policy changes it,
   and go when the customer no longer has the rule.
+- **For a time:** a rule's `duration` (Ex. `90days`) ends it for each customer that long after it starts for them.
+  `apply_customer_rule(id, rule, expires?, reason?)` adds one rule (with another end time if given), and
+  `remove_customer_rule(id, rule)` ends it early. `customer.rule_state.<rule>` has `started`, `ends`, and `reason`.
+- **Credits:** `on_start` and `on_end` give credits (once per customer) or take them (a negative value, never below
+  zero). Ex. a promotion: `{ duration: 90days, on_start: { welcome: { credit: 'ai_credit', value: 500 } } }`. What's
+  left of a one-time grant stays after the rule ends, unless it has `expires_after`.
+- **From an alert:** a notification with `apply: 'restricted'` puts the event's customer on that rule for its
+  `duration`. To stop spending for a time, have the rule take the entitlements (`taken`), which leaves the balance as
+  it was; don't take the credits and give them back.
 - `entitlement_source(id, entitlement)` says where access and the limit come from (Ex. `rule:acme_2027`).
 
 ## Pricing and margins

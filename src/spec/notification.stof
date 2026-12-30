@@ -29,6 +29,12 @@ Notifications: {
             if (typeof note == 'obj') {
                 // not cast to Notification: that would replace a note's own type (and its matches and fire)
                 if (?note.matches(type, event) == true) {
+                    // `apply`: put the event's customer on a rule
+                    if (typeof note.apply == 'str') {
+                        const policy: Limitr = self.parent();
+                        policy.apply_notification_rule(pair[0], note.apply, event);
+                    }
+
                     // its own fire, or its type's (called on the note either way, so `self` is the note)
                     const func = note.fire ?? note.prototype()?.fire;
                     if (typeof func == 'fn') {
@@ -59,6 +65,11 @@ Notifications: {
  * Notification observer.
  */
 Notification: {
+    /// Optional: the name of a rule to apply to the event's customer (Ex. 'restricted'), for the rule's duration (it
+    /// needs one). While the customer has it, matching again doesn't make it longer, and if it's removed early it isn't
+    /// applied again until it would have ended.
+    str apply: null;
+
     /// Does this note fire for a Limitr event? `type` is the event's name (Ex. 'meter-limit', 'meter-overage',
     /// 'meter-changed', 'meter-governed', 'cap-limit').
     fn matches(type: str, event: obj) -> bool {

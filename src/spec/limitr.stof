@@ -23,7 +23,7 @@
  */
 Limitr: {
     /// Limitr version.
-    ver version: 0.9.4;
+    ver version: 0.9.5;
 
     /// Exchange rates.
     Exchange exchange: {};
@@ -123,6 +123,9 @@ Limitr: {
             const rule: Rule = pair[1];
             rule.name = pair[0];
             if (!<Rule>.schemafy(rule)) return <LimitrValidation>.error_message != '' ? false : <LimitrValidation>.error(`Rule "${pair[0]}" is not valid`);
+        }
+        for (const pair in self.notifications.fields()) {
+            if (typeof pair[1] == 'obj' && pair[1].apply != null && !<LimitrValidation>.valid_notification_apply(self, pair[0], pair[1].apply)) return false;
         }
         if (!<Exchange>.schemafy(self.exchange)) return false;
         for (const pair in self.exchange.fields()) {
@@ -1221,6 +1224,7 @@ Limitr: {
      */
     fn credit_remaining(customer_id: str!, credit: str!) -> float {
         const customer = self.customer(customer_id);
+        if (customer != null) self.end_due_rules(customer);
         const remaining = customer != null ? customer.remaining_grant_credit(self, credit) : null;
         remaining != null ? Num::round(remaining, 9) : null // outgoing read: 1e-9
     }
@@ -1645,24 +1649,61 @@ Limitr: {
      * Set the rules that apply to a customer (Customer.rules), by name, replacing the ones it had: an empty list
      * clears them. Names the policy doesn't have are kept (a later policy may add them) and skipped until then.
      * Limitr Cloud sets these from contracts; without Cloud, set them from your own deals. The customer's copies
-     * of its rules' caps follow right away. False when the customer doesn't exist.
+     * of its rules' caps follow right away, and so do the credits of the rules that start (on_start) and end
+     * (on_end). A rule it keeps keeps its end time; one it has that never started (Ex. from before 0.9.5) starts now. To add or remove one rule, or apply one for a time, use
+     * apply_customer_rule() and remove_customer_rule(). False when the customer doesn't exist.
      */
     fn set_customer_rules(id: str!, rules: list!, event: bool = true) -> bool {
         const customer = self.customer(id);
         if (customer == null) return false;
+        self.end_due_rules(customer);
         const names = [];
         for (const name in rules) {
             if (typeof name == 'str' && name.len() > 0 && !names.contains(name)) names.push_back(name);
         }
-        const previous = customer.rules ?? [];
-        customer.rules = names.any() ? names : null;
-        customer.sync_rule_caps(self);
-        if (event) {
-            await <Event>.send('customer-set', customer);
-            using payload = new { customer, rules: names, previous };
-            await <Event>.send('customer-rules-set', payload);
+        self.change_customer_rules(customer, names, null, null, 'removed', event)
+    }
+
+
+    /**
+     * Apply one of the policy's rules to a customer, beside the ones it has. It ends by itself at `expires` (a
+     * time in ms), else after the rule's `duration`, else when it's removed. `reason` is kept with it (Customer.rule_state) and on its events, for whoever reviews it.
+     * For a rule the customer already has, this sets a new end time and reason (its on_start credits aren't given
+     * again). False when the customer or the rule doesn't exist, or `expires` has passed.
+     */
+    fn apply_customer_rule(id: str!, rule: str!, expires?: ms, reason?: str, event: bool = true) -> bool {
+        const customer = self.customer(id);
+        if (customer == null || self.rules.get(rule) == null) return false;
+        if (expires != null && expires <= Time::now()) return false;
+        self.end_due_rules(customer);
+        const names = [];
+        for (const name in customer.rules ?? []) names.push_back(name);
+        const had = names.contains(rule);
+        const running = had && customer.rule_running(rule);
+        if (running) {
+            const state = customer.ensure_rule_state(rule);
+            state.ends = expires ?? self.rule_ends(rule);
+            state.reason = reason;
+            if (event) await <Event>.send('customer-set', customer);
+            return true;
         }
-        true
+        if (!had) names.push_back(rule);
+        self.change_customer_rules(customer, names, expires, reason, 'removed', event)
+    }
+
+
+    /**
+     * Remove one rule from a customer, before its end time or with none. A notification that applied it won't apply it
+     * again until the end time it had. False when the customer doesn't exist or doesn't have the rule.
+     */
+    fn remove_customer_rule(id: str!, rule: str!, event: bool = true) -> bool {
+        const customer = self.customer(id);
+        if (customer == null) return false;
+        self.end_due_rules(customer);
+        if (customer.rules == null || !customer.rules.contains(rule)) return false;
+        const names = [];
+        for (const name in customer.rules) if (name != rule) names.push_back(name);
+        self.change_customer_rules(customer, names, null, null, 'removed', event)
     }
 
 
@@ -2943,6 +2984,7 @@ Limitr: {
     fn customer_entitlement(customer_id: str!, entitlement: str!) -> (Customer, Entitlement) {
         let customer = self.customer(customer_id);
         if (customer != null) {
+            self.end_due_rules(customer);
             const ent = self.entitlement(customer_id, entitlement);
             if (ent != null) {
                 // Entitlement scope: the nearest customer of that type through the refs chain.
@@ -2957,6 +2999,7 @@ Limitr: {
                     }
                     if (scoped == null) return null;
                     customer = scoped;
+                    self.end_due_rules(customer);
                 }
                 return (customer, ent);
             }
@@ -2991,13 +3034,135 @@ Limitr: {
 
 
     /**
+     * Make these a customer's rules: end the ones it no longer has (`why`: 'removed' or 'expired') and start the new
+     * ones (with `ends` and `reason`), each with its credits, then send the events.
+     */
+    fn change_customer_rules(customer: Customer!, names: list!, ends?: ms, reason?: str, why: str = 'removed', event: bool = true) -> bool {
+        const now = Time::now();
+        const previous = customer.rules ?? [];
+        const started = [];
+        const ended = [];
+        for (const name in previous) if (!names.contains(name)) ended.push_back(name);
+        for (const name in names) {
+            // one it has but nothing started (Ex. from before 0.9.5, or loaded with the customer) starts now
+            if (!previous.contains(name) || (self.rules.get(name) != null && !customer.rule_running(name))) started.push_back(name);
+        }
+        customer.rules = names.any() ? names : null;
+
+        for (const name in ended) {
+            const state = customer.ensure_rule_state(name);
+            state.ended = now;
+            state.hold_until = why == 'removed' ? state.ends : null;
+            state.ends = null;
+            // credits that refill are the rule's while it applies
+            for (const (grant_id, grant) in customer.grants.fields()) {
+                if (grant.rule == name && (grant.resets || grant.reset_sch != null)) customer.grants.remove(grant_id, shallow = false);
+            }
+            self.apply_rule_credits(customer, name, 'on_end', state);
+        }
+        for (const name in started) {
+            if (self.rules.get(name) == null) continue; // not in the policy (yet): nothing to start
+            const state = customer.ensure_rule_state(name);
+            state.started = now;
+            state.ends = ends ?? self.rule_ends(name);
+            state.reason = reason;
+            state.ended = null;
+            state.hold_until = null;
+            self.apply_rule_credits(customer, name, 'on_start', state);
+        }
+        customer.sync_rule_caps(self);
+
+        if (event) {
+            await <Event>.send('customer-set', customer);
+            using payload = new { customer, rules: names, previous };
+            await <Event>.send('customer-rules-set', payload);
+            for (const name in ended) {
+                using note = new { customer, rule: name, why, reason: customer.rule_state?.get(name)?.reason };
+                await <Event>.send('customer-rule-ended', note);
+            }
+            for (const name in started) {
+                if (self.rules.get(name) == null) continue;
+                using note = new { customer, rule: name, ends: customer.rule_state.get(name).ends, reason };
+                await <Event>.send('customer-rule-started', note);
+            }
+        }
+        true
+    }
+
+
+    /**
+     * Give or take a rule's credits for a customer (`when`: 'on_start' or 'on_end'). Grants are given once per
+     * customer, so applying a rule again never gives them twice; what's taken is taken each time.
+     */
+    fn apply_rule_credits(customer: Customer!, name: str!, when: str!, state: obj!) {
+        const rule: Rule = self.rules.get(name);
+        const credits = rule?.get(when);
+        if (credits == null) return;
+        const flag = when == 'on_start' ? 'granted' : 'end_granted';
+        const granted = state.get(flag) ?? false;
+        for (const pair in credits.fields()) {
+            const change = pair[1];
+            const units = self.credit(change.credit)?.stof_units ?? 'float';
+            const amount: float = (change.value as float).to_units(units).remove_units();
+            if (amount < 0) {
+                customer.take_credits(self, change.credit, 0 - amount, units);
+            } else if (amount > 0 && !granted) {
+                change as Topup;
+                const grant = change.create_grant(units, customer.grants);
+                // the same ID wherever it's made, so two engines can't give it twice
+                grant.id = `rule:${name}:${when}:${pair[0]}`;
+                grant.rule = name;
+                customer.grants.insert(grant.id, grant);
+                state.insert(flag, true);
+            }
+        }
+    }
+
+
+    /**
+     * When a rule starting now ends (its duration), or null.
+     */
+    fn rule_ends(name: str!) -> ms {
+        const duration: ms = self.rules.get(name)?.duration;
+        duration != null ? Time::now() + duration : null
+    }
+
+
+    /**
+     * End a customer's rules whose time is up (with their on_end credits and events). Metering and reads do this for
+     * the customers they reach; a rule stops applying at its end time either way.
+     */
+    fn end_due_rules(customer: Customer!) {
+        if (customer.rule_state == null || customer.rules == null) return;
+        const names = [];
+        for (const name in customer.rules) if (customer.rule_in_time(name)) names.push_back(name);
+        if (names.len() < customer.rules.len()) self.change_customer_rules(customer, names, null, null, 'expired');
+    }
+
+
+    /**
+     * A notification's `apply`: put the event's customer on that rule, with the notification's name as the reason.
+     * Not when the customer has the rule already, or someone removed it and the time it had isn't over.
+     */
+    fn apply_notification_rule(name: str!, rule: str!, event: obj!) {
+        const customer: Customer = self.customer(event.customer?.id ?? '');
+        if (customer == null) return;
+        self.end_due_rules(customer);
+        if (customer.rules != null && customer.rules.contains(rule) && customer.rule_running(rule)) return;
+        const hold: ms = customer.rule_state?.get(rule)?.hold_until;
+        if (hold != null && Time::now() < hold) return;
+        self.apply_customer_rule(customer.id, rule, null, name);
+    }
+
+
+    /**
      * A customer's rules that the policy has, highest priority first, then in the order the policy writes them.
      */
     fn customer_rule_list(customer: Customer!) -> list {
         const out = [];
         if (customer.rules == null) return out;
         for (const pair in self.rules.fields()) {
-            if (!customer.rules.contains(pair[0])) continue;
+            if (!customer.rules.contains(pair[0]) || !customer.rule_in_time(pair[0])) continue;
             const rule: Rule = pair[1];
             rule.name = pair[0];
             // after every rule of the same or higher priority, so the policy's order breaks ties
@@ -3102,6 +3267,7 @@ Limitr: {
     fn shared_caps_for(caller: Customer!) -> list {
         const out = [];
         for (const holder in self.ref_customers(caller)) {
+            self.end_due_rules(holder);
             holder.sync_rule_caps(self); // its rules' caps, which may be shared
             for (const pair in holder.caps.fields()) {
                 const cap: Cap = pair[1];

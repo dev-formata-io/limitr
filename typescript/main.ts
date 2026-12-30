@@ -29,7 +29,7 @@ export * from './router.js';
  * This SDK's version. It's sent to Limitr Cloud when connecting, so Cloud can send an engine this SDK can read
  * (or refuse clearly). Matches the package version.
  */
-export const LIMITR_SDK_VERSION = '0.9.4';
+export const LIMITR_SDK_VERSION = '0.9.5';
 
 
 /**
@@ -1096,6 +1096,24 @@ export class Limitr {
      */
     async setCustomerRules(customer: string, rules: string[], event: boolean = true): Promise<boolean> {
         return await this.gate.run(() => this.doc.call('policy.set_customer_rules', customer, rules, event)) as boolean;
+    }
+
+
+    /**
+     * Apply one of the policy's rules to a customer, beside the ones it has. It ends at `expiresOn` (ms), else after
+     * the rule's `duration`, else when it's removed. `reason` is kept on the customer (`rule_state`) and its events.
+     * On a rule the customer has, this sets a new end time and reason. False when either doesn't exist.
+     */
+    async applyCustomerRule(customer: string, rule: string, expiresOn?: number, reason?: string, event: boolean = true): Promise<boolean> {
+        return await this.gate.run(() => this.doc.call('policy.apply_customer_rule', customer, rule, expiresOn ?? null, reason ?? null, event)) as boolean;
+    }
+
+
+    /**
+     * Remove one rule from a customer, before its end time or with none. False when it doesn't have the rule.
+     */
+    async removeCustomerRule(customer: string, rule: string, event: boolean = true): Promise<boolean> {
+        return await this.gate.run(() => this.doc.call('policy.remove_customer_rule', customer, rule, event)) as boolean;
     }
 
 
